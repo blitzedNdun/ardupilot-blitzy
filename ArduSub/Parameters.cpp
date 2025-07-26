@@ -26,10 +26,30 @@ const AP_Param::Info Sub::var_info[] = {
 
     // @Param: SURFACE_DEPTH
     // @DisplayName: Depth reading at surface
-    // @Description: The depth the external pressure sensor will read when the vehicle is considered at the surface (in centimeters)
+    // @Description: The depth reading the external pressure sensor will provide when the vehicle is at the surface. This parameter calibrates the zero-depth reference for all depth measurements and is critical for accurate depth control. The value accounts for sensor mounting position, atmospheric pressure variations, and water density effects. In saltwater operations, this value may differ from freshwater due to density differences affecting pressure readings.
+    // @Description: 
+    // @Description: Underwater Operation Context:
+    // @Description: • Surface Operations: Provides reference for surface mode and RTL operations
+    // @Description: • Depth Control: Zero reference for all depth hold and altitude hold modes  
+    // @Description: • Pressure Calibration: Compensates for atmospheric pressure variations
+    // @Description: • Multi-Environment Use: Adjust when transitioning between fresh/saltwater
+    // @Description: 
+    // @Description: Safety Considerations:
+    // @Description: • Incorrect calibration causes depth control errors and potential surface collisions
+    // @Description: • Regular recalibration needed when atmospheric conditions change
+    // @Description: • Must be set accurately before any autonomous depth operations
+    // @Description: • Consider wave action effects during surface calibration
+    // @Description: 
+    // @Description: Configuration Examples:
+    // @Description: • Freshwater lake: Typically -5 to +5 cm from zero
+    // @Description: • Ocean operations: -10 to +10 cm accounting for salinity
+    // @Description: • High altitude operations: Adjust for reduced atmospheric pressure
+    // @Description: • Sensor mounting below waterline: Negative values to compensate offset
     // @Units: cm
     // @Range: -100 0
+    // @Increment: 1
     // @User: Standard
+    // @RebootRequired: False
     GSCALAR(surface_depth, "SURFACE_DEPTH", SURFACE_DEPTH_DEFAULT),
 
     // @Param: FORMAT_VERSION
@@ -62,38 +82,204 @@ const AP_Param::Info Sub::var_info[] = {
 
     // @Param: FS_GCS_ENABLE
     // @DisplayName: Ground Station Failsafe Enable
-    // @Description: Controls what action to take when GCS heartbeat is lost.
+    // @Description: Controls the vehicle response when Ground Control Station (GCS) communication is lost. This is a critical safety system for underwater operations where communication loss can be catastrophic. The failsafe monitors MAVLink heartbeat messages and triggers when communication is lost for the timeout period specified by FS_GCS_TIMEOUT.
+    // @Description: 
+    // @Description: Underwater Operation Context:
+    // @Description: • Tethered Operations: Essential safety when umbilical communication fails
+    // @Description: • Wireless Operations: Critical for ROV operations beyond communication range
+    // @Description: • Autonomous Missions: Backup safety when mission control is lost
+    // @Description: • Emergency Recovery: Ensures vehicle recovery when operator contact lost
+    // @Description: 
+    // @Description: Action Descriptions:
+    // @Description: • Disabled (0): No action taken - DANGEROUS for underwater operations
+    // @Description: • Warn Only (1): Alert only, continue current operation - Use with caution
+    // @Description: • Disarm (2): Immediately disarm motors - May cause uncontrolled descent
+    // @Description: • Depth Hold (3): Maintain current depth and position - Safe holding pattern
+    // @Description: • Surface Mode (4): Automatically ascend to surface - Safest recovery option
+    // @Description: 
+    // @Description: Safety Considerations:
+    // @Description: • Surface mode (4) recommended for most underwater operations
+    // @Description: • Depth hold (3) suitable when surfacing may be hazardous (under ice, obstacles)
+    // @Description: • Disarm (2) only in shallow water where uncontrolled descent is safe
+    // @Description: • Never use Disabled (0) in operational underwater environments
+    // @Description: • Consider obstacle avoidance when configured for surface mode
+    // @Description: 
+    // @Description: Configuration Recommendations:
+    // @Description: • Open water operations: Set to 4 (Surface Mode) for immediate recovery
+    // @Description: • Confined spaces/caves: Set to 3 (Depth Hold) to prevent surface collision
+    // @Description: • Shallow water (<2m): Set to 2 (Disarm) if bottom landing is safe
+    // @Description: • Training/testing: Set to 1 (Warn Only) with experienced operators present
     // @Values: 0:Disabled,1:Warn only,2:Disarm,3:Enter depth hold mode,4:Enter surface mode
     // @User: Standard
+    // @RebootRequired: False
     GSCALAR(failsafe_gcs, "FS_GCS_ENABLE", FS_GCS_DISARM),
 
     // @Param: FS_GCS_TIMEOUT
     // @DisplayName: GCS failsafe timeout
-    // @Description: Timeout before triggering the GCS failsafe
+    // @Description: Time delay before Ground Control Station failsafe is triggered after losing communication. This timeout prevents false triggering due to temporary communication interruptions while ensuring prompt response to real communication failures. The value must balance network reliability against emergency response time.
+    // @Description: 
+    // @Description: Underwater Operation Context:
+    // @Description: • Tethered Systems: Account for umbilical communication reliability
+    // @Description: • Wireless Systems: Consider RF propagation limitations underwater
+    // @Description: • Mission Critical: Balance false triggers vs emergency response time
+    // @Description: • Network Latency: Account for system processing delays and network jitter
+    // @Description: 
+    // @Description: Timeout Selection Guidelines:
+    // @Description: • 2-3 seconds: Reliable wired connections with low latency
+    // @Description: • 5-8 seconds: Standard wireless RF connections (default range)
+    // @Description: • 10-15 seconds: Long-range or unreliable communication links
+    // @Description: • 15+ seconds: Autonomous missions where brief comm loss acceptable
+    // @Description: 
+    // @Description: Safety Considerations:
+    // @Description: • Too short: False triggers due to network delays or processing load
+    // @Description: • Too long: Delayed emergency response when communication truly lost
+    // @Description: • Network conditions: Adjust based on actual communication performance
+    // @Description: • Mission profile: Shorter for manual operations, longer for autonomous
+    // @Description: 
+    // @Description: Environmental Factors:
+    // @Description: • RF underwater: Extremely limited range, use shorter timeouts
+    // @Description: • Tether operations: Very reliable, can use shorter timeouts (2-3s)
+    // @Description: • Surface operations: Standard RF range, use default timeout (5s)
+    // @Description: • Multi-hop networks: Increase timeout for relay communication delays
     // @Units: s
+    // @Range: 1 30
     // @Increment: 1
     // @User: Standard
+    // @RebootRequired: False
     GSCALAR(failsafe_gcs_timeout, "FS_GCS_TIMEOUT", FS_GCS_TIMEOUT_S),
 
     // @Param: FS_LEAK_ENABLE
     // @DisplayName: Leak Failsafe Enable
-    // @Description: Controls what action to take if a leak is detected.
+    // @Description: Controls the vehicle response when water ingress is detected by leak sensors. This is the most critical safety system for underwater vehicles as water ingress can rapidly compromise electronics, buoyancy, and vehicle control. The system monitors leak detector sensors and triggers immediate protective actions to prevent vehicle loss and potential safety hazards.
+    // @Description: 
+    // @Description: Underwater Operation Context:
+    // @Description: • Hull Integrity: Primary protection against pressure housing failures
+    // @Description: • Electronics Protection: Prevents water damage to critical vehicle systems
+    // @Description: • Buoyancy Control: Water ingress affects vehicle trim and stability
+    // @Description: • Mission Preservation: Early detection allows mission abort before total loss
+    // @Description: 
+    // @Description: Action Descriptions:
+    // @Description: • Disabled (0): No action taken - EXTREMELY DANGEROUS for underwater operations
+    // @Description: • Warn Only (1): Alert operators but continue operation - Risk of catastrophic failure
+    // @Description: • Surface Mode (2): Immediate emergency ascent to surface - Recommended setting
+    // @Description: 
+    // @Description: Safety Critical Considerations:
+    // @Description: • Water ingress can cause rapid electronics failure and vehicle loss
+    // @Description: • Immediate surfacing provides only option for vehicle recovery
+    // @Description: • Continued operation after leak detection risks total vehicle loss
+    // @Description: • Surface mode allows inspection and potential repair/recovery
+    // @Description: • False positive better than missed actual leak detection
+    // @Description: 
+    // @Description: Sensor Integration:
+    // @Description: • Install leak sensors in electronics compartments and critical areas
+    // @Description: • Multiple sensors provide redundancy and location identification
+    // @Description: • Regular sensor testing ensures proper failsafe operation
+    // @Description: • Sensor placement critical for early leak detection
+    // @Description: 
+    // @Description: Emergency Response Protocol:
+    // @Description: • Surface Mode (2): Vehicle immediately ascends to surface for recovery
+    // @Description: • Warn Only (1): Use only during testing with constant operator monitoring
+    // @Description: • Disabled (0): Only for sensor maintenance with vehicle on surface
+    // @Description: • Post-surface: Immediate inspection and leak location identification required
+    // @Description: 
+    // @Description: Configuration Recommendations:
+    // @Description: • Operational missions: Always set to 2 (Surface Mode) 
+    // @Description: • Testing/maintenance: Use 1 (Warn Only) with constant supervision
+    // @Description: • Never use 0 (Disabled) during underwater operations
+    // @Description: • Ensure leak sensors properly connected before each mission
     // @Values: 0:Disabled,1:Warn only,2:Enter surface mode
     // @User: Standard
+    // @RebootRequired: False
     GSCALAR(failsafe_leak, "FS_LEAK_ENABLE", FS_LEAK_WARN_ONLY),
 
     // @Param: FS_PRESS_ENABLE
     // @DisplayName: Internal Pressure Failsafe Enable
-    // @Description: Controls what action to take if internal pressure exceeds FS_PRESS_MAX parameter.
+    // @Description: Controls the vehicle response when internal pressure exceeds safe operating limits. This system monitors pressure inside electronics enclosures and triggers warnings when pressure buildup indicates potential seal failure, component heating, or gas expansion that could compromise electronics or pressure housing integrity.
+    // @Description: 
+    // @Description: Underwater Operation Context:
+    // @Description: • Pressure Housing Integrity: Detects seal degradation before catastrophic failure
+    // @Description: • Electronics Protection: Prevents component damage from pressure differential
+    // @Description: • Thermal Management: High pressure may indicate overheating components
+    // @Description: • Depth Operation Safety: Internal pressure increases with operating depth
+    // @Description: 
+    // @Description: Action Descriptions:
+    // @Description: • Disabled (0): No monitoring - Acceptable for basic operations
+    // @Description: • Warn Only (1): Alert operators of pressure buildup - Recommended setting
+    // @Description: 
+    // @Description: Pressure Monitoring Benefits:
+    // @Description: • Early warning of impending pressure housing failure
+    // @Description: • Component overheating detection through thermal expansion
+    // @Description: • Quality assurance for pressure housing manufacturing
+    // @Description: • Predictive maintenance scheduling for seals and gaskets
+    // @Description: 
+    // @Description: Safety Considerations:
+    // @Description: • High internal pressure indicates potential catastrophic failure risk
+    // @Description: • Pressure warnings should trigger immediate surface ascent for inspection
+    // @Description: • Regular pressure monitoring helps identify developing problems
+    // @Description: • Combine with temperature monitoring for comprehensive system health
+    // @Description: 
+    // @Description: Configuration Guidelines:
+    // @Description: • Professional Operations: Enable (1) for pressure monitoring and maintenance
+    // @Description: • Basic Operations: May disable (0) if pressure sensor not available
+    // @Description: • Deep Water: Essential for operations below 50m depth
+    // @Description: • Set FS_PRESS_MAX parameter based on housing specifications
+    // @Description: 
+    // @Description: Sensor Requirements:
+    // @Description: • Internal pressure sensor installed in main electronics housing
+    // @Description: • Calibrated pressure readings in Pascals (Pa)
+    // @Description: • Regular sensor calibration for accurate pressure monitoring
+    // @Description: • Environmental compensation for temperature effects
     // @Values: 0:Disabled,1:Warn only
     // @User: Standard
+    // @RebootRequired: False
     GSCALAR(failsafe_pressure, "FS_PRESS_ENABLE", FS_PRESS_DISABLED),
 
     // @Param: FS_TEMP_ENABLE
     // @DisplayName: Internal Temperature Failsafe Enable
-    // @Description: Controls what action to take if internal temperature exceeds FS_TEMP_MAX parameter.
+    // @Description: Controls the vehicle response when internal electronics temperature exceeds safe operating limits. This system protects critical electronics from thermal damage and provides early warning of cooling system failures or excessive heat generation that could lead to electronics failure or reduced operational capability.
+    // @Description: 
+    // @Description: Underwater Operation Context:
+    // @Description: • Electronics Protection: Prevents component damage from overheating
+    // @Description: • Thermal Management: Monitors cooling system effectiveness
+    // @Description: • Component Reliability: High temperatures reduce electronics lifespan
+    // @Description: • Performance Impact: Overheating affects processor and sensor accuracy
+    // @Description: 
+    // @Description: Action Descriptions:
+    // @Description: • Disabled (0): No temperature monitoring - Risk of thermal damage
+    // @Description: • Warn Only (1): Alert operators of overheating - Recommended setting
+    // @Description: 
+    // @Description: Temperature Monitoring Benefits:
+    // @Description: • Early detection of cooling system failures or blockages
+    // @Description: • Protection of expensive electronics from thermal damage
+    // @Description: • Performance optimization through thermal management
+    // @Description: • Predictive maintenance for fans, heat sinks, and cooling systems
+    // @Description: 
+    // @Description: Safety and Performance Considerations:
+    // @Description: • High temperatures can cause immediate electronics failure
+    // @Description: • Thermal warnings should trigger reduced operational intensity
+    // @Description: • Consider surface ascent if temperature continues rising
+    // @Description: • Monitor correlation with internal pressure increases
+    // @Description: 
+    // @Description: Underwater Thermal Challenges:
+    // @Description: • Limited heat dissipation in sealed pressure housings
+    // @Description: • High-power electronics generate significant heat load
+    // @Description: • Ambient water temperature affects cooling efficiency
+    // @Description: • Thruster operation increases overall system heat generation
+    // @Description: 
+    // @Description: Configuration Guidelines:
+    // @Description: • Professional Operations: Enable (1) for electronics protection
+    // @Description: • High-power Systems: Essential for systems with significant heat generation
+    // @Description: • Extended Missions: Important for long-duration underwater operations
+    // @Description: • Set FS_TEMP_MAX based on component temperature specifications
+    // @Description: 
+    // @Description: Sensor Requirements:
+    // @Description: • Internal temperature sensor in main electronics housing
+    // @Description: • Sensor placement near heat-generating components
+    // @Description: • Regular calibration for accurate temperature monitoring
+    // @Description: • Integration with pressure monitoring for complete health assessment
     // @Values: 0:Disabled,1:Warn only
     // @User: Standard
+    // @RebootRequired: False
     GSCALAR(failsafe_temperature, "FS_TEMP_ENABLE", FS_TEMP_DISABLED),
     
 #if AP_SUB_RC_ENABLED        
@@ -115,9 +301,38 @@ const AP_Param::Info Sub::var_info[] = {
     
     // @Param: FLTMODE1
     // @DisplayName: Flight Mode 1
-    // @Description: Flight mode when pwm of Flightmode channel(FLTMODE_CH) is <= 1230
+    // @Description: Flight mode selected when the PWM value of the flight mode channel (FLTMODE_CH) is 1230 microseconds or less. This represents the first position of a typical 6-position flight mode switch. Flight modes control how the autopilot interprets pilot inputs and manages vehicle movement underwater.
+    // @Description: 
+    // @Description: Underwater Flight Mode Applications:
+    // @Description: • Manual (19): Direct thruster control, no assistance - Training and precision work
+    // @Description: • Stabilize (0): Attitude stabilization with manual depth - Most common operational mode  
+    // @Description: • AltHold (2): Depth hold with attitude stabilization - Hands-off depth control
+    // @Description: • PosHold (16): Position and depth hold - Station-keeping mode
+    // @Description: • Auto (3): Autonomous mission execution - Programmed operations
+    // @Description: • Guided (4): External computer control - Advanced autonomy
+    // @Description: 
+    // @Description: Mode Selection Strategy:
+    // @Description: • Position 1 (lowest PWM): Often set to Manual for emergency control
+    // @Description: • Consider operator skill level and mission requirements
+    // @Description: • Emergency modes should be easily accessible
+    // @Description: • Common progression: Manual → Stabilize → AltHold → Auto
+    // @Description: 
+    // @Description: Underwater Mode Characteristics:
+    // @Description: • Manual: Full pilot control, no automation - Requires skilled operator
+    // @Description: • Stabilize: Attitude assistance, manual depth control - Good learning mode
+    // @Description: • AltHold: Automatic depth control - Reduces pilot workload
+    // @Description: • PosHold: Full position control - Ideal for inspection work
+    // @Description: • Surface: Emergency ascent mode - Critical safety feature
+    // @Description: • SurfTrak: Bottom-following mode - Specialized bottom operations
+    // @Description: 
+    // @Description: Safety Considerations:
+    // @Description: • Ensure operators are trained on selected flight modes
+    // @Description: • Emergency modes (Manual, Surface) should be readily accessible
+    // @Description: • Test mode transitions in safe environment before operations
+    // @Description: • Consider including Surface mode in low switch positions for emergencies
     // @Values: 0:Stabilize,1:Acro,2:AltHold,3:Auto,4:Guided,7:Circle,9:Surface,16:PosHold,19:Manual,20:Motor Detect,21:SurfTrak
     // @User: Standard
+    // @RebootRequired: False
     GSCALAR(flight_mode1, "FLTMODE1",               (uint8_t)FLIGHT_MODE_1),
 
     // @Param: FLTMODE2
@@ -166,24 +381,169 @@ const AP_Param::Info Sub::var_info[] = {
 #endif
     // @Param: FS_PRESS_MAX
     // @DisplayName: Internal Pressure Failsafe Threshold
-    // @Description: The maximum internal pressure allowed before triggering failsafe. Failsafe action is determined by FS_PRESS_ENABLE parameter
+    // @Description: Maximum allowable internal pressure in electronics enclosures before triggering failsafe warnings. This threshold detects pressure buildup that may indicate seal degradation, component overheating, or gas expansion that could compromise electronics or pressure housing integrity. The value should be set based on housing specifications and operating depth requirements.
+    // @Description: 
+    // @Description: Pressure Monitoring Context:
+    // @Description: • Housing Integrity: Detects seal failure before catastrophic breach
+    // @Description: • Component Safety: Prevents electronics damage from pressure differential
+    // @Description: • Thermal Effects: High pressure may indicate component overheating
+    // @Description: • Depth Correlation: Internal pressure increases with operating depth
+    // @Description: 
+    // @Description: Threshold Setting Guidelines:
+    // @Description: • Consult pressure housing manufacturer specifications
+    // @Description: • Consider maximum intended operating depth
+    // @Description: • Account for thermal expansion of internal air
+    // @Description: • Include safety margin above normal operating pressure
+    // @Description: 
+    // @Description: Pressure Sources and Causes:
+    // @Description: • Seal Degradation: Slow pressure increase due to water ingress
+    // @Description: • Thermal Expansion: Temperature-induced pressure rise
+    // @Description: • Depth Effects: Ambient pressure affecting housing deformation
+    // @Description: • Component Outgassing: Electronics releasing gases over time
+    // @Description: 
+    // @Description: Operating Depth Considerations:
+    // @Description: • Surface Operations: Lower threshold suitable (100000-105000 Pa)
+    // @Description: • Shallow Water (<50m): Moderate threshold (105000-110000 Pa)
+    // @Description: • Deep Water (>50m): Higher threshold to account for depth effects
+    // @Description: • Professional/Commercial: Set based on housing specifications
+    // @Description: 
+    // @Description: Safety and Maintenance:
+    // @Description: • Regular monitoring helps predict housing failure
+    // @Description: • Trending analysis more valuable than absolute thresholds  
+    // @Description: • Rapid pressure increases indicate immediate attention needed
+    // @Description: • Combine with temperature monitoring for complete assessment
+    // @Description: 
+    // @Description: Integration Requirements:
+    // @Description: • Requires internal pressure sensor in main electronics housing
+    // @Description: • Sensor calibration critical for accurate threshold detection
+    // @Description: • Consider atmospheric pressure compensation
+    // @Description: • Works with FS_PRESS_ENABLE to determine failsafe action
+    // @Description: 
+    // @Description: Typical Pressure Values:
+    // @Description: • Sea level atmospheric: ~101325 Pa (standard atmosphere)
+    // @Description: • Normal housing pressure: 101000-103000 Pa
+    // @Description: • Warning threshold: 105000-110000 Pa (manufacturer dependent)
+    // @Description: • Critical threshold: >110000 Pa (immediate attention required)
     // @Units: Pa
+    // @Range: 100000 150000
+    // @Increment: 1000
     // @User: Standard
+    // @RebootRequired: False
     GSCALAR(failsafe_pressure_max, "FS_PRESS_MAX", FS_PRESS_MAX_DEFAULT),
 
     // @Param: FS_TEMP_MAX
     // @DisplayName: Internal Temperature Failsafe Threshold
-    // @Description: The maximum internal temperature allowed before triggering failsafe. Failsafe action is determined by FS_TEMP_ENABLE parameter.
+    // @Description: Maximum allowable internal electronics temperature before triggering failsafe warnings. This threshold protects critical electronics from thermal damage and provides early warning of cooling system failures or excessive heat generation. The value should be set below component maximum ratings with adequate safety margin.
+    // @Description: 
+    // @Description: Temperature Monitoring Context:
+    // @Description: • Electronics Protection: Prevents component damage from overheating
+    // @Description: • Performance Assurance: High temperatures degrade electronics performance
+    // @Description: • Cooling System Health: Detects cooling system failures or blockages
+    // @Description: • Component Lifespan: Thermal stress reduces electronics reliability
+    // @Description: 
+    // @Description: Threshold Setting Guidelines:
+    // @Description: • Check component maximum operating temperature specifications
+    // @Description: • Provide 10-20°C safety margin below component limits
+    // @Description: • Consider ambient water temperature in operating environment
+    // @Description: • Account for heat generation from high-power components
+    // @Description: 
+    // @Description: Heat Sources in Underwater Vehicles:
+    // @Description: • Flight Control Computer: Primary heat source requiring cooling
+    // @Description: • Power Electronics: ESCs and power distribution generate heat
+    // @Description: • Camera/Video Systems: Significant heat generation during operation
+    // @Description: • Communication Equipment: Radios and telemetry systems
+    // @Description: 
+    // @Description: Temperature Threshold Guidelines:
+    // @Description: • 50-60°C: Conservative threshold for standard electronics
+    // @Description: • 60-70°C: Standard operating threshold for most systems
+    // @Description: • 70-80°C: Aggressive threshold for ruggedized components
+    // @Description: • 80°C+: Only for military/industrial rated electronics
+    // @Description: 
+    // @Description: Environmental Considerations:
+    // @Description: • Tropical Waters: Higher ambient temperature reduces cooling effectiveness
+    // @Description: • Cold Water: Better cooling but consider condensation effects
+    // @Description: • Shallow Operations: Higher solar heating effects
+    // @Description: • Deep Operations: Stable low ambient temperature
+    // @Description: 
+    // @Description: Cooling System Integration:
+    // @Description: • Passive Cooling: Heat sinks and thermal conduction to housing
+    // @Description: • Active Cooling: Fans or water cooling systems
+    // @Description: • Thermal Management: Component placement and airflow design
+    // @Description: • Monitoring: Multiple temperature sensors for hotspot detection
+    // @Description: 
+    // @Description: Safety and Performance Impact:
+    // @Description: • Immediate Risk: Component failure and system shutdown
+    // @Description: • Performance Degradation: Reduced processing speed and accuracy
+    // @Description: • Long-term Effects: Shortened component lifespan
+    // @Description: • Mission Impact: Forced surface ascent for cooling
+    // @Description: 
+    // @Description: Response Actions:
+    // @Description: • Reduce System Load: Disable non-essential systems
+    // @Description: • Increase Cooling: Activate fans or reduce operational intensity
+    // @Description: • Mission Modification: Move to cooler water or reduce depth
+    // @Description: • Emergency Ascent: Surface for immediate cooling if temperature critical
+    // @Description: 
+    // @Description: Integration Requirements:
+    // @Description: • Temperature sensor located near heat-generating components
+    // @Description: • Multiple sensors for hotspot identification
+    // @Description: • Works with FS_TEMP_ENABLE to determine failsafe action
+    // @Description: • Consider correlation with internal pressure increases
     // @Units: degC
+    // @Range: 40 100
+    // @Increment: 5
     // @User: Standard
+    // @RebootRequired: False
     GSCALAR(failsafe_temperature_max, "FS_TEMP_MAX", FS_TEMP_MAX_DEFAULT),
 
     // @Param: SURFACE_MAX_THR
     // @DisplayName: Surface Maximum Throttle
-    // @Description: Maximum throttle value when the vehicle is at the surface. This value is used to scale throttle linearly from 1. (full) to min as the vehicle approaches the surface. The attenuation starts at 1 meter from surface.  Only upwards throttle is limited.
+    // @Description: Maximum throttle output for upward thrust when the vehicle is at or near the surface. This critical safety parameter prevents the vehicle from breaching the surface uncontrollably by progressively limiting upward thrust as the vehicle approaches the surface. The throttle limitation begins at 1 meter below surface and scales linearly to this maximum value at the surface.
+    // @Description: 
+    // @Description: Surface Operation Context:
+    // @Description: • Breach Prevention: Prevents uncontrolled surface breaching during ascent
+    // @Description: • Wave Interaction: Reduces impact of wave action on vehicle control
+    // @Description: • Equipment Protection: Protects thrusters and sensors from air exposure
+    // @Description: • Operator Safety: Prevents vehicle from launching out of water
+    // @Description: 
+    // @Description: Throttle Scaling Behavior:
+    // @Description: • Depth > 1m: Full throttle authority (no limitation)
+    // @Description: • Depth 0.5-1m: Progressive throttle reduction toward surface limit
+    // @Description: • At Surface: Throttle limited to SURFACE_MAX_THR setting
+    // @Description: • Only upward thrust limited, downward thrust remains unrestricted
+    // @Description: 
+    // @Description: Value Selection Guidelines:
+    // @Description: • 0.05-0.1: Very conservative, minimal surface thrust - Good for calm conditions
+    // @Description: • 0.1-0.2: Standard operation in moderate conditions (default range)
+    // @Description: • 0.2-0.3: Rough surface conditions requiring more thrust authority
+    // @Description: • 0.3+: Emergency situations or very rough sea states
+    // @Description: 
+    // @Description: Safety Considerations:
+    // @Description: • Too low: Vehicle may not maintain position in waves or current
+    // @Description: • Too high: Risk of breaching surface and potential damage/injury
+    // @Description: • Consider maximum wave height and surface conditions
+    // @Description: • Account for vehicle buoyancy characteristics near surface
+    // @Description: 
+    // @Description: Environmental Factors:
+    // @Description: • Calm water: Lower values (0.05-0.1) provide smooth surface approach
+    // @Description: • Moderate waves: Medium values (0.1-0.2) for wave compensation
+    // @Description: • Rough seas: Higher values (0.2-0.3) for maintaining control
+    // @Description: • Strong surface current: May require higher values for station keeping
+    // @Description: 
+    // @Description: Integration with Other Systems:
+    // @Description: • Works with surface detection based on depth sensors
+    // @Description: • Coordinates with surface flight mode for automatic surfacing
+    // @Description: • May interact with position hold systems during surface operations
+    // @Description: • Consider GPS accuracy effects on surface position determination
+    // @Description: 
+    // @Description: Configuration Examples:
+    // @Description: • Pool testing: 0.05 for very gentle surface interaction
+    // @Description: • Calm lake operations: 0.1 (default) for standard surface control
+    // @Description: • Ocean operations: 0.15-0.2 for wave compensation
+    // @Description: • Heavy weather operations: 0.25-0.3 for maintaining surface position
     // @Range: 0.0 1.0
-    // @User: Standard
     // @Increment: 0.01
+    // @User: Standard
+    // @RebootRequired: False
     GSCALAR(surface_max_throttle, "SURFACE_MAX_THR", 0.1f),
 
     // @Param: FS_TERRAIN_ENAB
@@ -195,17 +555,110 @@ const AP_Param::Info Sub::var_info[] = {
 
     // @Param: FS_PILOT_INPUT
     // @DisplayName: Pilot input failsafe action
-    // @Description: Controls what action to take if no pilot input has been received after the timeout period specified by the FS_PILOT_TIMEOUT parameter
+    // @Description: Controls the vehicle response when no pilot input has been received for the timeout period specified by FS_PILOT_TIMEOUT. This failsafe prevents runaway vehicles when the operator becomes incapacitated or loses control of the input device. It is particularly critical for underwater operations where vehicle recovery may be impossible if control is lost.
+    // @Description: 
+    // @Description: Underwater Operation Context:
+    // @Description: • Operator Safety: Detects when operator may be incapacitated or distracted
+    // @Description: • Equipment Failure: Identifies joystick or control system malfunctions
+    // @Description: • Communication Loss: Backup safety when pilot cannot send commands
+    // @Description: • Autonomous Transition: Safe transition when switching to autonomous modes
+    // @Description: 
+    // @Description: Action Descriptions:
+    // @Description: • Disabled (0): No action taken - Use only during autonomous operations
+    // @Description: • Warn Only (1): Alert operators but continue current operation
+    // @Description: • Disarm (2): Immediately disarm motors stopping all movement
+    // @Description: 
+    // @Description: Safety Considerations:
+    // @Description: • Disarm (2) recommended for most manual underwater operations
+    // @Description: • Vehicle will stop all movement when pilot input is lost
+    // @Description: • May cause vehicle to drift with current after disarming
+    // @Description: • Consider buoyancy characteristics when selecting response
+    // @Description: 
+    // @Description: Operational Scenarios:
+    // @Description: • Manual Operations: Disarm (2) prevents runaway vehicle
+    // @Description: • Mixed Manual/Auto: Warn Only (1) during mode transitions
+    // @Description: • Fully Autonomous: Disabled (0) when no pilot input expected
+    // @Description: • Training: Disarm (2) for safety during learning operations
+    // @Description: 
+    // @Description: Input Detection:
+    // @Description: • Monitors all pilot control inputs (roll, pitch, yaw, throttle)
+    // @Description: • Small joystick movements reset the timeout timer
+    // @Description: • Works with both joystick and traditional RC inputs
+    // @Description: • Input filtering prevents false triggers from stick noise
+    // @Description: 
+    // @Description: Integration with Other Systems:
+    // @Description: • Coordinates with other failsafe systems for comprehensive safety
+    // @Description: • May be overridden by more critical failsafes (leak detection)
+    // @Description: • Works with arming system to prevent unintended motor activation
+    // @Description: • Logs failsafe activations for post-mission analysis
+    // @Description: 
+    // @Description: Configuration Recommendations:
+    // @Description: • Manual Operations: Set to 2 (Disarm) for immediate motor shutdown
+    // @Description: • Training: Always use 2 (Disarm) for maximum safety
+    // @Description: • Autonomous Missions: Use 0 (Disabled) when no pilot input expected
+    // @Description: • Testing: Use 1 (Warn Only) during system validation
+    // @Description: 
+    // @Description: Recovery Procedures:
+    // @Description: • After disarm: Re-arm vehicle and resume operations
+    // @Description: • Check pilot input system for malfunctions
+    // @Description: • Verify operator alertness and capability
+    // @Description: • Consider environmental factors affecting vehicle drift
     // @Values: 0:Disabled, 1:Warn Only, 2:Disarm
     // @User: Standard
+    // @RebootRequired: False
     GSCALAR(failsafe_pilot_input, "FS_PILOT_INPUT", FS_PILOT_INPUT_DISARM),
 
     // @Param: FS_PILOT_TIMEOUT
     // @DisplayName: Timeout for activation of pilot input failsafe
-    // @Description: Controls the maximum interval between received pilot inputs before the failsafe action is triggered
+    // @Description: Maximum time interval without pilot input before the failsafe action is triggered. This timeout must balance preventing false triggers from brief operator pauses against prompt response to real control loss situations. The timeout should account for normal operator reaction times and control system characteristics.
+    // @Description: 
+    // @Description: Underwater Operation Context:
+    // @Description: • Operator Attention: Accounts for normal pauses during complex operations
+    // @Description: • Control System: Allows for joystick calibration and input processing delays
+    // @Description: • Mission Profile: Different operations require different attention levels
+    // @Description: • Emergency Response: Fast enough to prevent vehicle loss if operator incapacitated
+    // @Description: 
+    // @Description: Timeout Selection Guidelines:
+    // @Description: • 0.5-1.0 seconds: Very sensitive, for continuous manual control operations
+    // @Description: • 1.0-2.0 seconds: Standard setting balancing safety and false triggers
+    // @Description: • 2.0-3.0 seconds: More permissive for operations requiring operator attention shifts
+    // @Description: • 3.0 seconds: Maximum recommended for safety-critical operations
+    // @Description: 
+    // @Description: Operational Considerations:
+    // @Description: • Precision Work: Longer timeout (2-3s) allows focused manipulation
+    // @Description: • Rapid Maneuvering: Shorter timeout (1-2s) for continuous control
+    // @Description: • Training Operations: Medium timeout (1.5-2.5s) balances safety and learning
+    // @Description: • Multi-tasking: Longer timeout when operator attention divided
+    // @Description: 
+    // @Description: False Trigger Prevention:
+    // @Description: • Too short may trigger during normal operation pauses
+    // @Description: • Consider operator workload and attention requirements
+    // @Description: • Account for time needed to switch between controls/displays
+    // @Description: • Balance against need for prompt emergency response
+    // @Description: 
+    // @Description: Safety Balance:
+    // @Description: • Shorter timeout: Faster emergency response but more false triggers
+    // @Description: • Longer timeout: Fewer false triggers but delayed emergency response
+    // @Description: • Consider consequences of both false triggers and missed emergencies
+    // @Description: • Adjust based on operator experience and mission criticality
+    // @Description: 
+    // @Description: Integration Factors:
+    // @Description: • Input processing delays in control system
+    // @Description: • Communication latency between joystick and vehicle
+    // @Description: • Operator reaction time and decision-making requirements
+    // @Description: • Mission complexity and required operator attention division
+    // @Description: 
+    // @Description: Mission-Specific Recommendations:
+    // @Description: • Scientific Sampling: 2.5-3.0s for detailed work requiring concentration
+    // @Description: • Survey Operations: 2.0-2.5s for systematic coverage patterns
+    // @Description: • Search and Recovery: 1.5-2.0s for dynamic maneuvering
+    // @Description: • Emergency Response: 1.0-1.5s for rapid control requirements
+    // @Description: • Training: 2.0-2.5s to reduce pressure on learning operators
     // @Units: s
     // @Range: 0.1 3.0
+    // @Increment: 0.1
     // @User: Standard
+    // @RebootRequired: False
     GSCALAR(failsafe_pilot_input_timeout, "FS_PILOT_TIMEOUT", 3.0f),
 
     // @Param: XTRACK_ANG_LIM
@@ -224,20 +677,88 @@ const AP_Param::Info Sub::var_info[] = {
 
     // @Param: PILOT_SPEED_UP
     // @DisplayName: Pilot maximum vertical ascending speed
-    // @Description: The maximum vertical ascending velocity the pilot may request in cm/s
+    // @Description: Maximum vertical ascending (upward) velocity that the pilot can command through joystick or RC input. This parameter directly affects ascent rate control and safety during underwater operations, particularly important for preventing rapid ascents that could cause decompression issues or surface breaching.
+    // @Description: 
+    // @Description: Underwater Operation Context:
+    // @Description: • Emergency Ascent: Controls maximum rate for emergency surface procedures
+    // @Description: • Pilot Workload: Limits accidental rapid ascents from aggressive stick inputs
+    // @Description: • Buoyancy Control: Prevents overwhelming positive buoyancy during ascent
+    // @Description: • Mission Safety: Ensures controlled ascent rates during normal operations
+    // @Description: 
+    // @Description: Speed Selection Guidelines:
+    // @Description: • 50-100 cm/s: Conservative for precision work and training
+    // @Description: • 100-200 cm/s: Standard operational range for most underwater missions
+    // @Description: • 200-300 cm/s: Aggressive operations requiring rapid repositioning
+    // @Description: • 300+ cm/s: Emergency situations only - risk of loss of control
+    // @Description: 
+    // @Description: Safety Considerations:
+    // @Description: • Rapid ascents can cause loss of vehicle control due to buoyancy changes
+    // @Description: • High ascent rates may damage delicate equipment or payloads
+    // @Description: • Consider maximum safe ascent rate for specific vehicle configuration
+    // @Description: • Emergency surface mode may override this limit for safety
+    // @Description: 
+    // @Description: Operational Applications:
+    // @Description: • Survey Operations: Lower speeds (50-100 cm/s) for precise maneuvering
+    // @Description: • Search and Recovery: Medium speeds (100-200 cm/s) for efficient coverage
+    // @Description: • Emergency Response: Higher speeds (200+ cm/s) for rapid repositioning
+    // @Description: • Training: Conservative speeds (50-100 cm/s) for learning operations
+    // @Description: 
+    // @Description: Integration with Other Systems:
+    // @Description: • Works with throttle deadzone (THR_DZ) for smooth control
+    // @Description: • Coordinates with pilot acceleration (PILOT_ACCEL_Z) for comfort
+    // @Description: • May be overridden by failsafe systems during emergencies
+    // @Description: • Affects performance in AltHold and PosHold flight modes
     // @Units: cm/s
     // @Range: 20 500
     // @Increment: 10
     // @User: Standard
+    // @RebootRequired: False
     GSCALAR(pilot_speed_up,     "PILOT_SPEED_UP",   PILOT_VELZ_MAX),
 
     // @Param: PILOT_SPEED_DN
     // @DisplayName: Pilot maximum vertical descending speed
-    // @Description: The maximum vertical descending velocity the pilot may request in cm/s
+    // @Description: Maximum vertical descending (downward) velocity that the pilot can command through joystick or RC input. Controls descent rate during underwater operations and is critical for preventing uncontrolled dives, bottom collisions, and maintaining vehicle control during descent operations. A value of 0 uses the same limit as ascending speed.
+    // @Description: 
+    // @Description: Underwater Operation Context:
+    // @Description: • Controlled Descent: Prevents rapid diving that could cause loss of control
+    // @Description: • Bottom Approach: Controls approach speed to seafloor or structures
+    // @Description: • Depth Transitions: Manages rate of change between operating depths
+    // @Description: • Emergency Procedures: Limits descent speed during emergency operations
+    // @Description: 
+    // @Description: Speed Selection Guidelines:
+    // @Description: • 0 cm/s: Uses PILOT_SPEED_UP value (symmetric ascent/descent limits)
+    // @Description: • 50-100 cm/s: Conservative for precision bottom work and inspection
+    // @Description: • 100-200 cm/s: Standard operational range for efficient depth changes
+    // @Description: • 200+ cm/s: Rapid descent for time-critical operations
+    // @Description: 
+    // @Description: Safety Considerations:
+    // @Description: • Rapid descents increase risk of bottom collision and equipment damage
+    // @Description: • High descent rates can overwhelm depth sensors and control systems
+    // @Description: • Consider maximum safe descent rate for vehicle's buoyancy characteristics
+    // @Description: • Bottom proximity sensors may override descent commands for safety
+    // @Description: 
+    // @Description: Operational Applications:
+    // @Description: • Bottom Surveys: Slow descent (50-100 cm/s) for precise bottom approach
+    // @Description: • Mid-water Operations: Medium descent (100-150 cm/s) for efficiency
+    // @Description: • Deep Water Transit: Higher descent (150-200 cm/s) through empty water
+    // @Description: • Emergency Dive: Rapid descent when surface conditions are hazardous
+    // @Description: 
+    // @Description: Integration Considerations:
+    // @Description: • Works with rangefinder systems for bottom collision avoidance
+    // @Description: • Coordinates with depth hold modes for smooth transitions
+    // @Description: • May be limited by thruster power and vehicle hydrodynamics
+    // @Description: • Consider water density effects on descent rate control
+    // @Description: 
+    // @Description: Configuration Recommendations:
+    // @Description: • New operators: Set to 100 cm/s or less for safe learning
+    // @Description: • Experienced operators: 150-200 cm/s for operational efficiency
+    // @Description: • Precision work: 50-75 cm/s for delicate maneuvering
+    // @Description: • Set to 0 for symmetric ascent/descent behavior
     // @Units: cm/s
-    // @Range: 20 500
+    // @Range: 0 500
     // @Increment: 10
     // @User: Standard
+    // @RebootRequired: False
     GSCALAR(pilot_speed_dn,     "PILOT_SPEED_DN",   0),
 
     // @Param: PILOT_SPEED
@@ -306,9 +827,47 @@ const AP_Param::Info Sub::var_info[] = {
 
     // @Param: JS_GAIN_DEFAULT
     // @DisplayName: Default gain at boot
-    // @Description: Default gain at boot, must be in range [JS_GAIN_MIN , JS_GAIN_MAX]. Current gain value is accessible via NAMED_VALUE_FLOAT MAVLink message with name 'PilotGain'.
+    // @Description: Default joystick gain applied at system startup, determining the sensitivity of pilot inputs to vehicle response. This parameter sets the initial control sensitivity balance between precise maneuvering and responsive control. The gain can be adjusted in flight using configured button functions, but this value provides the starting point for operations.
+    // @Description: 
+    // @Description: Underwater Control Context:
+    // @Description: • Joystick Sensitivity: Controls how aggressively vehicle responds to stick inputs
+    // @Description: • Precision vs Speed: Lower gains for precision work, higher for transit
+    // @Description: • Operator Preference: Different operators may prefer different sensitivity levels
+    // @Description: • Mission Requirements: Inspection work needs lower gains than search operations
+    // @Description: 
+    // @Description: Gain Level Guidelines:
+    // @Description: • 0.1-0.3: Very low sensitivity for precision inspection and delicate work
+    // @Description: • 0.3-0.5: Moderate sensitivity suitable for most general operations
+    // @Description: • 0.5-0.7: Higher sensitivity for efficient maneuvering and transit
+    // @Description: • 0.7-1.0: Maximum sensitivity for experienced operators and emergency situations
+    // @Description: 
+    // @Description: Operational Applications:
+    // @Description: • Scientific Sampling: Low gain (0.2-0.4) for precise instrument positioning
+    // @Description: • Visual Inspection: Medium gain (0.4-0.6) balancing precision and coverage
+    // @Description: • Search Operations: Higher gain (0.6-0.8) for efficient area coverage
+    // @Description: • Emergency Response: Maximum gain (0.8-1.0) for rapid maneuvering
+    // @Description: 
+    // @Description: Integration with Gain Control:
+    // @Description: • Must be within JS_GAIN_MIN and JS_GAIN_MAX range limits
+    // @Description: • Can be adjusted in flight using button functions or GCS commands
+    // @Description: • Current gain value reported via MAVLink NAMED_VALUE_FLOAT message
+    // @Description: • JS_GAIN_STEPS parameter controls how many adjustment levels are available
+    // @Description: 
+    // @Description: Safety Considerations:
+    // @Description: • Too low: May prevent adequate emergency response capability
+    // @Description: • Too high: Risk of over-controlling and vehicle instability
+    // @Description: • Consider operator experience level when setting default
+    // @Description: • Ensure gain can be quickly adjusted for different mission phases
+    // @Description: 
+    // @Description: Operator Training Recommendations:
+    // @Description: • New operators: Start with 0.3-0.4 for safe learning environment
+    // @Description: • Experienced operators: 0.5-0.6 for balanced operational capability
+    // @Description: • Experts: 0.6+ for maximum operational efficiency
+    // @Description: • Always test gain settings in safe environment before operations
     // @User: Standard
     // @Range: 0.1 1.0
+    // @Increment: 0.05
+    // @RebootRequired: False
     GSCALAR(gain_default, "JS_GAIN_DEFAULT", 0.5),
 
     // @Param: JS_GAIN_MAX
@@ -334,10 +893,60 @@ const AP_Param::Info Sub::var_info[] = {
 
     // @Param: JS_LIGHTS_STEPS
     // @DisplayName: Lights brightness steps
-    // @Description: Number of steps in brightness between minimum and maximum brightness
+    // @Description: Number of discrete brightness levels available when adjusting LED lights using joystick buttons or assigned controls. This parameter determines the granularity of light control, affecting both precision of illumination adjustment and operational convenience during underwater missions.
+    // @Description: 
+    // @Description: Underwater Lighting Context:
+    // @Description: • Visibility Control: Fine-tuning illumination for optimal visual conditions
+    // @Description: • Camera Operations: Adjusting lighting for video recording and photography
+    // @Description: • Power Management: Controlling LED power consumption for extended missions
+    // @Description: • Marine Life: Minimizing disturbance through appropriate light levels
+    // @Description: 
+    // @Description: Step Count Guidelines:
+    // @Description: • 3-4 steps: Basic control (Off, Low, Medium, High) - Simple operations
+    // @Description: • 5-8 steps: Standard control providing good balance of precision and simplicity
+    // @Description: • 8-10 steps: Fine control for professional photography and detailed inspection
+    // @Description: • 10 steps: Maximum precision for scientific and commercial applications
+    // @Description: 
+    // @Description: Operational Applications:
+    // @Description: • Scientific Work: More steps (8-10) for precise illumination control
+    // @Description: • General Operations: Medium steps (5-7) for practical light adjustment
+    // @Description: • Training: Fewer steps (3-5) to simplify controls for new operators
+    // @Description: • Emergency: Ensure rapid access to maximum brightness when needed
+    // @Description: 
+    // @Description: Integration with Control Systems:
+    // @Description: • Works with joystick button functions for light control
+    // @Description: • Coordinated with servo output channels assigned to lights
+    // @Description: • May integrate with automatic camera exposure systems
+    • @Description: • Can be controlled via ground control station commands
+    // @Description: 
+    // @Description: Underwater Lighting Considerations:
+    // @Description: • Water Absorption: Light intensity reduces rapidly with distance underwater
+    // @Description: • Backscatter: High intensity lights can create glare in turbid water
+    // @Description: • Color Temperature: LED color affects underwater visibility and camera quality
+    // @Description: • Marine Life Impact: Excessive lighting may disturb sensitive organisms
+    // @Description: 
+    // @Description: Power Management:
+    // @Description: • Lower brightness steps conserve battery power
+    // @Description: • Stepped control allows balancing illumination needs with endurance
+    // @Description: • Consider thermal effects of high-power LED operation
+    // @Description: • Integration with battery monitoring for power-aware lighting
+    // @Description: 
+    // @Description: Button Assignment Workflow:
+    // @Description: • Assign joystick buttons to lights_increase and lights_decrease functions
+    // @Description: • Step through brightness levels by pressing assigned buttons
+    // @Description: • Current brightness level may be displayed on GCS or OSD
+    // @Description: • Brightness range defined by servo output channel configuration
+    // @Description: 
+    // @Description: Configuration Examples:
+    // @Description: • Basic ROV: 4 steps (Off, 33%, 66%, 100%) for simple operation
+    // @Description: • Scientific ROV: 8 steps providing 12.5% increments for precise control
+    // @Description: • Professional ROV: 10 steps (10% increments) for maximum flexibility
+    // @Description: • Training ROV: 3 steps (Off, 50%, 100%) to minimize complexity
     // @User: Standard
     // @Range: 1 10
-    // @Units: PWM
+    // @Increment: 1
+    // @Units: steps
+    // @RebootRequired: False
     GSCALAR(lights_steps, "JS_LIGHTS_STEPS", 8),
 
     // @Param: JS_THR_GAIN
@@ -349,7 +958,55 @@ const AP_Param::Info Sub::var_info[] = {
 
     // @Param: FRAME_CONFIG
     // @DisplayName: Frame configuration
-    // @Description: Set this parameter according to your vehicle/motor configuration
+    // @Description: Defines the vehicle's thruster configuration and motor mixing algorithms. This critical parameter must match the physical thruster arrangement and determines how pilot inputs are translated into individual thruster commands. Incorrect configuration will result in unpredictable vehicle behavior and potential loss of control.
+    // @Description: 
+    // @Description: Frame Configuration Options:
+    // @Description: • BlueROV1 (0): Original BlueROV with 4 horizontal + 2 vertical thrusters
+    // @Description: • Vectored (1): Standard vectored thruster arrangement for full 6DOF control
+    // @Description: • Vectored_6DOF (2): Full 6-degrees-of-freedom thruster configuration
+    // @Description: • Vectored_6DOF_90 (3): 6DOF configuration rotated 90 degrees
+    // @Description: • SimpleROV-3 (4): Simplified 3-thruster configuration for basic movement
+    // @Description: • SimpleROV-4 (5): 4-thruster configuration for enhanced control
+    // @Description: • SimpleROV-5 (6): 5-thruster configuration balancing complexity and capability
+    // @Description: • Custom (7): User-defined thruster configuration requiring custom mixing
+    // @Description: 
+    // @Description: Thruster Configuration Impact:
+    // @Description: • Controls mapping of pilot inputs (roll, pitch, yaw, throttle) to thrusters
+    // @Description: • Determines vehicle's degrees of freedom and maneuverability
+    // @Description: • Affects power distribution and efficiency characteristics
+    // @Description: • Influences redundancy and fault tolerance capabilities
+    // @Description: 
+    // @Description: Configuration Selection Guidelines:
+    // @Description: • BlueROV1: Original BlueROV hardware configuration
+    // @Description: • Vectored: Most common configuration for general-purpose ROVs
+    // @Description: • Vectored_6DOF: Full maneuverability for complex inspection tasks
+    // @Description: • SimpleROV configurations: Cost-effective designs with reduced capability
+    // @Description: • Custom: Advanced users with non-standard thruster arrangements
+    // @Description: 
+    // @Description: Safety Considerations:
+    // @Description: • CRITICAL: Must match actual vehicle thruster configuration exactly
+    // @Description: • Incorrect setting causes unpredictable movement and loss of control
+    // @Description: • Test in safe environment after any configuration changes
+    // @Description: • Verify thruster directions match expected movement patterns
+    // @Description: • Requires reboot to take effect - plan configuration changes carefully
+    // @Description: 
+    // @Description: Degrees of Freedom by Configuration:
+    // @Description: • SimpleROV-3/4: Limited DOF, typically forward/back, up/down, yaw
+    // @Description: • Vectored: 5-6 DOF depending on thruster arrangement
+    // @Description: • Vectored_6DOF: Full 6 DOF including lateral translation and roll
+    // @Description: • Custom: Variable based on specific thruster configuration
+    // @Description: 
+    // @Description: Integration Requirements:
+    // @Description: • Must coordinate with motor output channel assignments (SERVO functions)
+    // @Description: • Requires proper ESC calibration for all configured thrusters
+    // @Description: • Motor direction settings must match frame configuration expectations
+    // @Description: • Thrust curve parameters should be optimized for chosen configuration
+    // @Description: 
+    // @Description: Configuration Testing Protocol:
+    // @Description: • Use Motor Test function to verify each thruster direction
+    // @Description: • Test all movement axes (forward/back, left/right, up/down, rotations)
+    // @Description: • Verify movement directions match pilot input expectations
+    // @Description: • Test in Stabilize mode before attempting advanced flight modes
     // @User: Standard
     // @RebootRequired: True
     // @Values: 0:BlueROV1, 1:Vectored, 2:Vectored_6DOF, 3:Vectored_6DOF_90, 4:SimpleROV-3, 5:SimpleROV-4, 6:SimpleROV-5, 7:Custom
@@ -677,16 +1334,112 @@ const AP_Param::Info Sub::var_info[] = {
 
     // @Param: RNGFND_SQ_MIN
     // @DisplayName: Rangefinder signal quality minimum
-    // @Description: Minimum signal quality for good rangefinder readings
+    // @Description: Minimum signal quality threshold for accepting rangefinder distance measurements. This parameter filters out poor-quality readings that could cause erratic behavior in altitude control, collision avoidance, and bottom-following modes. Signal quality is typically affected by target surface properties, beam angle, and environmental conditions.
+    // @Description: 
+    // @Description: Underwater Rangefinder Context:
+    // @Description: • Bottom Detection: Critical for bottom-following and collision avoidance
+    // @Description: • Surface Reflectance: Different bottom types produce varying signal quality
+    // @Description: • Water Clarity: Turbidity and particles affect acoustic and optical sensors
+    // @Description: • Mounting Position: Sensor angle and location influence signal quality
+    // @Description: 
+    // @Description: Signal Quality Factors:
+    // @Description: • Target Surface: Hard, flat surfaces provide best signal quality
+    // @Description: • Beam Angle: Perpendicular beams give strongest return signals
+    // @Description: • Environmental Noise: Marine life, debris, and water movement affect readings
+    // @Description: • Sensor Technology: Sonar vs optical sensors have different quality characteristics
+    // @Description: 
+    // @Description: Quality Threshold Guidelines:
+    // @Description: • 0-20: Very permissive, accepts most readings - Use only in controlled environments
+    // @Description: • 20-40: Moderate filtering, balances availability with accuracy
+    // @Description: • 40-60: Standard filtering for most underwater operations (default range)
+    // @Description: • 60-80: Strict filtering for precision applications
+    // @Description: • 80-100: Very strict, only highest quality readings accepted
+    // @Description: 
+    // @Description: Operational Considerations:
+    // @Description: • Rocky/uneven terrain: Lower thresholds to maintain readings
+    // @Description: • Muddy/soft bottoms: May require lower thresholds due to poor reflection
+    // @Description: • Clear water/hard bottom: Can use higher thresholds for accuracy
+    // @Description: • Turbid water: Lower thresholds to maintain sensor functionality
+    // @Description: 
+    // @Description: Safety and Performance Impact:
+    // @Description: • Too high: May lose bottom detection in challenging conditions
+    // @Description: • Too low: Poor readings may cause erratic altitude control behavior
+    // @Description: • Balance between sensor availability and measurement accuracy
+    // @Description: • Critical for safe operation in bottom-following modes
+    // @Description: 
+    // @Description: Integration with Other Systems:
+    // @Description: • Works with SURFTRAK mode for bottom-following operations
+    // @Description: • Supports collision avoidance systems
+    // @Description: • Integrates with altitude hold functionality
+    // @Description: • May be used for precision landing operations
+    // @Description: 
+    // @Description: Sensor-Specific Recommendations:
+    // @Description: • Acoustic sensors: 30-50 for most underwater applications
+    // @Description: • Optical sensors: 40-60 depending on water clarity
+    // @Description: • Multi-beam sonar: 20-40 due to multiple beam processing
+    // @Description: • Test specific sensor performance in operational environment
     // @Range: 0 100
+    // @Increment: 5
     // @User: Advanced
+    // @RebootRequired: False
     GSCALAR(rangefinder_signal_min, "RNGFND_SQ_MIN", RANGEFINDER_SIGNAL_MIN_DEFAULT),
 
     // @Param: SURFTRAK_DEPTH
     // @DisplayName: SURFTRAK minimum depth
-    // @Description: Minimum depth to engage SURFTRAK mode
+    // @Description: Minimum water depth required before SURFTRAK mode can be engaged. This safety parameter prevents activation of bottom-following mode when the vehicle is too close to the surface, which could cause surface breaching or loss of control. SURFTRAK mode maintains a constant altitude above the bottom using downward-facing rangefinder sensors.
+    // @Description: 
+    // @Description: SURFTRAK Mode Context:
+    // @Description: • Bottom Following: Maintains constant altitude above seafloor or lake bottom
+    // @Description: • Survey Operations: Enables consistent sensor distance for mapping and inspection
+    // @Description: • Collision Avoidance: Prevents vehicle from contacting bottom during operations
+    // @Description: • Automated Navigation: Allows autonomous bottom-following missions
+    // @Description: 
+    // @Description: Minimum Depth Safety:
+    // @Description: • Surface Protection: Prevents mode activation when close to surface
+    // @Description: • Sensor Range: Ensures adequate space for rangefinder operation
+    // @Description: • Control Authority: Provides room for altitude corrections without surfacing
+    // @Description: • Emergency Clearance: Allows space for emergency ascent if needed
+    // @Description: 
+    // @Description: Depth Selection Guidelines:
+    // @Description: • 200-300 cm: Conservative setting for most operations (provides 2-3m clearance)
+    // @Description: • 150-200 cm: Standard operational setting balancing safety and capability
+    // @Description: • 100-150 cm: Aggressive setting for shallow water operations
+    // @Description: • 300+ cm: Very conservative for deep water or training operations
+    // @Description: 
+    // @Description: Operational Considerations:
+    // @Description: • Water Depth: Must have adequate total depth for safe operation
+    // @Description: • Bottom Terrain: Consider maximum expected bottom variations
+    // @Description: • Sensor Range: Ensure rangefinder can operate effectively at chosen depth
+    // @Description: • Mission Profile: Survey work may require different depth than transit
+    // @Description: 
+    // @Description: Safety Considerations:
+    // @Description: • Too shallow: Risk of surface breaching during bottom-following
+    // @Description: • Too deep: May unnecessarily limit operational capability
+    // @Description: • Consider maximum wave height when operating near surface
+    // @Description: • Account for tidal variations in coastal operations
+    // @Description: 
+    // @Description: Integration Requirements:
+    // @Description: • Requires functioning downward-facing rangefinder sensor
+    // @Description: • Works with depth sensors for accurate depth determination
+    // @Description: • Coordinates with altitude hold control systems
+    // @Description: • May interact with collision avoidance systems
+    // @Description: 
+    // @Description: Environmental Factors:
+    // @Description: • Lake Operations: Consider thermoclines affecting buoyancy
+    // @Description: • Ocean Operations: Account for waves and surface conditions
+    // @Description: • River Operations: Consider current effects on vehicle stability
+    // @Description: • Confined Spaces: May need reduced depth for overhead clearance
+    // @Description: 
+    // @Description: Mission Applications:
+    // @Description: • Benthic Surveys: Maintains consistent altitude above seafloor
+    // @Description: • Pipeline Inspection: Follows bottom contours at safe altitude
+    // @Description: • Archaeological Work: Precise bottom-following for artifact discovery
+    // @Description: • Environmental Monitoring: Consistent sensor positioning above bottom
     // @Units: cm
+    // @Range: 50 1000
+    // @Increment: 10
     // @User: Standard
+    // @RebootRequired: False
     GSCALAR(surftrak_depth, "SURFTRAK_DEPTH", SURFTRAK_DEPTH_DEFAULT),
 #endif
 
