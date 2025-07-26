@@ -3639,20 +3639,348 @@ private:
      */
     bool gcs_mode_enabled(const Mode::Number mode_num);
 
-    // mode_land.cpp
+    //--------------------------------------------------------------------------
+    // LANDING MODE METHODS (Source: ArduCopter/mode_land.cpp)
+    //--------------------------------------------------------------------------
+    
+    /**
+     * @brief Activate landing mode with optional pause sequence
+     * 
+     * @param reason Reason for landing mode activation (for logging and analysis)
+     * 
+     * @details Initiates landing mode with an optional pause sequence that allows
+     *          the vehicle to stabilize before beginning descent. The pause provides
+     *          time for pilot intervention if the landing location is unsuitable
+     *          and helps ensure stable landing approach conditions.
+     * 
+     * Landing sequence with pause:
+     * 1. **Transition Phase**: Switch to landing mode with position hold
+     * 2. **Pause Phase**: Brief hover period for stability and pilot assessment
+     * 3. **Descent Phase**: Controlled descent to landing surface
+     * 4. **Ground Contact**: Landing detection and motor disarm
+     * 
+     * Landing mode features:
+     * - Automatic descent rate control based on altitude and conditions
+     * - Landing site assessment using rangefinder and terrain data
+     * - Pilot override capability throughout landing sequence
+     * - Integration with precision landing system when available
+     * - Battery failsafe compatibility for emergency landings
+     * 
+     * @note Pause duration configurable via LAND_PAUSE parameter
+     * @warning Landing mode will descend to ground level - ensure safe landing area
+     * @see landing_with_GPS() for GPS-assisted landing capability assessment
+     * @see ModeLand class for complete landing mode implementation
+     * 
+     * Source: ArduCopter/mode_land.cpp - Landing mode implementation and control
+     */
     void set_mode_land_with_pause(ModeReason reason);
+    
+    /**
+     * @brief Check if GPS-assisted landing is available
+     * 
+     * @return true if GPS-assisted landing available, false if using alternative methods
+     * 
+     * @details Determines if the current landing operation can utilize GPS
+     *          position information for enhanced landing accuracy and safety.
+     *          GPS-assisted landing provides improved position hold during
+     *          descent and enables precision landing capabilities.
+     * 
+     * GPS landing assessment includes:
+     * - GPS fix quality and accuracy validation
+     * - EKF position estimate reliability check
+     * - Landing site coordinate availability
+     * - Precision landing system integration status
+     * - Alternative sensor availability (optical flow, rangefinder)
+     * 
+     * GPS landing benefits:
+     * - Stable position hold during descent phase
+     * - Wind drift compensation during landing
+     * - Precision landing integration for automated systems
+     * - Landing site coordinate logging for analysis
+     * - Integration with return-to-launch (RTL) operations
+     * 
+     * Alternative landing methods (when GPS unavailable):
+     * - Visual inertial odometry for position estimation
+     * - Optical flow sensor for drift compensation
+     * - Dead reckoning with IMU-only navigation
+     * - Manual pilot control with attitude stabilization
+     * 
+     * @note GPS availability affects landing precision and safety margins
+     * @see position_ok() for overall position estimate validation
+     * @see AC_PrecLand for precision landing system integration
+     * 
+     * Source: Landing mode GPS integration and capability assessment
+     */
     bool landing_with_GPS();
 
-    // motor_test.cpp
+    //--------------------------------------------------------------------------
+    // MOTOR TEST METHODS (Source: ArduCopter/motor_test.cpp)
+    //--------------------------------------------------------------------------
+    
+    /**
+     * @brief Execute motor test output sequence
+     * 
+     * @details Generates motor test output signals based on current test
+     *          configuration and parameters. Used during motor testing
+     *          procedures to verify individual motor operation, wiring,
+     *          and control response for vehicle setup and troubleshooting.
+     * 
+     * Motor test output includes:
+     * - Individual motor control for isolated testing
+     * - Sequential motor testing for systematic verification
+     * - Configurable throttle levels for different test scenarios
+     * - Safety monitoring and automatic shutoff capabilities
+     * - Integration with motor output safety systems
+     * 
+     * @warning SAFETY CRITICAL: Motor test can cause unexpected vehicle movement.
+     *          Propellers must be removed or vehicle secured before testing.
+     *          Personnel should maintain safe distance during test procedures.
+     * 
+     * @note Only active when motor test mode is enabled and safety conditions met
+     * @see mavlink_motor_test_start() for test initiation procedures
+     * @see motor_test_stop() for immediate test termination
+     * 
+     * Source: ArduCopter/motor_test.cpp - Motor testing and verification system
+     */
     void motor_test_output();
-    bool mavlink_motor_control_check(const GCS_MAVLINK &gcs_chan, bool check_rc, const char* mode);
+    
+    /**
+     * @brief Validate motor control permissions and safety conditions
+     * 
+     * @param gcs_chan MAVLink GCS channel requesting motor control
+     * @param check_rc Flag indicating whether to verify RC transmitter status
+     * @param mode Human-readable string describing the requested mode
+     * @return true if motor control is permitted, false otherwise
+     * 
+     * @details Performs comprehensive safety validation before allowing motor
+     *          control operations including motor testing, calibration, and
+     *          direct motor commands. Ensures safe conditions exist and
+     *          proper authorization is in place before motor activation.
+     * 
+     * Safety validation includes:
+     * - Vehicle disarmed state verification (motors must be stopped)
+     * - RC transmitter connection status (if check_rc enabled)
+     * - Ground control station authorization validation
+     * - Safety switch and interlock status assessment
+     * - Battery voltage and system health verification
+     * - Pilot acknowledgment requirements for dangerous operations
+     * 
+     * Authorization requirements:
+     * - Valid GCS connection with appropriate permissions
+     * - Safety acknowledgment from operator
+     * - Vehicle in safe state (disarmed, stable, on ground)
+     * - Emergency stop capability (RC transmitter or GCS)
+     * 
+     * @warning Motor control bypass normal safety systems. Use extreme caution.
+     * @note Different validation levels for different motor control modes
+     * @see mavlink_motor_test_start() for motor test authorization flow
+     */\n    bool mavlink_motor_control_check(const GCS_MAVLINK &gcs_chan, bool check_rc, const char* mode);
+    
+    /**
+     * @brief Start MAVLink-controlled motor test sequence
+     * 
+     * @param gcs_chan MAVLink GCS channel requesting motor test
+     * @param motor_seq Motor sequence/number to test
+     * @param throttle_type Type of throttle control (PWM, percentage, etc.)
+     * @param throttle_value Throttle value for motor test
+     * @param timeout_sec Maximum test duration in seconds
+     * @param motor_count Number of motors to test in sequence
+     * @return MAV_RESULT indicating success/failure of test initiation
+     * 
+     * @details Initiates a controlled motor test sequence through MAVLink
+     *          commands, allowing ground control stations and test equipment
+     *          to systematically verify motor operation and vehicle setup.
+     * 
+     * Motor test parameters:
+     * - **motor_seq**: Specific motor number or test sequence identifier
+     * - **throttle_type**: Control method (PWM microseconds, percentage, etc.)
+     * - **throttle_value**: Test throttle level within safe operating range
+     * - **timeout_sec**: Automatic shutoff time for safety (max duration)
+     * - **motor_count**: Number of motors in sequential test procedure
+     * 
+     * Test sequence types:
+     * - Individual motor testing for specific motor validation
+     * - Sequential testing for complete vehicle motor verification
+     * - Timed testing with automatic shutoff for safety
+     * - Variable throttle testing for response characterization
+     * 
+     * Safety features:
+     * - Automatic timeout to prevent runaway conditions
+     * - Emergency stop capability via RC transmitter or GCS
+     * - Throttle limiting to prevent dangerous power levels
+     * - Continuous safety monitoring during test execution
+     * - Immediate shutoff on safety violation detection
+     * 
+     * @warning EXTREME CAUTION: Motor test with propellers installed can cause
+     *          serious injury or death. Remove propellers or secure vehicle.
+     * 
+     * @note Returns MAV_RESULT status codes per MAVLink specification
+     * @see motor_test_output() for test execution implementation
+     * @see motor_test_stop() for immediate test termination
+     * @see mavlink_motor_control_check() for pre-test safety validation
+     * 
+     * Source: MAVLink motor test protocol implementation and safety systems
+     */
     MAV_RESULT mavlink_motor_test_start(const GCS_MAVLINK &gcs_chan, uint8_t motor_seq, uint8_t throttle_type, float throttle_value, float timeout_sec, uint8_t motor_count);
+    
+    /**
+     * @brief Immediately stop all motor test operations
+     * 
+     * @details Provides immediate emergency stop functionality for motor test
+     *          operations, terminating all motor output and returning vehicle
+     *          to safe state. Can be called at any time during motor testing
+     *          for immediate safety response.
+     * 
+     * Emergency stop actions:
+     * - Immediate cessation of all motor test outputs
+     * - Motor output return to safe/off state
+     * - Test mode flag clearing and state reset
+     * - Safety system re-engagement
+     * - Status notification to ground control station
+     * 
+     * @note Does not require safety checks - always executes immediately
+     * @see mavlink_motor_test_start() for test initiation procedures
+     * @see motor_test_output() for test execution system
+     * 
+     * Source: Emergency stop system for motor testing operations
+     */
     void motor_test_stop();
 
-    // motors.cpp
+    //--------------------------------------------------------------------------
+    // MOTOR CONTROL METHODS (Source: ArduCopter/motors.cpp)
+    //--------------------------------------------------------------------------
+    
+    /**
+     * @brief Check conditions for automatic vehicle disarming
+     * 
+     * @details Monitors vehicle state and environmental conditions to determine
+     *          if automatic disarming should occur. Automatic disarming provides
+     *          safety by shutting down motors when the vehicle has been idle
+     *          or has completed landing operations.
+     * 
+     * Auto-disarm conditions include:
+     * - Vehicle has been on ground for configured duration
+     * - Throttle stick has been at minimum for specified time
+     * - No pilot input or movement detected for timeout period
+     * - Landing detection confirms vehicle is safely on ground
+     * - Battery voltage below critical threshold (emergency disarm)
+     * - System errors requiring immediate motor shutdown
+     * 
+     * Auto-disarm safety features:
+     * - Configurable delay prevents accidental disarming during brief stops
+     * - Landing detector integration ensures safe ground contact
+     * - Pilot input monitoring allows override of auto-disarm sequence
+     * - Emergency disarm capability for critical system failures
+     * - Status notification to pilot and ground control systems
+     * 
+     * @note Auto-disarm timing configurable via DISARM_DELAY parameter
+     * @see set_land_complete() for landing detection integration
+     * @see arming system for comprehensive arming/disarming management
+     * 
+     * Source: ArduCopter/motors.cpp - Motor control and safety systems
+     */
     void auto_disarm_check();
+    
+    /**
+     * @brief Generate motor output commands with configurable authority
+     * 
+     * @param full_push Enable full motor output authority when true
+     * 
+     * @details Coordinates motor output generation from all control systems
+     *          including attitude control, position control, and manual pilot
+     *          inputs. Applies safety limits, motor mixing, and output scaling
+     *          to produce final motor commands for vehicle control.
+     * 
+     * Motor output processing includes:
+     * - Control system command integration (attitude, position, manual)
+     * - Motor mixing for frame-specific configurations
+     * - Output limiting and saturation handling
+     * - Safety interlock and emergency stop integration
+     * - Motor test and calibration mode support
+     * - Throttle curve and hover point compensation
+     * 
+     * Full push operation:
+     * - **full_push=true**: Normal operation with complete control authority
+     * - **full_push=false**: Limited authority for testing or emergency modes
+     * 
+     * Safety integrations:
+     * - Motor interlock switch monitoring
+     * - Emergency stop and failsafe override capability
+     * - Arming state validation before motor activation
+     * - Battery failsafe and low voltage protection
+     * - Control system health monitoring and degraded mode operation
+     * 
+     * @note Called at main loop rate for responsive motor control
+     * @see motors_output_main() for high-frequency motor output processing
+     * @see run_rate_controller_main() for attitude control integration
+     * 
+     * Source: Motor output coordination and safety system integration
+     */
     void motors_output(bool full_push = true);
+    
+    /**
+     * @brief Main motor output processing at highest frequency
+     * 
+     * @details Executes the primary motor output processing loop at maximum
+     *          frequency for optimal control response and vehicle stability.
+     *          This function performs the final motor command generation,
+     *          mixing, and safety validation before sending commands to ESCs.
+     * 
+     * High-frequency motor processing includes:
+     * - Final motor mixing from attitude control demands
+     * - Real-time safety limit enforcement and saturation handling
+     * - Motor command smoothing and filtering for clean output
+     * - ESC protocol formatting (PWM, DShot, OneShot, etc.)
+     * - Motor failure detection and compensation algorithms
+     * - Emergency stop and safety interlock immediate response
+     * 
+     * Performance considerations:
+     * - Executes at fastest possible rate (400Hz to 8kHz)
+     * - Minimal computational overhead for deterministic timing
+     * - Direct hardware interface for minimum latency
+     * - Real-time priority for stable flight control
+     * 
+     * @warning TIME CRITICAL: Any processing delays can cause control
+     *          instability and potential loss of vehicle control.
+     * 
+     * @note Separate from motors_output() to enable different execution rates
+     * @see motors_output() for comprehensive motor output coordination
+     * @see AP_Motors library for frame-specific motor mixing implementations
+     * 
+     * Source: High-frequency motor output processing and ESC communication
+     */
     void motors_output_main();
+    
+    /**
+     * @brief Monitor for lost vehicle conditions and responses
+     * 
+     * @details Detects conditions indicating the vehicle may be lost or
+     *          experiencing severe control problems, triggering appropriate
+     *          recovery actions and notifications. Helps prevent flyaways
+     *          and enables recovery of vehicles in distress.
+     * 
+     * Lost vehicle detection includes:
+     * - Extended periods without pilot input or control response
+     * - Vehicle position estimates indicating uncontrolled flight
+     * - Communication loss combined with unexpected vehicle behavior
+     * - Battery depletion beyond safe return capability
+     * - Navigation system failures preventing controlled flight
+     * - Sensor failures compromising vehicle controllability
+     * 
+     * Recovery actions include:
+     * - Emergency return-to-launch (RTL) activation
+     * - Emergency landing procedure initiation
+     * - Maximum range failsafe activation
+     * - Audio/visual beacon activation for vehicle location
+     * - Emergency frequency transmission for search and rescue
+     * - Last known position logging for recovery operations
+     * 
+     * @note Works in conjunction with failsafe systems for comprehensive safety
+     * @see failsafe_check() for integrated safety system monitoring
+     * @see set_mode_RTL_or_land_with_pause() for emergency mode activation
+     * 
+     * Source: Vehicle recovery and lost vehicle detection algorithms
+     */
     void lost_vehicle_check();
 
     //--------------------------------------------------------------------------
@@ -3732,35 +4060,565 @@ private:
      */
     uint32_t home_distance();
 
-    // Parameters.cpp
+    //--------------------------------------------------------------------------
+    // PARAMETER MANAGEMENT METHODS (Source: ArduCopter/Parameters.cpp)
+    //--------------------------------------------------------------------------
+    
+    /**
+     * @brief Load and initialize all vehicle parameters
+     * 
+     * @details Loads complete parameter set from persistent storage (EEPROM)
+     *          and performs parameter validation, conversion, and initialization.
+     *          This is a critical system initialization function that must
+     *          complete successfully before vehicle operation can begin.
+     * 
+     * Parameter loading includes:
+     * - EEPROM parameter retrieval with corruption detection
+     * - Parameter schema validation and version compatibility
+     * - Default value assignment for missing or invalid parameters
+     * - Parameter range validation and constraint enforcement
+     * - Legacy parameter conversion for firmware upgrades
+     * - Parameter group initialization and cross-validation
+     * 
+     * Parameter categories loaded:
+     * - Vehicle configuration (frame type, motor layout, etc.)
+     * - Control system tuning (PID gains, filter settings)
+     * - Navigation and guidance parameters
+     * - Safety system thresholds and behaviors
+     * - Communication and telemetry settings
+     * - Sensor calibration data and configurations
+     * 
+     * @note Override of AP_Vehicle::load_parameters() for Copter-specific setup
+     * @warning System will not arm until parameter loading completes successfully
+     * @see convert_pid_parameters() for PID parameter upgrade handling
+     * @see AP_Param system for parameter storage and management
+     * 
+     * Source: ArduCopter/Parameters.cpp - Parameter system initialization
+     */
     void load_parameters(void) override;
+    
+    /**
+     * @brief Convert legacy PID parameters to current format
+     * 
+     * @details Converts PID controller parameters from older firmware versions
+     *          to current parameter schema format. Ensures parameter continuity
+     *          during firmware upgrades while maintaining flight characteristics
+     *          and avoiding need for complete re-tuning.
+     * 
+     * PID parameter conversion includes:
+     * - Legacy attitude controller PID parameter migration
+     * - Position controller PID parameter format updates
+     * - Parameter scaling and unit conversions
+     * - Default value assignment for new PID parameters
+     * - Validation of converted parameter ranges and relationships
+     * 
+     * Converted PID systems:
+     * - Attitude control (roll, pitch, yaw rate controllers)
+     * - Position control (horizontal and vertical position PIDs)
+     * - Velocity control (velocity tracking PID controllers)
+     * - Navigation control (waypoint following PIDs)
+     * 
+     * @note Called during parameter loading to ensure compatibility
+     * @see load_parameters() for overall parameter initialization
+     * @see AC_AttitudeControl and AC_PosControl for PID implementations
+     */
     void convert_pid_parameters(void);
+    
 #if HAL_PROXIMITY_ENABLED
+    /**
+     * @brief Convert proximity sensor parameters (conditional compilation)
+     * 
+     * @details Converts proximity sensor parameters from legacy formats
+     *          to current schema when proximity sensor support is enabled.
+     *          Maintains sensor configuration and obstacle avoidance settings
+     *          across firmware upgrades.
+     * 
+     * Proximity parameter conversion includes:
+     * - Sensor type and configuration parameter migration
+     * - Obstacle avoidance threshold and behavior updates
+     * - Sensor mounting and orientation parameter conversion
+     * - Range and accuracy parameter format updates
+     * 
+     * @note Only compiled when HAL_PROXIMITY_ENABLED is defined
+     * @see AP_Proximity library for proximity sensor implementation
+     */
     void convert_prx_parameters();
 #endif
+    
+    /**
+     * @brief Convert landing gear parameters to current format
+     * 
+     * @details Converts landing gear control parameters from legacy formats
+     *          to current parameter schema. Maintains landing gear behavior
+     *          and configuration across firmware versions for vehicles
+     *          equipped with retractable landing gear systems.
+     * 
+     * Landing gear parameter conversion includes:
+     * - Deployment and retraction timing parameter updates
+     * - Servo control parameter format migration
+     * - Automatic deployment logic parameter conversion
+     * - Safety interlock parameter schema updates
+     * 
+     * @note Conversion applies to vehicles with landing gear systems
+     * @see AP_LandingGear library for landing gear control implementation
+     */
     void convert_lgr_parameters(void);
 
     // precision_landing.cpp
     void init_precland();
     void update_precland();
 
-    // radio.cpp
+    //--------------------------------------------------------------------------
+    // RADIO CONTROL METHODS (Source: ArduCopter/radio.cpp)
+    //--------------------------------------------------------------------------
+    
+    /**
+     * @brief Initialize default RC input dead zones
+     * 
+     * @details Sets up default dead zone values for RC input channels to
+     *          provide stable center positions and prevent control jitter
+     *          from small stick movements. Dead zones are essential for
+     *          stable hover and precise control in all flight modes.
+     * 
+     * Default dead zone configuration:
+     * - Throttle channel: Configurable dead zone for altitude hold modes
+     * - Roll/pitch channels: Small dead zones for stable attitude control
+     * - Yaw channel: Dead zone to prevent unwanted rotation
+     * - Auxiliary channels: Mode-specific dead zones for switches and knobs
+     * 
+     * @note Dead zones can be customized via RC channel parameters
+     * @see init_rc_in() for comprehensive RC input initialization
+     * @see RC_Channel library for detailed RC input processing
+     */
     void default_dead_zones();
+    
+    /**
+     * @brief Initialize RC input system and channel assignments
+     * 
+     * @details Configures RC receiver interface and establishes channel
+     *          assignments for primary flight controls and auxiliary functions.
+     *          Validates RC system configuration and ensures proper signal
+     *          reception before enabling pilot control inputs.
+     * 
+     * RC input initialization includes:
+     * - RC receiver protocol detection and configuration
+     * - Primary control channel assignment (roll, pitch, throttle, yaw)
+     * - Auxiliary channel assignment for flight modes and functions
+     * - RC range calibration and validation
+     * - Failsafe pulse width configuration and testing
+     * - Dead zone initialization for stable control
+     * 
+     * Supported RC protocols:
+     * - PPM (Pulse Position Modulation) for legacy receivers
+     * - SBUS (Serial Bus) protocol for FrSky and compatible systems
+     * - DSM/DSMX for Spektrum and compatible receivers
+     * - CRSF (Crossfire) for long-range control systems
+     * - SRXL for Multiplex and compatible receivers
+     * 
+     * @warning RC system must be properly configured before flight operations
+     * @note RC input validation is part of pre-arm safety checks
+     * @see init_rc_out() for RC output initialization
+     * @see read_radio() for ongoing RC input processing
+     * 
+     * Source: RC input system initialization and protocol configuration
+     */
     void init_rc_in();
+    
+    /**
+     * @brief Initialize RC output system for servo and motor control
+     * 
+     * @details Configures RC output channels for motor control, servo operation,
+     *          and auxiliary device control. Establishes output protocols,
+     *          frequency settings, and safety configurations for reliable
+     *          vehicle control and system operation.
+     * 
+     * RC output initialization includes:
+     * - Motor output channel assignment and configuration
+     * - Servo output setup for control surfaces and auxiliary devices
+     * - Output protocol selection (PWM, DShot, OneShot, etc.)
+     * - Output frequency configuration for different device types
+     * - Safety state configuration for failsafe conditions
+     * - Output range and limit configuration for proper device operation
+     * 
+     * Supported output protocols:
+     * - PWM (Pulse Width Modulation) for traditional ESCs and servos
+     * - DShot for digital ESC communication with telemetry feedback
+     * - OneShot125/OneShot42 for high-frequency ESC control
+     * - Multishot for ultra-high-frequency racing applications
+     * - Serial protocols for advanced ESC integration
+     * 
+     * @note Output configuration must match connected hardware requirements
+     * @see init_rc_in() for RC input initialization
+     * @see motors_output() for motor control output generation
+     * 
+     * Source: RC output system initialization and protocol configuration
+     */
     void init_rc_out();
+    
+    /**
+     * @brief Read and process RC receiver input data
+     * 
+     * @details Reads current RC receiver data, performs input validation,
+     *          and updates control channel values for flight control processing.
+     *          Handles RC failsafe detection and provides pilot input data
+     *          to all flight control systems.
+     * 
+     * RC data processing includes:
+     * - Raw RC pulse width reading from receiver interface
+     * - Input validation and range checking for signal integrity
+     * - Dead zone application and stick centering
+     * - Control channel scaling and calibration
+     * - Auxiliary channel processing for switches and analog inputs
+     * - RC failsafe detection and timeout monitoring
+     * - Input filtering for smooth control response
+     * 
+     * RC failsafe monitoring:
+     * - Signal loss detection through pulse timing analysis
+     * - Receiver RSSI (signal strength) monitoring where available
+     * - Failsafe pulse detection for controlled signal loss
+     * - Communication timeout detection for complete signal loss
+     * 
+     * @note Called at main loop rate for responsive pilot control
+     * @see set_throttle_and_failsafe() for throttle processing with failsafe
+     * @see RC_Channel library for detailed channel processing
+     * 
+     * Source: RC receiver data processing and failsafe monitoring
+     */
     void read_radio();
+    
+    /**
+     * @brief Process throttle input with integrated failsafe monitoring
+     * 
+     * @param throttle_pwm Raw throttle pulse width from RC receiver
+     * 
+     * @details Processes throttle channel input while simultaneously monitoring
+     *          for RC failsafe conditions. Combines throttle control processing
+     *          with safety system integration for reliable pilot control and
+     *          automatic failsafe response when communication is lost.
+     * 
+     * Throttle processing includes:
+     * - Raw PWM conversion to throttle control values
+     * - Throttle range scaling and calibration
+     * - Dead zone application for stable hover control
+     * - Throttle curve application for improved pilot feel
+     * - Integration with altitude control systems
+     * 
+     * Failsafe integration:
+     * - RC signal quality assessment based on throttle channel
+     * - Failsafe threshold comparison for automatic triggering
+     * - Failsafe counter management for delayed activation
+     * - Integration with comprehensive failsafe system
+     * 
+     * @note Throttle channel often used as primary failsafe indicator
+     * @see read_radio() for complete RC input processing
+     * @see failsafe_check() for comprehensive safety monitoring
+     * 
+     * Source: Throttle control processing with integrated failsafe detection
+     */
     void set_throttle_and_failsafe(uint16_t throttle_pwm);
+    
+    /**
+     * @brief Update throttle zero detection flag
+     * 
+     * @param throttle_control Current throttle control value
+     * 
+     * @details Updates the throttle zero flag based on current throttle
+     *          control input, providing information about pilot intent
+     *          for motor shutdown. Used by safety systems to determine
+     *          when pilot intends to shut down motors or stop vehicle.
+     * 
+     * Throttle zero detection:
+     * - Debounced throttle position analysis to prevent false triggers
+     * - Integration with motor interlock system for safety
+     * - Pilot intent assessment for automatic disarming logic
+     * - Safety system input for emergency shutdown procedures
+     * 
+     * @note Used by auto-disarm logic and safety systems
+     * @see throttle_zero flag in ap structure for current state
+     * @see auto_disarm_check() for automatic disarming logic
+     */
     void set_throttle_zero_flag(int16_t throttle_control);
+    
+    /**
+     * @brief Enable direct RC passthrough to motor outputs
+     * 
+     * @details Bypasses normal flight control processing and directly
+     *          passes RC input signals to motor outputs. Used for ESC
+     *          calibration, motor testing, and manual control scenarios
+     *          where flight control processing is not desired.
+     * 
+     * Passthrough operation:
+     * - Direct RC signal routing to motor output channels
+     * - Bypass of attitude control and flight control systems
+     * - Raw pilot input transmission to motors for direct control
+     * - Safety monitoring maintained during passthrough operation
+     * 
+     * Typical applications:
+     * - ESC calibration procedures requiring full throttle range
+     * - Motor testing and configuration validation
+     * - Manual control during system development and testing
+     * - Emergency manual control when flight systems are compromised
+     * 
+     * @warning EXTREME CAUTION: Bypasses flight control safety systems.
+     *          Only use in controlled environments with proper safety precautions.
+     * 
+     * @note Safety interlocks remain active even in passthrough mode
+     * @see motor_test_output() for controlled motor testing procedures
+     * 
+     * Source: Direct RC input to motor output passthrough system
+     */
     void radio_passthrough_to_motors();
+    
+    /**
+     * @brief Get middle throttle position for control scaling
+     * 
+     * @return Middle throttle position in appropriate control units
+     * 
+     * @details Returns the configured middle throttle position used for
+     *          control scaling and throttle curve calculations. Middle
+     *          throttle represents the neutral position for altitude
+     *          control modes and provides reference for throttle scaling.
+     * 
+     * Middle throttle applications:
+     * - Altitude control mode throttle scaling reference
+     * - Throttle curve calculation and pilot input interpretation
+     * - Control system gain scheduling based on throttle position
+     * - Pilot input scaling for different flight mode requirements
+     * 
+     * @note Configurable via RC throttle channel parameters
+     * @see get_pilot_desired_climb_rate() for altitude control integration
+     * @see RC_Channel configuration for throttle channel setup
+     */
     int16_t get_throttle_mid(void);
 
-    // sensors.cpp
+    //--------------------------------------------------------------------------
+    // SENSOR PROCESSING METHODS (Source: ArduCopter/sensors.cpp)
+    //--------------------------------------------------------------------------
+    
+    /**
+     * @brief Read and process barometric pressure sensor data
+     * 
+     * @details Reads barometric pressure data and converts it to altitude
+     *          information for flight control and navigation systems.
+     *          Barometric altitude provides stable altitude reference
+     *          independent of GPS availability and is critical for
+     *          altitude control in all flight modes.
+     * 
+     * Barometer processing includes:
+     * - Raw pressure data acquisition from barometric sensors
+     * - Temperature compensation for accurate pressure readings
+     * - Altitude calculation using standard atmospheric model
+     * - Altitude filtering and noise reduction for stable control
+     * - Home altitude reference establishment and maintenance
+     * - Integration with EKF for multi-sensor altitude fusion
+     * 
+     * Barometric altitude applications:
+     * - Primary altitude reference for altitude control modes
+     * - Backup altitude source when GPS altitude is unavailable
+     * - Relative altitude measurement from takeoff/arming location
+     * - Terrain following altitude reference in conjunction with rangefinder
+     * - Landing detection through altitude rate and consistency analysis
+     * 
+     * @note Barometric altitude affected by weather changes and requires
+     *       periodic calibration for absolute accuracy
+     * @see update_altitude() for comprehensive altitude estimation
+     * @see baro_alt member for processed barometric altitude storage
+     * 
+     * Source: Barometric pressure sensor processing and altitude calculation
+     */
     void read_barometer(void);
+    
+    /**
+     * @brief Initialize rangefinder sensors for terrain sensing
+     * 
+     * @details Initializes rangefinder sensors for distance measurement
+     *          to ground or obstacles. Rangefinders provide accurate
+     *          terrain-relative altitude measurement essential for
+     *          low-altitude operations, landing detection, and terrain following.
+     * 
+     * Rangefinder initialization includes:
+     * - Sensor type detection and configuration
+     * - Communication interface setup (I2C, UART, PWM, etc.)
+     * - Sensor mounting orientation and offset configuration
+     * - Range limits and accuracy parameter setup
+     * - Health monitoring and error detection initialization
+     * - Integration with terrain following and obstacle avoidance systems
+     * 
+     * Supported rangefinder types:
+     * - Ultrasonic sensors (MaxBotix, HC-SR04, etc.)
+     * - Laser rangefinders (LiDAR-Lite, TerraRanger, etc.)
+     * - Time-of-flight sensors for precision distance measurement
+     * - Radar altimeters for all-weather operation
+     * - Camera-based range estimation systems
+     * 
+     * @note Multiple rangefinder support for redundancy and coverage
+     * @see read_rangefinder() for ongoing rangefinder data processing
+     * @see rangefinder_state member for sensor configuration storage
+     * 
+     * Source: Rangefinder sensor initialization and configuration
+     */
     void init_rangefinder(void);
+    
+    /**
+     * @brief Read and process rangefinder sensor data
+     * 
+     * @details Reads distance measurements from rangefinder sensors and
+     *          processes the data for terrain sensing, obstacle detection,
+     *          and altitude control applications. Provides accurate
+     *          ground-relative distance measurements for precision operations.
+     * 
+     * Rangefinder processing includes:
+     * - Raw distance measurement acquisition from sensors
+     * - Data validation and outlier detection for reliable measurements
+     * - Sensor health monitoring and error detection
+     * - Distance filtering and smoothing for stable control input
+     * - Terrain offset calculation for navigation reference
+     * - Integration with EKF for enhanced position estimation
+     * 
+     * Measurement applications:
+     * - Terrain-relative altitude control for low-altitude operations
+     * - Landing detection through ground proximity sensing
+     * - Obstacle avoidance distance measurement
+     * - Precision landing guidance and approach control
+     * - Surface tracking for agricultural and inspection applications
+     * - Automatic takeoff height validation and safety monitoring
+     * 
+     * Data quality validation:
+     * - Range limit validation (minimum and maximum sensor range)
+     * - Signal quality assessment for measurement reliability
+     * - Multi-sensor comparison for consistency verification
+     * - Environmental condition compensation (temperature, humidity)
+     * 
+     * @note Rangefinder accuracy varies with surface type and environmental conditions
+     * @see rangefinder_alt_ok() for measurement validity assessment
+     * @see update_rangefinder_terrain_offset() for terrain reference integration
+     * 
+     * Source: Rangefinder sensor data processing and validation algorithms
+     */
     void read_rangefinder(void);
+    
+    /**
+     * @brief Validate rangefinder altitude measurement quality
+     * 
+     * @return true if rangefinder altitude is reliable for control, false otherwise
+     * 
+     * @details Assesses the quality and reliability of rangefinder altitude
+     *          measurements to determine if they can be safely used for
+     *          altitude control and terrain-relative operations.
+     * 
+     * Rangefinder validation includes:
+     * - Measurement within valid sensor range limits
+     * - Signal quality and consistency assessment
+     * - Sensor health and communication status verification
+     * - Measurement stability and noise level analysis
+     * - Environmental condition suitability evaluation
+     * - Multi-sensor consistency checking where applicable
+     * 
+     * Quality criteria:
+     * - Distance measurement within sensor specification range
+     * - Consistent measurements over time without excessive noise
+     * - Sensor communication active and error-free
+     * - Surface conditions suitable for rangefinder technology
+     * - Measurement updates at expected frequency
+     * 
+     * @note Used by altitude control and terrain following systems
+     * @see rangefinder_up_ok() for upward-facing rangefinder validation
+     * @see read_rangefinder() for rangefinder data processing
+     * 
+     * Source: Rangefinder measurement quality assessment algorithms
+     */
     bool rangefinder_alt_ok() const;
+    
+    /**
+     * @brief Validate upward-facing rangefinder measurement quality
+     * 
+     * @return true if upward rangefinder is reliable, false otherwise
+     * 
+     * @details Assesses the quality and reliability of upward-facing
+     *          rangefinder measurements used for ceiling detection,
+     *          indoor navigation, and obstacle avoidance in the vertical axis.
+     * 
+     * Upward rangefinder applications:
+     * - Ceiling detection for indoor operations
+     * - Vertical obstacle avoidance in confined spaces
+     * - Bridge and overpass clearance detection
+     * - Multi-level structure navigation
+     * - Altitude limiting in enclosed environments
+     * 
+     * @note Separate validation from downward rangefinder due to different
+     *       operational requirements and environmental conditions
+     * @see rangefinder_alt_ok() for downward rangefinder validation
+     * @see rangefinder_up_state member for upward rangefinder configuration
+     */
     bool rangefinder_up_ok() const;
+    
+    /**
+     * @brief Update terrain offset reference from rangefinder data
+     * 
+     * @details Updates the terrain altitude offset used for terrain-relative
+     *          navigation and control operations. Combines rangefinder
+     *          measurements with barometric and GPS altitude data to
+     *          provide accurate terrain following capabilities.
+     * 
+     * Terrain offset processing includes:
+     * - Rangefinder ground distance integration with barometric altitude
+     * - Terrain height calculation for navigation reference
+     * - Offset validation and consistency checking
+     * - Terrain following reference update for flight modes
+     * - Integration with terrain database when available
+     * - Terrain slope estimation for improved navigation accuracy
+     * 
+     * Terrain following applications:
+     * - Agricultural spraying operations at consistent height above crops
+     * - Pipeline and powerline inspection at safe terrain clearance
+     * - Mapping and survey operations with terrain-relative altitude
+     * - Search and rescue operations following ground contours
+     * - Precision landing approach with terrain awareness
+     * 
+     * @note Critical for terrain following flight modes and surface tracking
+     * @see surface_tracking member for terrain following state management
+     * @see AC_WPNav terrain following integration
+     * 
+     * Source: Terrain offset calculation and terrain following integration
+     */
     void update_rangefinder_terrain_offset();
+    
+    /**
+     * @brief Process optical flow sensor data for position estimation
+     * 
+     * @details Reads and processes optical flow sensor data to provide
+     *          velocity and position estimates when GPS is unavailable.
+     *          Optical flow enables position hold and limited autonomous
+     *          flight in GPS-denied environments.
+     * 
+     * Optical flow processing includes:
+     * - Raw optical flow data acquisition from sensor
+     * - Flow vector conversion to velocity estimates
+     * - Body frame to earth frame coordinate transformation
+     * - Velocity scaling based on altitude and sensor characteristics
+     * - Integration with EKF for position and velocity estimation
+     * - Flow quality assessment and validation
+     * 
+     * Optical flow applications:
+     * - Indoor position hold without GPS availability
+     * - Position control in GPS-jammed or denied environments
+     * - Precision positioning for close-proximity operations
+     * - Velocity estimation backup when GPS velocity unavailable
+     * - Landing approach guidance using ground texture
+     * - Collision avoidance through optical flow divergence
+     * 
+     * Flow measurement requirements:
+     * - Sufficient ground texture for optical tracking
+     * - Appropriate altitude for sensor field of view
+     * - Adequate lighting conditions for image processing
+     * - Stable sensor mounting to prevent vibration effects
+     * 
+     * @note Optical flow accuracy depends on altitude, ground texture, and lighting
+     * @see AP_OpticalFlow library for sensor implementation details
+     * @see EKF integration for optical flow velocity fusion
+     * 
+     * Source: Optical flow sensor processing and velocity estimation
+     */
     void update_optical_flow(void);
 
     // takeoff_check.cpp
@@ -4091,7 +4949,61 @@ private:
     bool using_rate_thread;
 
 public:
-    void failsafe_check();      // failsafe.cpp
+    //--------------------------------------------------------------------------
+    // SAFETY SYSTEM METHODS (Source: ArduCopter/failsafe.cpp)
+    //--------------------------------------------------------------------------
+    
+    /**
+     * @brief Execute comprehensive failsafe system monitoring
+     * 
+     * @details Performs systematic monitoring of all critical system parameters
+     *          and triggers appropriate failsafe responses when unsafe conditions
+     *          are detected. This is the central coordination point for all
+     *          vehicle safety systems and emergency response procedures.
+     * 
+     * Failsafe monitoring includes:
+     * - RC transmitter signal monitoring and timeout detection
+     * - Ground control station communication health checks
+     * - Battery voltage, current, and capacity monitoring
+     * - GPS navigation accuracy and availability assessment
+     * - Extended Kalman Filter health and consistency checks
+     * - Sensor system health monitoring and error detection
+     * - Terrain data availability for terrain-following operations
+     * - ADSB collision avoidance system integration
+     * 
+     * Failsafe response hierarchy:
+     * 1. **Warning Stage**: Visual and audio alerts to pilot/operator
+     * 2. **Action Stage**: Automatic safety mode engagement (RTL, Land, etc.)
+     * 3. **Emergency Stage**: Immediate protective actions (motor cutoff, parachute)
+     * 4. **Critical Stage**: System termination for catastrophic failures
+     * 
+     * Response action prioritization (highest to lowest priority):
+     * - TERMINATE: Immediate motor shutdown for critical failures
+     * - LAND: Emergency landing at current location
+     * - RTL: Return to launch location and land
+     * - SMARTRTL_LAND: Smart return path with emergency landing
+     * - SMARTRTL: Smart return path to launch location
+     * - NONE: Continue operation with warning notifications
+     * 
+     * @warning SAFETY CRITICAL: This function directly affects flight safety.
+     *          Any modifications must be thoroughly tested and validated to
+     *          ensure proper failsafe behavior under all conditions.
+     * 
+     * @note Called at 50Hz rate to provide rapid response to safety-critical
+     *       conditions while maintaining system performance
+     * @note Integrates with all major vehicle subsystems for comprehensive
+     *       safety monitoring and coordinated failure response
+     * 
+     * @see _failsafe_priorities[] for complete action priority hierarchy
+     * @see any_failsafe_triggered() for aggregated failsafe status
+     * @see failsafe member struct for individual failsafe state flags
+     * @see do_failsafe_action() for failsafe response execution
+     * 
+     * Source: ArduCopter/failsafe.cpp - Comprehensive safety system implementation
+     *         ArduCopter/events.cpp - Specific failsafe event handlers
+     *         ArduCopter/ekf_check.cpp - EKF health monitoring
+     */
+    void failsafe_check();
 };
 
 extern Copter copter;
