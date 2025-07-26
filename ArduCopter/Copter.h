@@ -2121,57 +2121,441 @@ private:
     static const AP_Param::Info var_info[];
     static const struct LogStructure log_structure[];
 
-    // enum for ESC CALIBRATION
+    //==============================================================================
+    // ESC CALIBRATION SYSTEM CONFIGURATION
+    //==============================================================================
+    
+    /**
+     * @enum ESCCalibrationModes
+     * @brief Electronic Speed Controller calibration mode options
+     * 
+     * @details Defines the available ESC calibration modes for configuring
+     *          Electronic Speed Controllers to understand the full throttle
+     *          range of the flight controller. ESC calibration ensures
+     *          optimal motor response and prevents unexpected behavior.
+     * 
+     * @warning SAFETY CRITICAL: Remove propellers before ESC calibration.
+     *          Incorrect calibration can cause motors to spin unexpectedly
+     *          at high speed, resulting in serious injury or property damage.
+     * 
+     * @note ESC calibration is typically performed once when setting up
+     *       a new vehicle or when changing ESCs
+     * 
+     * @see esc_calibration.cpp for calibration implementation and procedures
+     */
     enum ESCCalibrationModes : uint8_t {
+        /** 
+         * @brief No ESC calibration mode active
+         * 
+         * @details Normal operation mode with no calibration procedures active.
+         *          ESCs operate with previously calibrated throttle ranges.
+         */
         ESCCAL_NONE = 0,
+        
+        /** 
+         * @brief Passthrough calibration when throttle is high
+         * 
+         * @details Enables ESC calibration passthrough only when throttle stick
+         *          is above maximum position. Provides safety by requiring
+         *          deliberate high throttle input to activate calibration mode.
+         *          
+         * @warning Ensure throttle is at maximum before powering on ESCs
+         */
         ESCCAL_PASSTHROUGH_IF_THROTTLE_HIGH = 1,
+        
+        /** 
+         * @brief Always passthrough throttle to ESCs
+         * 
+         * @details Continuously passes raw throttle input directly to ESCs,
+         *          bypassing flight control processing. Used for manual
+         *          ESC calibration procedures that require full throttle range.
+         *          
+         * @warning EXTREME CAUTION: Bypasses all safety systems and throttle
+         *          processing. Use only for calibration with propellers removed.
+         */
         ESCCAL_PASSTHROUGH_ALWAYS = 2,
+        
+        /** 
+         * @brief Automatic ESC calibration mode
+         * 
+         * @details Performs automatic ESC calibration sequence without
+         *          requiring manual throttle control. System automatically
+         *          sends high and low throttle signals to calibrate ESC
+         *          throttle range recognition.
+         *          
+         * @note Simplifies calibration process but still requires propeller
+         *       removal for safety during calibration sequence
+         */
         ESCCAL_AUTO = 3,
+        
+        /** 
+         * @brief ESC calibration completely disabled
+         * 
+         * @details Permanently disables all ESC calibration modes and
+         *          procedures. Used for vehicles with pre-calibrated ESCs
+         *          or when calibration is not desired.
+         */
         ESCCAL_DISABLED = 9,
     };
 
+    /**
+     * @enum FailsafeAction
+     * @brief Failsafe response actions for safety system activation
+     * 
+     * @details Defines the available actions that can be taken when failsafe
+     *          conditions are detected. Actions are prioritized by severity
+     *          with TERMINATE being the highest priority emergency response
+     *          and NONE being the lowest priority (warnings only).
+     * 
+     * @warning SAFETY CRITICAL: Failsafe actions are autonomous responses to
+     *          system failures. Ensure all actions are properly configured
+     *          and tested before flight operations.
+     * 
+     * @note Actions are executed in priority order defined by _failsafe_priorities
+     * @see _failsafe_priorities array for complete priority hierarchy
+     * @see do_failsafe_action() for failsafe action execution implementation
+     */
     enum class FailsafeAction : uint8_t {
+        /** 
+         * @brief No automatic action, continue normal operation
+         * 
+         * @details Continue current flight mode with warning notifications.
+         *          Pilot retains full control but receives alerts about
+         *          the detected failsafe condition via telemetry and audio/visual cues.
+         */
         NONE               = 0,
+        
+        /** 
+         * @brief Emergency landing at current location
+         * 
+         * @details Immediately initiate controlled descent and landing at
+         *          the current vehicle position. Used when returning to launch
+         *          is not possible or safe due to system limitations.
+         *          
+         * @warning Vehicle will land at current location regardless of
+         *          suitability. Ensure emergency landing areas are clear.
+         */
         LAND               = 1,
+        
+        /** 
+         * @brief Return to launch location and land
+         * 
+         * @details Navigate to the recorded home/launch position and perform
+         *          automatic landing. Provides the safest recovery option
+         *          when navigation systems are functional and launch area is clear.
+         */
         RTL                = 2,
+        
+        /** 
+         * @brief Smart return using stored path data
+         * 
+         * @details Return to launch using stored flight path data to avoid
+         *          obstacles and navigate around known terrain features.
+         *          Falls back to standard RTL if SmartRTL path data unavailable.
+         *          
+         * @note Requires SmartRTL path logging to be active during flight
+         */
         SMARTRTL           = 3,
+        
+        /** 
+         * @brief Smart return with immediate landing capability
+         * 
+         * @details Attempt SmartRTL navigation but fall back to immediate
+         *          landing if SmartRTL is not available or fails during execution.
+         *          Provides balanced approach between optimal return and safety.
+         */
         SMARTRTL_LAND      = 4,
+        
+        /** 
+         * @brief Immediate motor termination
+         * 
+         * @details Immediately cut all motor output for critical safety situations.
+         *          Used only for the most severe failures where continued flight
+         *          poses unacceptable risk to people or property.
+         *          
+         * @warning EXTREME ACTION: Vehicle will crash immediately. Only use
+         *          when flight continuation poses greater risk than crash.
+         */
         TERMINATE          = 5,
+        
+        /** 
+         * @brief Execute mission landing sequence
+         * 
+         * @details Trigger autonomous landing sequence using mission DO_LAND_START
+         *          command if available. Integrates with mission planning for
+         *          coordinated emergency response during autonomous operations.
+         */
         AUTO_DO_LAND_START = 6,
+        
+        /** 
+         * @brief Brake and land sequence
+         * 
+         * @details First apply aggressive braking to stop horizontal motion,
+         *          then initiate controlled landing. Provides controlled
+         *          response for situations requiring immediate velocity reduction.
+         */
         BRAKE_LAND         = 7
     };
 
+    /**
+     * @enum FailsafeOption
+     * @brief Failsafe behavior modification flags
+     * 
+     * @details Bit flags that modify standard failsafe behavior based on
+     *          flight conditions and operational context. These options provide
+     *          flexibility in failsafe response while maintaining safety margins.
+     * 
+     * @warning Use failsafe options carefully. Modifying standard failsafe
+     *          behavior may reduce safety margins in emergency situations.
+     * 
+     * @note Multiple options can be combined using bitwise OR operations
+     * @see failsafe_option() method for checking if specific options are enabled
+     */
     enum class FailsafeOption {
+        /** 
+         * @brief Continue RC failsafe mission in AUTO mode
+         * 
+         * @details When RC communication is lost during AUTO mode, continue
+         *          the current autonomous mission instead of triggering standard
+         *          failsafe actions. Mission continues until completed or another
+         *          failsafe condition occurs.
+         *          
+         * @note Requires healthy navigation and mission systems for safe operation
+         */
         RC_CONTINUE_IF_AUTO             = (1<<0),   // 1
+        
+        /** 
+         * @brief Continue GCS failsafe mission in AUTO mode
+         * 
+         * @details When ground control station communication is lost during
+         *          AUTO mode, continue the current autonomous mission instead
+         *          of triggering standard failsafe actions.
+         *          
+         * @note Vehicle will complete mission autonomously without GCS oversight
+         */
         GCS_CONTINUE_IF_AUTO            = (1<<1),   // 2
+        
+        /** 
+         * @brief Continue RC failsafe in GUIDED mode
+         * 
+         * @details When RC communication is lost during GUIDED mode, continue
+         *          current guided commands instead of triggering failsafe.
+         *          Useful for companion computer control where RC is backup only.
+         */
         RC_CONTINUE_IF_GUIDED           = (1<<2),   // 4
+        
+        /** 
+         * @brief Continue operation during landing sequences
+         * 
+         * @details Suppress certain failsafe actions when vehicle is in
+         *          landing phase to prevent interruption of critical landing
+         *          procedures. Allows landing to complete safely.
+         */
         CONTINUE_IF_LANDING             = (1<<3),   // 8
+        
+        /** 
+         * @brief Continue GCS failsafe with pilot control available
+         * 
+         * @details When GCS communication is lost but pilot has RC control,
+         *          continue current operation instead of triggering automatic
+         *          failsafe actions. Assumes pilot can maintain safe control.
+         */
         GCS_CONTINUE_IF_PILOT_CONTROL   = (1<<4),   // 16
+        
+        /** 
+         * @brief Release gripper during failsafe activation
+         * 
+         * @details Automatically release payload gripper when failsafe conditions
+         *          are detected. Reduces vehicle weight and removes potential
+         *          entanglement hazards during emergency procedures.
+         *          
+         * @warning Payload will be dropped immediately upon failsafe activation
+         */
         RELEASE_GRIPPER                 = (1<<5),   // 32
     };
 
 
+    /**
+     * @enum FlightOption
+     * @brief Flight behavior modification options
+     * 
+     * @details Bit flags that modify standard flight behavior and safety
+     *          monitoring systems. These options allow customization of
+     *          vehicle behavior for specialized applications while maintaining
+     *          core flight control functionality.
+     * 
+     * @warning Disabling safety systems increases risk of vehicle damage
+     *          or loss. Use flight options only when operationally required
+     *          and with full understanding of safety implications.
+     * 
+     * @note Multiple options can be combined using bitwise OR operations
+     * @see option_is_enabled() method for checking if specific options are active
+     * @see g2.flight_options parameter for configuration storage
+     */
     enum class FlightOption : uint32_t {
+        /** 
+         * @brief Disable thrust loss detection and warnings
+         * 
+         * @details Disables the thrust loss detection system that monitors
+         *          motor output effectiveness and warns of potential motor
+         *          or propeller failures. Use when operating in conditions
+         *          where false alarms are expected (e.g., testing, unusual loads).
+         *          
+         * @warning Disabling thrust loss detection removes important safety
+         *          monitoring. Vehicle may not detect motor/propeller failures.
+         */
         DISABLE_THRUST_LOSS_CHECK     = (1<<0),   // 1
+        
+        /** 
+         * @brief Disable yaw imbalance warnings
+         * 
+         * @details Disables warnings for yaw control imbalance that may
+         *          indicate motor failure or propeller damage. Useful for
+         *          asymmetric vehicle configurations or specialized operations
+         *          where yaw imbalance is expected.
+         *          
+         * @warning May mask early signs of motor or propeller problems
+         */
         DISABLE_YAW_IMBALANCE_WARNING = (1<<1),   // 2
+        
+        /** 
+         * @brief Release gripper when thrust loss detected
+         * 
+         * @details Automatically releases payload gripper when thrust loss
+         *          is detected, reducing vehicle weight and potentially
+         *          improving recovery chances. Trades payload for vehicle safety.
+         *          
+         * @warning Payload will be dropped immediately when thrust loss detected
+         * @note Requires gripper system integration for automatic release
+         */
         RELEASE_GRIPPER_ON_THRUST_LOSS = (1<<2),  // 4
     };
 
-    // type of fast rate attitude controller in operation
+    /**
+     * @enum FastRateType
+     * @brief Fast rate attitude controller operation modes
+     * 
+     * @details Defines the operational modes for the fast-rate attitude
+     *          controller that can run at frequencies up to 8kHz for
+     *          improved control performance and disturbance rejection.
+     *          Higher control rates provide better performance but require
+     *          additional computational resources.
+     * 
+     * @note Fast rate controller requires compatible hardware and sufficient
+     *       CPU performance to maintain real-time operation
+     * @see get_fast_rate_type() for current fast rate configuration
+     * @see g2.att_enable parameter for fast rate configuration
+     */
     enum class FastRateType : uint8_t {
+        /** 
+         * @brief Fast rate controller disabled
+         * 
+         * @details Standard attitude control loop rates (typically 400Hz).
+         *          Provides good performance with minimal CPU overhead.
+         *          Suitable for most applications and hardware configurations.
+         */
         FAST_RATE_DISABLED            = 0,
+        
+        /** 
+         * @brief Dynamic fast rate based on system load
+         * 
+         * @details Automatically enables fast rate control when system has
+         *          sufficient computational headroom and disables during
+         *          high CPU load conditions. Provides optimal performance
+         *          while maintaining system stability.
+         *          
+         * @note System continuously monitors CPU load and adjusts rate accordingly
+         */
         FAST_RATE_DYNAMIC             = 1,
+        
+        /** 
+         * @brief Fixed fast rate when armed
+         * 
+         * @details Enables fast rate control only when vehicle is armed
+         *          and ready for flight. Conserves CPU resources during
+         *          ground operations while providing maximum performance
+         *          during flight.
+         */
         FAST_RATE_FIXED_ARMED         = 2,
+        
+        /** 
+         * @brief Fixed fast rate always enabled
+         * 
+         * @details Fast rate control always active regardless of arm state
+         *          or system load. Provides maximum control performance
+         *          but requires sufficient CPU resources at all times.
+         *          
+         * @warning May cause system instability on resource-constrained hardware
+         */
         FAST_RATE_FIXED               = 3,
     };
 
+    /**
+     * @brief Get current fast rate attitude controller configuration
+     * 
+     * @return Current fast rate controller mode
+     * 
+     * @details Returns the currently configured fast rate attitude controller
+     *          mode based on the g2.att_enable parameter setting. The fast
+     *          rate controller can operate at higher frequencies for improved
+     *          control performance and disturbance rejection.
+     * 
+     * @note Configuration controlled via g2.att_enable parameter
+     * @see FastRateType enum for available fast rate modes
+     * @see g2.att_enable parameter for configuration options
+     */
     FastRateType get_fast_rate_type() const { return FastRateType(g2.att_enable.get()); }
 
-    // returns true if option is enabled for this vehicle
+    /**
+     * @brief Check if flight option is enabled for this vehicle
+     * 
+     * @param option Flight option to check from FlightOption enum
+     * @return true if specified option is enabled, false otherwise
+     * 
+     * @details Checks whether a specific flight behavior modification option
+     *          is currently enabled based on the g2.flight_options parameter
+     *          bitmask. Flight options allow customization of vehicle behavior
+     *          for specialized applications.
+     * 
+     * @note Multiple options can be enabled simultaneously via bitmask
+     * @see FlightOption enum for available behavior modification options
+     * @see g2.flight_options parameter for configuration storage
+     * 
+     * Usage example:
+     * @code
+     * if (option_is_enabled(FlightOption::DISABLE_THRUST_LOSS_CHECK)) {
+     *     // Skip thrust loss monitoring
+     * }
+     * @endcode
+     */
     bool option_is_enabled(FlightOption option) const {
         return (g2.flight_options & uint32_t(option)) != 0;
     }
 
+    /**
+     * @brief Failsafe action priority hierarchy for emergency response coordination
+     * 
+     * @details Defines the priority order for failsafe actions when multiple
+     *          failsafe conditions occur simultaneously. Higher priority actions
+     *          (lower index values) override lower priority actions to ensure
+     *          the most appropriate emergency response is executed.
+     * 
+     * Priority hierarchy (highest to lowest):
+     * 1. TERMINATE - Immediate motor shutdown for critical safety situations
+     * 2. LAND - Emergency landing at current location when navigation compromised  
+     * 3. RTL - Return to launch location with automatic landing
+     * 4. SMARTRTL_LAND - Smart return with landing fallback option
+     * 5. SMARTRTL - Smart return using stored path data
+     * 6. NONE - Warning only with continued normal operation
+     * 
+     * @warning SAFETY CRITICAL: Modifying priority order affects emergency
+     *          response behavior. Ensure any changes maintain appropriate
+     *          safety margins and response escalation.
+     * 
+     * @note Array is terminated with -1 sentinel value for validation
+     * @see do_failsafe_action() for failsafe action execution logic
+     * @see FailsafeAction enum for detailed action descriptions
+     */
     static constexpr int8_t _failsafe_priorities[] = {
                                                       (int8_t)FailsafeAction::TERMINATE,
                                                       (int8_t)FailsafeAction::LAND,
@@ -2182,19 +2566,98 @@ private:
                                                       -1 // the priority list must end with a sentinel of -1
                                                      };
 
+    /** @brief Index of LAND action in failsafe priority array for quick reference */
     #define FAILSAFE_LAND_PRIORITY 1
+    
+    /** @brief Compile-time validation that LAND priority index matches array content */
     static_assert(_failsafe_priorities[FAILSAFE_LAND_PRIORITY] == (int8_t)FailsafeAction::LAND,
                   "FAILSAFE_LAND_PRIORITY must match the entry in _failsafe_priorities");
+    
+    /** @brief Compile-time validation that priority array is properly terminated */
     static_assert(_failsafe_priorities[ARRAY_SIZE(_failsafe_priorities) - 1] == -1,
                   "_failsafe_priorities is missing the sentinel");
 
 
 
-    // AP_State.cpp
+    //==============================================================================
+    // VEHICLE STATE MANAGEMENT (Source: ArduCopter/AP_State.cpp)
+    //==============================================================================
+    
+    /**
+     * @brief Set autonomous mission auto-armed state
+     * 
+     * @param b true to enable auto-armed state, false to disable
+     * 
+     * @details Controls the auto-armed flag that prevents autonomous missions
+     *          from beginning until pilot raises throttle above minimum.
+     *          Safety feature ensures pilot readiness before mission execution.
+     * 
+     * @note Auto-armed state affects autonomous mission behavior only
+     * @see ap.auto_armed flag for current state
+     * @warning Mission execution blocked until auto-armed condition cleared
+     */
     void set_auto_armed(bool b);
+    
+    /**
+     * @brief Set vehicle simple/supersimple mode configuration
+     * 
+     * @param b Simple mode setting (NONE, SIMPLE, SUPERSIMPLE)
+     * 
+     * @details Updates the vehicle's simple mode configuration which modifies
+     *          pilot input interpretation to simplify control for novice pilots.
+     *          Simple mode transforms pilot inputs relative to initial heading
+     *          rather than current vehicle orientation.
+     * 
+     * @see SimpleMode enum for available simple mode options
+     * @see simple_mode member variable for current configuration
+     * @note Simple mode affects RC input processing and flight control behavior
+     */
     void set_simple_mode(SimpleMode b);
+    
+    /**
+     * @brief Set radio communication failsafe state
+     * 
+     * @param b true to activate radio failsafe, false to clear
+     * 
+     * @details Updates the radio failsafe flag indicating loss of RC transmitter
+     *          communication. Triggers configured failsafe actions when activated
+     *          and restores normal operation when cleared.
+     * 
+     * @see failsafe.radio flag for current radio failsafe status
+     * @see failsafe_radio_on_event() for failsafe activation handling
+     * @see failsafe_radio_off_event() for failsafe recovery handling
+     * @warning Radio failsafe activation triggers autonomous emergency actions
+     */
     void set_failsafe_radio(bool b);
+    
+    /**
+     * @brief Set ground control station failsafe state  
+     * 
+     * @param b true to activate GCS failsafe, false to clear
+     * 
+     * @details Updates the GCS failsafe flag indicating loss of ground control
+     *          station communication. Triggers configured failsafe actions
+     *          based on flight mode and failsafe option settings.
+     * 
+     * @see failsafe.gcs flag for current GCS failsafe status
+     * @see failsafe_gcs_on_event() for failsafe activation handling
+     * @see failsafe_gcs_off_event() for failsafe recovery handling
+     * @note GCS failsafe behavior modified by FailsafeOption configuration
+     */
     void set_failsafe_gcs(bool b);
+    
+    /**
+     * @brief Update motor interlock usage state based on RC configuration
+     * 
+     * @details Checks RC channel configuration to determine if motor interlock
+     *          functionality is being used and updates the using_interlock flag.
+     *          Motor interlock provides additional safety layer requiring
+     *          explicit pilot action to enable motor operation.
+     * 
+     * @see ap.using_interlock flag for current interlock usage status
+     * @see ap.motor_interlock_switch for current interlock switch position
+     * @note Interlock usage affects arming procedures and motor output logic
+     */
     void update_using_interlock();
 
     //==============================================================================
@@ -4621,7 +5084,55 @@ private:
      */
     void update_optical_flow(void);
 
-    // takeoff_check.cpp
+    //--------------------------------------------------------------------------
+    // TAKEOFF VALIDATION METHODS (Source: ArduCopter/takeoff_check.cpp)
+    //--------------------------------------------------------------------------
+    
+    /**
+     * @brief Perform takeoff readiness validation and safety checks
+     * 
+     * @details Validates vehicle readiness for takeoff operations including
+     *          sensor health, environmental conditions, and safety prerequisites.
+     *          Provides warnings and prevents takeoff when unsafe conditions
+     *          are detected to ensure safe autonomous and manual takeoff operations.
+     * 
+     * Takeoff validation includes:
+     * - GPS accuracy and satellite count verification for GPS-dependent modes
+     * - EKF health and position estimate reliability assessment
+     * - Battery voltage and capacity validation for flight operations
+     * - Compass calibration and magnetic field interference checks
+     * - Barometric pressure stability and altitude reference validation
+     * - Accelerometer and gyroscope calibration verification
+     * - RC transmitter signal quality and failsafe configuration
+     * - Ground station communication link health assessment
+     * 
+     * Environmental safety checks:
+     * - Wind speed assessment for safe takeoff conditions
+     * - Geofence validation to ensure takeoff within permitted areas
+     * - Obstacle detection using proximity sensors when available
+     * - Runway or takeoff area clearance verification
+     * - Weather conditions suitable for flight operations
+     * 
+     * Safety prerequisite validation:
+     * - Pre-arm checks completion and all safety systems operational
+     * - Flight mode appropriate for current mission and conditions
+     * - Pilot readiness verification through control input assessment
+     * - Emergency landing site availability and accessibility
+     * - Communication link quality adequate for planned operation
+     * 
+     * Warning and notification system:
+     * - Visual and audio warnings for detected safety issues
+     * - Ground control station notification of takeoff status
+     * - Pilot advisory messages for corrective actions required
+     * - System status reporting for comprehensive safety assessment
+     * 
+     * @note Takeoff checks are more stringent than standard pre-arm checks
+     * @warning Takeoff operations should not proceed until all checks pass
+     * @see takeoff_check_warning_ms for warning timing management
+     * @see Pre-arm check system for basic flight readiness validation
+     * 
+     * Source: ArduCopter/takeoff_check.cpp - Takeoff safety validation system
+     */
     void takeoff_check();
 
     //--------------------------------------------------------------------------
@@ -4841,111 +5352,492 @@ private:
      */
     bool is_tradheli() const;
 
-    // terrain.cpp
+    //--------------------------------------------------------------------------
+    // TERRAIN HANDLING METHODS (Source: ArduCopter/terrain.cpp)
+    //--------------------------------------------------------------------------
+    
+    /**
+     * @brief Update terrain database and terrain following systems
+     * 
+     * @details Updates terrain elevation data from various sources including
+     *          SRTM database, rangefinder measurements, and real-time terrain
+     *          mapping. Provides accurate terrain height information for
+     *          terrain following flight modes and obstacle avoidance systems.
+     * 
+     * Terrain update processing includes:
+     * - Terrain elevation database queries based on current position
+     * - Real-time terrain height estimation using rangefinder data
+     * - Terrain database caching for offline operation capability
+     * - Terrain height interpolation for positions between database points
+     * - Terrain slope calculation for flight path planning
+     * - Integration with navigation systems for terrain-relative operations
+     * 
+     * Terrain data sources:
+     * - SRTM (Shuttle Radar Topography Mission) global elevation database
+     * - Rangefinder ground height measurements for local terrain mapping
+     * - GPS altitude combined with barometric altitude for terrain estimation
+     * - External terrain databases loaded via ground control station
+     * - Real-time terrain mapping through sensor integration
+     * 
+     * Terrain following applications:
+     * - Agricultural operations at consistent height above crops
+     * - Pipeline and powerline inspection following terrain contours
+     * - Search and rescue operations maintaining safe ground clearance
+     * - Mapping missions with terrain-relative altitude control
+     * - Landing approach with terrain awareness and obstacle avoidance
+     * 
+     * @note Terrain data accuracy depends on database resolution and currency
+     * @warning Terrain following requires careful validation of terrain data quality
+     * @see AP_Terrain library for terrain database management
+     * @see update_rangefinder_terrain_offset() for real-time terrain sensing
+     * 
+     * Source: ArduCopter/terrain.cpp - Terrain database and following systems
+     */
     void terrain_update();
+    
+    /**
+     * @brief Log terrain-related data for analysis and debugging
+     * 
+     * @details Logs terrain height data, terrain following status, and
+     *          terrain-relative navigation information for post-flight
+     *          analysis and system debugging. Provides comprehensive
+     *          terrain operation data for performance evaluation.
+     * 
+     * Terrain logging includes:
+     * - Current terrain height estimates from database and sensors
+     * - Terrain following mode status and target height information
+     * - Terrain database lookup success/failure status
+     * - Rangefinder terrain measurements and validation status
+     * - Terrain-relative altitude control performance data
+     * - Terrain following navigation accuracy and tracking errors
+     * 
+     * Logged terrain data applications:
+     * - Terrain following flight mode performance analysis
+     * - Terrain database accuracy assessment and validation
+     * - Rangefinder terrain sensing performance evaluation
+     * - Flight path optimization for terrain following operations
+     * - Debugging terrain-related navigation issues
+     * - Terrain avoidance system effectiveness assessment
+     * 
+     * @note Terrain logging integrated with main flight data logging system
+     * @see terrain_update() for terrain data processing and management
+     * @see AP_Logger for comprehensive flight data logging
+     * 
+     * Source: Terrain operation logging and performance analysis
+     */
     void terrain_logging();
 
-    // tuning.cpp
+    //--------------------------------------------------------------------------
+    // PARAMETER TUNING METHODS (Source: ArduCopter/tuning.cpp)
+    //--------------------------------------------------------------------------
+    
+    /**
+     * @brief Process real-time parameter tuning via RC channels
+     * 
+     * @details Enables real-time tuning of flight control parameters using
+     *          RC transmitter channels, allowing pilots to adjust PID gains,
+     *          filter settings, and other parameters during flight for
+     *          optimal vehicle performance and handling characteristics.
+     * 
+     * RC tuning capabilities include:
+     * - PID gain adjustment for attitude and position control systems
+     * - Filter parameter tuning for noise reduction and control response
+     * - Rate and angle limit adjustment for flight envelope control
+     * - Motor output scaling and thrust curve modification
+     * - Navigation parameter tuning for waypoint following performance
+     * - Stabilization parameter adjustment for different flight conditions
+     * 
+     * Tuning process includes:
+     * - RC channel input processing for parameter adjustment commands
+     * - Parameter range validation and safety limit enforcement
+     * - Real-time parameter updates with immediate effect on control systems
+     * - Tuning status indication through telemetry and ground control station
+     * - Parameter value logging for tuning session analysis
+     * - Automatic parameter saving when tuning sessions are completed
+     * 
+     * Safety features:
+     * - Parameter range limiting to prevent unsafe configurations
+     * - Tuning disable during critical flight phases (takeoff, landing)
+     * - Emergency revert to safe parameter values if control issues detected
+     * - Tuning channel failsafe to prevent runaway parameter changes
+     * - Parameter validation to ensure control system stability
+     * 
+     * Tuning applications:
+     * - Flight characteristic optimization for specific missions
+     * - Vehicle performance tuning for different payload configurations
+     * - Control system adaptation to changing environmental conditions
+     * - Real-time optimization during test flights and development
+     * - Pilot preference adjustment for different flying styles
+     * 
+     * @note RC tuning requires careful attention to flight safety and control stability
+     * @warning Improper parameter tuning can result in loss of vehicle control
+     * @see rc_tuning member for current tuning channel assignment
+     * @see Parameter system for persistent parameter storage and management
+     * 
+     * Source: ArduCopter/tuning.cpp - Real-time RC parameter tuning system
+     */
     void tuning();
 
-    // UserCode.cpp
+    //--------------------------------------------------------------------------
+    // USER CUSTOMIZATION HOOKS (Source: ArduCopter/UserCode.cpp)
+    //--------------------------------------------------------------------------
+    
+    /**
+     * @brief Initialize user-defined customizations and extensions
+     * 
+     * @details Provides a customization hook for user-specific initialization
+     *          code that needs to execute during vehicle startup. This allows
+     *          users to add custom functionality, initialize external devices,
+     *          or configure user-specific parameters without modifying core
+     *          ArduPilot code.
+     * 
+     * User initialization applications:
+     * - Custom sensor initialization and configuration
+     * - External device communication setup
+     * - User-specific parameter initialization
+     * - Custom telemetry stream configuration
+     * - Integration with external control systems
+     * - User-defined safety system initialization
+     * 
+     * @note Called once during vehicle initialization sequence
+     * @warning User code must not block or delay the initialization process
+     * @see USERHOOK_VARIABLES for user-defined variable declarations
+     * 
+     * Source: ArduCopter/UserCode.cpp - User customization framework
+     */
     void userhook_init();
+    
+    /**
+     * @brief Execute user code at fast loop rate (400Hz-8kHz)
+     * 
+     * @details Provides high-frequency execution hook for time-critical
+     *          user code that needs to run at the same rate as attitude
+     *          control loops. Use with extreme caution as any delays
+     *          can affect flight control stability.
+     * 
+     * Fast loop applications:
+     * - High-frequency sensor data processing
+     * - Real-time control algorithm extensions
+     * - Time-critical external device communication
+     * - Custom attitude control modifications
+     * 
+     * @warning TIME CRITICAL: Code must execute in microseconds to avoid
+     *          affecting flight control stability and vehicle safety.
+     * @note Called at main attitude control loop rate
+     * @see run_rate_controller_main() for fast loop integration
+     */
     void userhook_FastLoop();
+    
+    /**
+     * @brief Execute user code at 50Hz rate
+     * 
+     * @details Provides medium-frequency execution hook for user code
+     *          that needs regular but not time-critical execution.
+     *          Suitable for most sensor processing and telemetry operations.
+     * 
+     * 50Hz loop applications:
+     * - Regular sensor data processing
+     * - Custom telemetry generation
+     * - Medium-frequency external device communication
+     * - User interface status updates
+     * - Custom navigation algorithm extensions
+     * 
+     * @note Called at 50Hz rate, providing good balance of responsiveness
+     *       and computational overhead
+     */
     void userhook_50Hz();
+    
+    /**
+     * @brief Execute user code at medium loop rate (typically 10-25Hz)
+     * 
+     * @details Provides execution hook for user code that requires
+     *          moderate frequency updates but is not time-critical.
+     *          Appropriate for navigation extensions and system monitoring.
+     * 
+     * Medium loop applications:
+     * - Navigation algorithm extensions
+     * - System health monitoring
+     * - Data logging customizations
+     * - Mission planning modifications
+     * - Custom failsafe implementations
+     * 
+     * @note Execution rate varies based on system load and configuration
+     */
     void userhook_MediumLoop();
+    
+    /**
+     * @brief Execute user code at slow loop rate (typically 3.3Hz)
+     * 
+     * @details Provides low-frequency execution hook for user code that
+     *          requires infrequent updates or performs computationally
+     *          intensive operations that cannot run at higher frequencies.
+     * 
+     * Slow loop applications:
+     * - Complex data analysis and processing
+     * - File I/O and data storage operations
+     * - Network communication and web services
+     * - System configuration and parameter updates
+     * - Long-duration sensor calibration procedures
+     * 
+     * @note Lower frequency reduces computational load on flight control systems
+     */
     void userhook_SlowLoop();
+    
+    /**
+     * @brief Execute user code at very slow loop rate (typically 1Hz)
+     * 
+     * @details Provides very low-frequency execution hook for user code
+     *          that requires minimal update frequency or performs operations
+     *          that should not impact flight control performance.
+     * 
+     * Super slow loop applications:
+     * - System health reporting and diagnostics
+     * - Long-term data trend analysis
+     * - Periodic system maintenance operations
+     * - Low-priority telemetry and status reporting
+     * - Background data processing and cleanup
+     * 
+     * @note Lowest frequency hook with minimal impact on system performance
+     */
     void userhook_SuperSlowLoop();
+    
+    /**
+     * @brief Handle user-defined auxiliary switch 1 state changes
+     * 
+     * @param ch_flag Current switch position (LOW, MIDDLE, HIGH)
+     * 
+     * @details Provides customization hook for auxiliary switch 1 functionality,
+     *          allowing users to define custom actions for different switch
+     *          positions without modifying core RC channel processing.
+     * 
+     * Switch applications:
+     * - Custom flight mode activation
+     * - User-defined safety system control
+     * - External device enable/disable control
+     * - Custom payload operation control
+     * - User interface and status indication control
+     * 
+     * @see RC_Channel::AuxSwitchPos for switch position definitions
+     */
     void userhook_auxSwitch1(const RC_Channel::AuxSwitchPos ch_flag);
+    
+    /**
+     * @brief Handle user-defined auxiliary switch 2 state changes
+     * 
+     * @param ch_flag Current switch position (LOW, MIDDLE, HIGH)
+     * 
+     * @details Provides customization hook for auxiliary switch 2 functionality,
+     *          enabling custom user actions for different switch positions.
+     * 
+     * @see userhook_auxSwitch1() for detailed switch applications
+     * @see RC_Channel::AuxSwitchPos for switch position definitions
+     */
     void userhook_auxSwitch2(const RC_Channel::AuxSwitchPos ch_flag);
+    
+    /**
+     * @brief Handle user-defined auxiliary switch 3 state changes
+     * 
+     * @param ch_flag Current switch position (LOW, MIDDLE, HIGH)
+     * 
+     * @details Provides customization hook for auxiliary switch 3 functionality,
+     *          enabling custom user actions for different switch positions.
+     * 
+     * @see userhook_auxSwitch1() for detailed switch applications
+     * @see RC_Channel::AuxSwitchPos for switch position definitions
+     */
     void userhook_auxSwitch3(const RC_Channel::AuxSwitchPos ch_flag);
 
+    //==============================================================================
+    // FLIGHT MODE INSTANCES (Source: ArduCopter/mode*.cpp implementations)
+    //==============================================================================
+    
+    /** @brief Manual acrobatic flight mode with rate control and no stabilization assistance */
 #if MODE_ACRO_ENABLED
 #if FRAME_CONFIG == HELI_FRAME
+    /** @brief Helicopter-specific acrobatic mode with collective pitch control */
     ModeAcro_Heli mode_acro;
 #else
+    /** @brief Multicopter acrobatic mode with full manual control authority */
     ModeAcro mode_acro;
 #endif
 #endif
+
+    /** @brief Altitude hold mode maintaining constant altitude with manual horizontal control */
     ModeAltHold mode_althold;
+
+    /** @brief Fully autonomous mode executing pre-programmed missions with waypoint navigation */
 #if MODE_AUTO_ENABLED
     ModeAuto mode_auto;
 #endif
+
+    /** @brief Automatic PID tuning mode for optimizing vehicle flight characteristics */
 #if AUTOTUNE_ENABLED
     ModeAutoTune mode_autotune;
 #endif
+
+    /** @brief Emergency brake mode for rapid deceleration and immediate stop */
 #if MODE_BRAKE_ENABLED
     ModeBrake mode_brake;
 #endif
+
+    /** @brief Circular flight pattern mode for surveillance and inspection operations */
 #if MODE_CIRCLE_ENABLED
     ModeCircle mode_circle;
 #endif
+
+    /** @brief Drift mode allowing coordinated turns similar to fixed-wing aircraft */
 #if MODE_DRIFT_ENABLED
     ModeDrift mode_drift;
 #endif
+
+    /** @brief Automated flip/roll maneuver mode for aerobatic demonstrations */
 #if MODE_FLIP_ENABLED
     ModeFlip mode_flip;
 #endif
+
+    /** @brief Follow mode for autonomous tracking of moving targets or vehicles */
 #if MODE_FOLLOW_ENABLED
     ModeFollow mode_follow;
 #endif
+
+    /** @brief Guided mode accepting external navigation commands from companion computers */
 #if MODE_GUIDED_ENABLED
     ModeGuided mode_guided;
+    /** @brief Runtime-registered custom guided modes for scripting and external control */
 #if AP_SCRIPTING_ENABLED
-    // Custom modes registered at runtime
     ModeGuidedCustom *mode_guided_custom[5];
 #endif
 #endif
+
+    /** @brief Autonomous landing mode with precision landing and ground effect compensation */
     ModeLand mode_land;
+
+    /** @brief Position hold mode maintaining 3D position with wind compensation */
 #if MODE_LOITER_ENABLED
     ModeLoiter mode_loiter;
 #endif
+
+    /** @brief Position hold with pilot control override capability for enhanced safety */
 #if MODE_POSHOLD_ENABLED
     ModePosHold mode_poshold;
 #endif
+
+    /** @brief Return to launch mode with automatic navigation and landing */
 #if MODE_RTL_ENABLED
     ModeRTL mode_rtl;
 #endif
+
+    /** @brief Basic attitude stabilization mode with pilot control input */
 #if FRAME_CONFIG == HELI_FRAME
+    /** @brief Helicopter-specific stabilize mode with collective pitch and cyclic control */
     ModeStabilize_Heli mode_stabilize;
 #else
+    /** @brief Multicopter stabilize mode with throttle control and attitude stabilization */
     ModeStabilize mode_stabilize;
 #endif
+
+    /** @brief Sport mode with enhanced aggressiveness and rate control for aerobatic flying */
 #if MODE_SPORT_ENABLED
     ModeSport mode_sport;
 #endif
+
+    /** @brief System identification mode for flight dynamics analysis and modeling */
 #if MODE_SYSTEMID_ENABLED
     ModeSystemId mode_systemid;
 #endif
+
+    /** @brief ADSB avoidance mode for collision avoidance with manned aircraft */
 #if AP_ADSB_AVOIDANCE_ENABLED
     ModeAvoidADSB mode_avoid_adsb;
-#endif  // AP_ADSB_AVOIDANCE_ENABLED
+#endif
+
+    /** @brief Throw mode for hand-launched vehicles with automatic stabilization recovery */
 #if MODE_THROW_ENABLED
     ModeThrow mode_throw;
 #endif
+
+    /** @brief Guided mode operation without GPS using optical flow or other positioning */
 #if MODE_GUIDED_NOGPS_ENABLED
     ModeGuidedNoGPS mode_guided_nogps;
 #endif
+
+    /** @brief Smart return to launch using stored flight path for obstacle avoidance */
 #if MODE_SMARTRTL_ENABLED
     ModeSmartRTL mode_smartrtl;
 #endif
+
+    /** @brief Flow hold mode using optical flow sensor for GPS-independent position control */
 #if MODE_FLOWHOLD_ENABLED
     ModeFlowHold mode_flowhold;
 #endif
+
+    /** @brief ZigZag mode for automated survey and mapping operations */
 #if MODE_ZIGZAG_ENABLED
     ModeZigZag mode_zigzag;
 #endif
+
+    /** @brief Autorotation mode for helicopter emergency landing procedures */
 #if MODE_AUTOROTATE_ENABLED
     ModeAutorotate mode_autorotate;
 #endif
+
+    /** @brief Turtle mode for multicopter self-recovery when inverted */
 #if MODE_TURTLE_ENABLED
     ModeTurtle mode_turtle;
 #endif
 
-    // mode.cpp
+    //--------------------------------------------------------------------------
+    // FLIGHT MODE MANAGEMENT METHODS (Source: ArduCopter/mode.cpp)
+    //--------------------------------------------------------------------------
+    
+    /**
+     * @brief Get flight mode instance from mode number
+     * 
+     * @param mode Flight mode number to convert to instance
+     * @return Pointer to mode instance, nullptr if invalid mode
+     * 
+     * @details Converts a flight mode number to the corresponding mode instance
+     *          pointer, enabling dynamic mode switching and mode-specific
+     *          functionality access. Used internally by the mode management
+     *          system to translate numeric mode identifiers to concrete objects.
+     * 
+     * @note Returns nullptr for disabled or invalid modes
+     * @see Mode::Number enum for available mode identifiers
+     * @warning Mode instances are compile-time configured based on feature flags
+     */
     Mode *mode_from_mode_num(const Mode::Number mode);
+    
+    /**
+     * @brief Execute flight mode transition procedures
+     * 
+     * @param[in,out] old_flightmode Reference to current mode being exited
+     * @param[in,out] new_flightmode Reference to new mode being entered
+     * 
+     * @details Manages the complete flight mode transition process including
+     *          cleanup of the previous mode and initialization of the new mode.
+     *          Ensures proper state transitions and maintains flight safety
+     *          during mode changes.
+     * 
+     * Mode transition includes:
+     * - Previous mode cleanup and exit procedures
+     * - State validation for safe mode transitions
+     * - New mode initialization and entry procedures
+     * - Parameter validation and safety checks
+     * - Control authority transfer between modes
+     * 
+     * @note Mode transitions are atomic operations for flight safety
+     * @warning Failed mode transitions may result in emergency mode activation
+     */
     void exit_mode(Mode *&old_flightmode, Mode *&new_flightmode);
 
+    //--------------------------------------------------------------------------
+    // FAST RATE CONTROLLER STATE (Source: High-frequency control system)
+    //--------------------------------------------------------------------------
+    
+    /** @brief Flag indicating if fast rate controller thread has been started */
     bool started_rate_thread;
+    
+    /** @brief Flag indicating if fast rate controller thread is currently active */
     bool using_rate_thread;
 
 public:
