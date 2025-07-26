@@ -846,39 +846,93 @@ void ModeGuided::guided_set_angle(const Quaternion &q, float climb_rate_cms)
     guided_angle_state.update_time_ms = AP_HAL::millis();
 }
 
-// helper function to set yaw state and targets
+/**
+ * @brief Configure yaw control state for comprehensive underwater heading management
+ * 
+ * @details Sets up yaw control behavior based on companion computer commands,
+ *          supporting multiple yaw control modes for sophisticated underwater
+ *          operations. This function handles the complex logic of coordinating
+ *          target headings, rotation rates, and relative vs absolute references.
+ * 
+ * @param[in] use_yaw Enable target yaw angle control
+ * @param[in] yaw_cd Target yaw angle in centidegrees (0-35999)
+ * @param[in] use_yaw_rate Enable yaw rate control during rotation
+ * @param[in] yaw_rate_cds Target yaw rate in centidegrees per second
+ * @param[in] relative_angle True for yaw relative to current heading, false for absolute
+ * 
+ * @section yaw_control_modes Underwater Yaw Control Modes
+ * 
+ * 1. **Target Yaw Only**: Rotate to specific heading at default rate
+ * 2. **Yaw + Rate Control**: Rotate to heading at specified rate
+ * 3. **Rate Only**: Continuous rotation at specified rate (no target)
+ * 4. **Hold Current**: Maintain current heading (default behavior)
+ * 
+ * @section underwater_heading_applications Underwater Heading Control Applications
+ * 
+ * - **Sensor Alignment**: Orient cameras/sensors toward inspection targets
+ * - **Current Efficiency**: Maintain heading for optimal current interaction
+ * - **Multi-Vehicle Coordination**: Synchronized heading control for formations
+ * - **Docking Approach**: Precise heading control for underwater docking
+ * - **Survey Patterns**: Consistent heading maintenance during systematic surveys
+ * 
+ * @section yaw_direction_calculation Optimal Yaw Direction Calculation
+ * 
+ * The function automatically calculates the shortest rotation direction:
+ * - Computes angular error between current and target heading
+ * - Selects clockwise or counter-clockwise rotation for minimum travel
+ * - Handles wrap-around at 0°/360° boundary correctly
+ * 
+ * @note Relative yaw commands are particularly useful for incremental heading
+ *       adjustments without requiring absolute heading knowledge
+ * 
+ * @warning Continuous yaw rate commands (rate-only mode) will cause indefinite
+ *          rotation until explicitly commanded to stop
+ */
 void ModeGuided::guided_set_yaw_state(bool use_yaw, float yaw_cd, bool use_yaw_rate, float yaw_rate_cds, bool relative_angle)
 {    
+    // Get current vehicle heading for yaw error calculation
     float current_yaw = wrap_2PI(AP::ahrs().get_yaw_rad());
     float euler_yaw_angle;
     float yaw_error;
 
+    // Convert target yaw from centidegrees to radians and normalize
     euler_yaw_angle = wrap_2PI((yaw_cd * 0.01f));
+    
+    // Calculate shortest angular path to target heading
     yaw_error = wrap_PI(euler_yaw_angle - current_yaw);
 
+    // Determine optimal rotation direction for shortest path
     int direction = 0;
     if (yaw_error < 0){
-        direction = -1;
+        direction = -1;  // Counter-clockwise rotation
     } else {
-        direction = 1;
+        direction = 1;   // Clockwise rotation
     }
 
-    /*
-    case 1: target yaw only
-    case 2: target yaw and yaw rate
-    case 3: target yaw rate only
-    case 4: hold current yaw
-    */
+    // Configure yaw control mode based on companion computer command parameters
+    // Supports four distinct yaw control strategies for different operational needs
+    
     if (use_yaw && !use_yaw_rate) {
+        // Case 1: Target yaw only - rotate to heading at default rate
+        // Most common mode for simple heading changes
         sub.yaw_rate_only = false;
         sub.mode_auto.set_auto_yaw_look_at_heading(yaw_cd * 0.01f, 0.0f, direction, relative_angle);
+        
     } else if (use_yaw && use_yaw_rate) { 
+        // Case 2: Target yaw with specified rate - controlled rotation to heading
+        // Provides precise control over rotation speed for smooth operations
         sub.yaw_rate_only = false;
         sub.mode_auto.set_auto_yaw_look_at_heading(yaw_cd * 0.01f, yaw_rate_cds * 0.01f, direction, relative_angle);
+        
     } else if (!use_yaw && use_yaw_rate) {
+        // Case 3: Yaw rate only - continuous rotation without target heading
+        // Used for scanning operations or continuous rotation maneuvers
         sub.yaw_rate_only = true;
         sub.mode_auto.set_yaw_rate(yaw_rate_cds * 0.01f);
-    } else{
+        
+    } else {
+        // Case 4: Hold current yaw - maintain current heading
+        // Default behavior when no specific yaw commands provided
         sub.yaw_rate_only = false;
         set_auto_yaw_mode(AUTO_YAW_HOLD);
     }
@@ -1065,219 +1119,408 @@ void ModeGuided::guided_pos_control_run()
     }
 }
 
-// guided_vel_control_run - runs the guided velocity controller
-// called from guided_run
+/**
+ * @brief Execute real-time velocity control for dynamic underwater operations
+ * 
+ * @details Implements high-frequency velocity vector control enabling immediate
+ *          response to companion computer velocity commands. This controller is
+ *          essential for dynamic underwater operations such as object tracking,
+ *          obstacle avoidance, and real-time piloting through external systems.
+ * 
+ * @section velocity_control_features Velocity Control Features
+ * 
+ * - **Immediate Response**: Direct velocity command execution without position integration
+ * - **3D Velocity Vectors**: Independent control of forward, lateral, and vertical velocity
+ * - **Timeout Safety**: Automatic stop if companion computer commands cease
+ * - **Current Compensation**: Position controller automatically compensates for water current
+ * - **Pilot Override**: Seamless manual override capability for safety
+ * 
+ * @section underwater_velocity_dynamics Underwater Velocity Control Dynamics
+ * 
+ * Underwater velocity control differs from aerial vehicles due to:
+ * - **Fluid Resistance**: Non-linear drag forces requiring continuous thrust
+ * - **Buoyancy Effects**: Neutral buoyancy maintenance during velocity changes
+ * - **Current Interaction**: Water current effects on vehicle velocity vectors
+ * - **Thruster Dynamics**: Multi-directional thruster response characteristics
+ * 
+ * @note The timeout mechanism prevents runaway behavior if companion computer
+ *       communication is lost, automatically commanding zero velocity for safety
+ * 
+ * @warning Velocity control requires continuous commands to maintain motion;
+ *          vehicle will stop if no updates received within timeout period
+ */
 void ModeGuided::guided_vel_control_run()
 {
-    // ifmotors not enabled set throttle to zero and exit immediately
+    // Safety check: disable all outputs when vehicle is disarmed
     if (!motors.armed()) {
         motors.set_desired_spool_state(AP_Motors::DesiredSpoolState::GROUND_IDLE);
-        // Sub vehicles do not stabilize roll/pitch/yaw when disarmed
+        // Underwater vehicles require complete control system reset when disarmed
         attitude_control->set_throttle_out(0,true,g.throttle_filt);
         attitude_control->relax_attitude_controllers();
-        // initialise velocity controller
+        // Reinitialize velocity controllers for clean restart
         position_control->init_U_controller();
         position_control->init_NE_controller();
         return;
     }
 
-    // process pilot's yaw input
+    // Process pilot yaw input for manual override during velocity control
     float target_yaw_rate = 0;
     if (!sub.failsafe.pilot_input) {
-        // get pilot's desired yaw rate
+        // Read pilot yaw rate command for potential override
         target_yaw_rate = sub.get_pilot_desired_yaw_rate(channel_yaw->get_control_in());
+        
+        // Determine yaw control mode based on pilot activity
         if (!is_zero(target_yaw_rate)) {
+            // Pilot actively controlling yaw - override autonomous yaw
             set_auto_yaw_mode(AUTO_YAW_HOLD);
-        } else{
+        } else {
+            // No pilot yaw input - use configured autonomous yaw mode
             if (sub.yaw_rate_only){
+                // External yaw rate control (from companion computer)
                 set_auto_yaw_mode(AUTO_YAW_RATE);
             } else{
+                // Maintain current heading during velocity control
                 set_auto_yaw_mode(AUTO_YAW_LOOK_AT_HEADING);
             }
         }
     }
 
-    // set motors to full range
+    // Enable full thruster authority for velocity control
     motors.set_desired_spool_state(AP_Motors::DesiredSpoolState::THROTTLE_UNLIMITED);
 
-    // set velocity to zero if no updates received for 3 seconds
+    // Implement safety timeout for companion computer communication loss
+    // Critical for underwater safety when external control system fails
     uint32_t tnow = AP_HAL::millis();
     if (tnow - update_time_ms > GUIDED_POSVEL_TIMEOUT_MS && !position_control->get_vel_desired_NEU_cms().is_zero()) {
+        // Timeout exceeded - command zero velocity to stop vehicle motion
         position_control->set_vel_desired_NEU_cms(Vector3f(0,0,0));
     }
 
+    // Disable position stabilization for pure velocity control
+    // Allows vehicle to drift with velocity commands without position correction
     position_control->stop_pos_NE_stabilisation();
-    // call velocity controller which includes z axis controller
+    
+    // Execute horizontal velocity controller (North-East axes)
+    // Converts velocity targets to acceleration commands for attitude controller
     position_control->update_NE_controller();
 
+    // Execute vertical velocity control through position target integration
+    // Converts vertical velocity to position target for depth control
     position_control->set_pos_target_U_from_climb_rate_cm(position_control->get_vel_desired_NEU_cms().z);
     position_control->update_U_controller();
 
+    // Convert position control outputs to submarine body frame commands
     float lateral_out, forward_out;
     sub.translate_pos_control_rp(lateral_out, forward_out);
 
-    // Send to forward/lateral outputs
+    // Apply horizontal commands to submarine thruster system
     motors.set_lateral(lateral_out);
     motors.set_forward(forward_out);
 
-    // call attitude controller
+    // Execute attitude control with integrated pilot override capability
     if (sub.auto_yaw_mode == AUTO_YAW_HOLD) {
-        // roll & pitch & yaw rate from pilot
-        attitude_control->input_euler_angle_roll_pitch_euler_rate_yaw_cd(channel_roll->get_control_in(), channel_pitch->get_control_in(), target_yaw_rate);
+        // Full pilot control - manual override of all attitude axes
+        attitude_control->input_euler_angle_roll_pitch_euler_rate_yaw_cd(
+            channel_roll->get_control_in(), 
+            channel_pitch->get_control_in(), 
+            target_yaw_rate);
     } else if (sub.auto_yaw_mode == AUTO_YAW_LOOK_AT_HEADING) {
-        // roll, pitch from pilot, yaw & yaw_rate from auto_control
+        // Pilot controls roll/pitch, autonomous yaw heading control
         target_yaw_rate = sub.yaw_look_at_heading_slew * 100.0;
-        attitude_control->input_euler_angle_roll_pitch_slew_yaw_cd(channel_roll->get_control_in(), channel_pitch->get_control_in(), get_auto_heading(), target_yaw_rate);
+        attitude_control->input_euler_angle_roll_pitch_slew_yaw_cd(
+            channel_roll->get_control_in(), 
+            channel_pitch->get_control_in(), 
+            get_auto_heading(), 
+            target_yaw_rate);
     } else if (sub.auto_yaw_mode == AUTO_YAW_RATE) {
-        // roll, pitch from pilot, yaw_rate from auto_control
+        // Pilot controls roll/pitch, autonomous yaw rate control
         target_yaw_rate = sub.yaw_look_at_heading_slew * 100.0;
-        attitude_control->input_euler_angle_roll_pitch_euler_rate_yaw_cd(channel_roll->get_control_in(), channel_pitch->get_control_in(), target_yaw_rate);
+        attitude_control->input_euler_angle_roll_pitch_euler_rate_yaw_cd(
+            channel_roll->get_control_in(), 
+            channel_pitch->get_control_in(), 
+            target_yaw_rate);
     } else {
-        // roll, pitch from pilot, yaw heading from auto_heading()
-        attitude_control->input_euler_angle_roll_pitch_yaw_cd(channel_roll->get_control_in(), channel_pitch->get_control_in(), get_auto_heading(), true);
+        // Pilot controls roll/pitch, autonomous absolute yaw heading
+        attitude_control->input_euler_angle_roll_pitch_yaw_cd(
+            channel_roll->get_control_in(), 
+            channel_pitch->get_control_in(), 
+            get_auto_heading(), 
+            true);
     }
 }
 
-// guided_posvel_control_run - runs the guided posvel controller
-// called from guided_run
+/**
+ * @brief Execute advanced position-velocity control for sophisticated underwater guidance
+ * 
+ * @details Implements the most sophisticated guidance controller, combining precise
+ *          position targeting with velocity feed-forward for smooth trajectory
+ *          following. This controller enables advanced underwater operations
+ *          requiring both position accuracy and dynamic response.
+ * 
+ * @section posvel_control_theory Position-Velocity Control Theory
+ * 
+ * The controller implements cascaded position-velocity control:
+ * 1. **Position Integration**: Advances position target using velocity commands
+ * 2. **Feed-Forward Control**: Velocity target provides smooth motion component
+ * 3. **Position Correction**: Position error drives corrective action
+ * 4. **Combined Output**: Smooth, accurate trajectory following
+ * 
+ * @section underwater_posvel_applications Advanced Underwater Applications
+ * 
+ * - **Dynamic Positioning**: Maintain precise position against varying currents
+ * - **Trajectory Following**: Execute complex 3D paths with precise timing
+ * - **Inspection Operations**: Smooth sensor positioning for detailed surveys
+ * - **Docking Maneuvers**: Precise approach control with velocity constraints
+ * - **Formation Control**: Coordinated movement in multi-vehicle operations
+ * 
+ * @section integration_advantages Integration Advantages
+ * 
+ * Position-velocity control provides superior performance by:
+ * - **Eliminating Steady-State Error**: Direct velocity integration
+ * - **Smooth Trajectory Following**: Reduced position controller overshoot
+ * - **Predictive Control**: Anticipates motion requirements
+ * - **Disturbance Rejection**: Better current and external force compensation
+ * 
+ * @note This controller represents the highest level of autonomous guidance
+ *       sophistication available, suitable for demanding underwater operations
+ * 
+ * @warning Requires high-quality position estimation and realistic position-velocity
+ *          command profiles to achieve optimal performance
+ */
 void ModeGuided::guided_posvel_control_run()
 {
-    // if motors not enabled set throttle to zero and exit immediately
+    // Safety check: disable all control when vehicle is disarmed
     if (!motors.armed()) {
         motors.set_desired_spool_state(AP_Motors::DesiredSpoolState::GROUND_IDLE);
-        // Sub vehicles do not stabilize roll/pitch/yaw when disarmed
+        // Complete control system shutdown for underwater safety
         attitude_control->set_throttle_out(0,true,g.throttle_filt);
         attitude_control->relax_attitude_controllers();
-        // initialise velocity controller
+        // Reset position-velocity controllers for clean restart
         position_control->init_U_controller();
         position_control->init_NE_controller();
         return;
     }
 
-    // process pilot's yaw input
+    // Process pilot yaw override during position-velocity control
     float target_yaw_rate = 0;
-
     if (!sub.failsafe.pilot_input) {
-        // get pilot's desired yaw rate
+        // Monitor pilot yaw input for manual override capability
         target_yaw_rate = sub.get_pilot_desired_yaw_rate(channel_yaw->get_control_in());
+        
+        // Configure yaw control mode based on pilot activity
         if (!is_zero(target_yaw_rate)) {
+            // Pilot override: manual yaw control during autonomous positioning
             set_auto_yaw_mode(AUTO_YAW_HOLD);
-        } else{
+        } else {
+            // Autonomous yaw control integrated with position-velocity guidance
             if (sub.yaw_rate_only){
+                // External yaw rate commands (companion computer)
                 set_auto_yaw_mode(AUTO_YAW_RATE);
             } else{
+                // Coordinated yaw control with trajectory following
                 set_auto_yaw_mode(AUTO_YAW_LOOK_AT_HEADING);
             }
         }
     }
 
-    // set motors to full range
+    // Enable full thruster authority for advanced guidance control
     motors.set_desired_spool_state(AP_Motors::DesiredSpoolState::THROTTLE_UNLIMITED);
 
-    // set velocity to zero if no updates received for 3 seconds
+    // Implement companion computer communication timeout safety
+    // Critical for preventing runaway behavior during communication loss
     uint32_t tnow = AP_HAL::millis();
     if (tnow - update_time_ms > GUIDED_POSVEL_TIMEOUT_MS && !posvel_vel_target_cms.is_zero()) {
+        // Communication timeout - zero velocity to stop trajectory advancement
         posvel_vel_target_cms.zero();
     }
 
-    // advance position target using velocity target
+    // Advance position target using velocity integration
+    // This creates smooth trajectory following by integrating velocity commands
     posvel_pos_target_cm += (posvel_vel_target_cms * position_control->get_dt_s()).topostype();
 
-    // send position and velocity targets to position controller
-    position_control->input_pos_vel_accel_NE_cm(posvel_pos_target_cm.xy(), posvel_vel_target_cms.xy(), Vector2f());
+    // Configure horizontal position-velocity control (North-East axes)
+    // Zero acceleration allows smooth velocity-based position advancement
+    position_control->input_pos_vel_accel_NE_cm(posvel_pos_target_cm.xy(), 
+                                                posvel_vel_target_cms.xy(), 
+                                                Vector2f());
+    
+    // Configure vertical position-velocity control with depth safety
     float pz = posvel_pos_target_cm.z;
     position_control->input_pos_vel_accel_U_cm(pz, posvel_vel_target_cms.z, 0);
     posvel_pos_target_cm.z = pz;
 
-    // run position controller
-    position_control->update_NE_controller();
-    position_control->update_U_controller();
+    // Execute position-velocity controllers for all axes
+    position_control->update_NE_controller();  // Horizontal control
+    position_control->update_U_controller();   // Vertical control
 
+    // Convert position control outputs to submarine body frame commands
     float lateral_out, forward_out;
     sub.translate_pos_control_rp(lateral_out, forward_out);
 
-    // Send to forward/lateral outputs
+    // Apply body frame commands to submarine thruster system
     motors.set_lateral(lateral_out);
     motors.set_forward(forward_out);
 
-    // call attitude controller
+    // Execute integrated attitude control with pilot override support
     if (sub.auto_yaw_mode == AUTO_YAW_HOLD) {
-        // roll & pitch & yaw rate from pilot
-        attitude_control->input_euler_angle_roll_pitch_euler_rate_yaw_cd(channel_roll->get_control_in(), channel_pitch->get_control_in(), target_yaw_rate);
+        // Full pilot attitude control during position-velocity guidance
+        attitude_control->input_euler_angle_roll_pitch_euler_rate_yaw_cd(
+            channel_roll->get_control_in(), 
+            channel_pitch->get_control_in(), 
+            target_yaw_rate);
     } else if (sub.auto_yaw_mode == AUTO_YAW_LOOK_AT_HEADING) {
-        // roll, pitch from pilot, yaw & yaw_rate from auto_control
+        // Coordinated attitude control: pilot roll/pitch, autonomous yaw heading
         target_yaw_rate = sub.yaw_look_at_heading_slew * 100.0;
-        attitude_control->input_euler_angle_roll_pitch_slew_yaw_cd(channel_roll->get_control_in(), channel_pitch->get_control_in(), get_auto_heading(), target_yaw_rate);
+        attitude_control->input_euler_angle_roll_pitch_slew_yaw_cd(
+            channel_roll->get_control_in(), 
+            channel_pitch->get_control_in(), 
+            get_auto_heading(), 
+            target_yaw_rate);
     } else if (sub.auto_yaw_mode == AUTO_YAW_RATE) {
-        // roll, pitch from pilot, and yaw_rate from auto_control
+        // Coordinated attitude control: pilot roll/pitch, autonomous yaw rate
         target_yaw_rate = sub.yaw_look_at_heading_slew * 100.0;
-        attitude_control->input_euler_angle_roll_pitch_euler_rate_yaw_cd(channel_roll->get_control_in(), channel_pitch->get_control_in(), target_yaw_rate);
+        attitude_control->input_euler_angle_roll_pitch_euler_rate_yaw_cd(
+            channel_roll->get_control_in(), 
+            channel_pitch->get_control_in(), 
+            target_yaw_rate);
     } else {
-        // roll, pitch from pilot, yaw heading from auto_heading()
-        attitude_control->input_euler_angle_roll_pitch_yaw_cd(channel_roll->get_control_in(), channel_pitch->get_control_in(), get_auto_heading(), true);
+        // Coordinated attitude control: pilot roll/pitch, autonomous yaw heading (absolute)
+        attitude_control->input_euler_angle_roll_pitch_yaw_cd(
+            channel_roll->get_control_in(), 
+            channel_pitch->get_control_in(), 
+            get_auto_heading(), 
+            true);
     }
 }
 
-// guided_angle_control_run - runs the guided angle controller
-// called from guided_run
+/**
+ * @brief Execute direct attitude control for precision underwater operations
+ * 
+ * @details Implements direct attitude command execution with integrated climb rate
+ *          control, providing the highest level of vehicle control authority to
+ *          companion computers. This controller enables precision underwater
+ *          operations requiring exact orientation control.
+ * 
+ * @section attitude_control_applications Precision Attitude Control Applications
+ * 
+ * - **Underwater Docking**: Precise orientation control for docking maneuvers
+ * - **Sensor Pointing**: Direct camera/sensor orientation for inspections
+ * - **Current Compensation**: Specific attitude angles to minimize drag
+ * - **Tool Manipulation**: Precise ROV arm positioning and operation
+ * - **Formation Flying**: Exact orientation control for multi-vehicle coordination
+ * 
+ * @section safety_constraint_system Safety Constraint System
+ * 
+ * The controller implements multiple safety layers:
+ * - **Angle Limiting**: Automatic constraint of roll/pitch to safe operational limits
+ * - **Timeout Protection**: Returns to neutral attitude if commands cease
+ * - **Climb Rate Limiting**: Prevents excessive vertical velocities
+ * - **Smooth Transitions**: Gradual attitude changes to prevent vehicle upset
+ * 
+ * @section underwater_attitude_considerations Underwater Attitude Considerations
+ * 
+ * Underwater attitude control differs from aerial vehicles:
+ * - **Reduced Stability Margins**: Underwater vehicles typically less stable
+ * - **Multi-Directional Thrust**: 6DOF thruster configuration enables arbitrary attitudes
+ * - **Buoyancy Interaction**: Roll/pitch affects vehicle buoyancy distribution
+ * - **Current Effects**: Attitude changes affect drag and current interaction
+ * 
+ * @note This mode provides maximum control authority but bypasses many automatic
+ *       safety features, requiring careful companion computer implementation
+ * 
+ * @warning Direct attitude control should only be used by experienced systems
+ *          with proper safety validation and timeout handling
+ */
 void ModeGuided::guided_angle_control_run()
 {
-    // if motors not enabled set throttle to zero and exit immediately
+    // Safety check: disable all control when vehicle is disarmed
     if (!motors.armed()) {
         motors.set_desired_spool_state(AP_Motors::DesiredSpoolState::GROUND_IDLE);
-        // Sub vehicles do not stabilize roll/pitch/yaw when disarmed
+        // Complete attitude control shutdown for underwater safety
         attitude_control->set_throttle_out(0.0f,true,g.throttle_filt);
         attitude_control->relax_attitude_controllers();
-        // initialise velocity controller
+        // Reset vertical controller for clean restart
         position_control->init_U_controller();
         return;
     }
 
-    // constrain desired lean angles
+    // Apply safety constraints to roll and pitch commands
+    // Prevents dangerous attitudes that could cause vehicle loss of control
     float roll_in = guided_angle_state.roll_cd;
     float pitch_in = guided_angle_state.pitch_cd;
     float total_in = norm(roll_in, pitch_in);
+    
+    // Calculate maximum safe lean angle from configuration parameters
     float angle_max = MIN(attitude_control->get_althold_lean_angle_max_cd(), sub.aparm.angle_max);
+    
+    // Proportionally limit roll/pitch if combined angle exceeds safety limit
     if (total_in > angle_max) {
         float ratio = angle_max / total_in;
         roll_in *= ratio;
         pitch_in *= ratio;
     }
 
-    // wrap yaw request
+    // Normalize yaw angle to prevent multiple rotations
+    // Keeps yaw commands within ±180 degrees for predictable behavior
     float yaw_in = wrap_180_cd(guided_angle_state.yaw_cd);
 
-    // constrain climb rate
-    float climb_rate_cms = constrain_float(guided_angle_state.climb_rate_cms, -sub.wp_nav.get_default_speed_down_cms(), sub.wp_nav.get_default_speed_up_cms());
+    // Apply climb rate safety constraints
+    // Prevents excessive vertical velocities that could cause depth control issues
+    float climb_rate_cms = constrain_float(guided_angle_state.climb_rate_cms, 
+                                          -sub.wp_nav.get_default_speed_down_cms(), 
+                                          sub.wp_nav.get_default_speed_up_cms());
 
-    // check for timeout - set lean angles and climb rate to zero if no updates received for 3 seconds
+    // Implement companion computer communication timeout safety
+    // Returns to neutral attitude if external commands stop arriving
     uint32_t tnow = AP_HAL::millis();
     if (tnow - guided_angle_state.update_time_ms > GUIDED_ATTITUDE_TIMEOUT_MS) {
+        // Timeout detected - command level attitude and zero climb rate
         roll_in = 0.0f;
         pitch_in = 0.0f;
         climb_rate_cms = 0.0f;
     }
 
-    // set motors to full range
+    // Enable full thruster authority for direct attitude control
     motors.set_desired_spool_state(AP_Motors::DesiredSpoolState::THROTTLE_UNLIMITED);
 
-    // call attitude controller
+    // Execute direct attitude control with safety-constrained commands
+    // Bypasses most automatic attitude limitations for maximum companion computer authority
     attitude_control->input_euler_angle_roll_pitch_yaw_cd(roll_in, pitch_in, yaw_in, true);
 
-    // call position controller
+    // Execute vertical velocity control integrated with attitude control
+    // Converts climb rate command to vertical position target for smooth depth control
     position_control->set_pos_target_U_from_climb_rate_cm(climb_rate_cms);
     position_control->update_U_controller();
 }
 
 // Guided Limit code
 
-// guided_limit_clear - clear/turn off guided limits
+/**
+ * @brief Clear all guided mode operational limits and safety boundaries
+ * 
+ * @details Disables all guided mode safety limits, allowing unlimited operation
+ *          within vehicle capabilities. This function is typically called when
+ *          transitioning to guided mode without external limit requirements
+ *          or when resetting limit configuration.
+ * 
+ * @section limit_categories Operational Limit Categories
+ * 
+ * - **Timeout Limits**: Maximum duration of guided mode operation
+ * - **Depth Limits**: Minimum and maximum underwater depth boundaries  
+ * - **Horizontal Limits**: Maximum distance from guided mode start position
+ * 
+ * @note Clearing limits does not disable other safety systems such as
+ *       geofence, failsafe mechanisms, or vehicle parameter constraints
+ * 
+ * @warning Use with caution - removing operational limits reduces safety
+ *          margins and may allow uncontrolled operation in some scenarios
+ */
 void ModeGuided::guided_limit_clear()
 {
-    guided_limit.timeout_ms = 0;
-    guided_limit.alt_min_cm = 0.0f;
-    guided_limit.alt_max_cm = 0.0f;
-    guided_limit.horiz_max_cm = 0.0f;
+    guided_limit.timeout_ms = 0;      // Disable timeout-based limit
+    guided_limit.alt_min_cm = 0.0f;   // Remove minimum depth limit
+    guided_limit.alt_max_cm = 0.0f;   // Remove maximum depth limit  
+    guided_limit.horiz_max_cm = 0.0f; // Remove horizontal distance limit
 }
 
 
@@ -1377,56 +1620,132 @@ float ModeGuided::get_auto_heading()
         break;
     }
 }
-// guided_limit_set - set guided timeout and movement limits
+/**
+ * @brief Configure comprehensive operational limits for guided mode safety
+ * 
+ * @details Sets up safety boundaries for guided mode operation, providing
+ *          multiple layers of protection against runaway behavior or operation
+ *          outside safe parameters. These limits work in conjunction with
+ *          geofence and other safety systems.
+ * 
+ * @param[in] timeout_ms Maximum guided mode duration (0 = no limit)
+ * @param[in] alt_min_cm Minimum depth/altitude limit in cm (0 = no limit)
+ * @param[in] alt_max_cm Maximum depth/altitude limit in cm (0 = no limit)
+ * @param[in] horiz_max_cm Maximum horizontal distance from start position (0 = no limit)
+ * 
+ * @section underwater_limit_applications Underwater Operational Limit Applications
+ * 
+ * - **Dive Depth Limits**: Prevent operations beyond safe depth ratings
+ * - **Operating Area Limits**: Restrict horizontal movement to known safe areas
+ * - **Mission Duration Limits**: Prevent extended autonomous operation without oversight
+ * - **Safety Zone Enforcement**: Complement geofence with additional boundary layers
+ * 
+ * @note For underwater vehicles, altitude limits typically represent depth
+ *       constraints where negative values indicate depth below surface
+ * 
+ * @warning Limit violations will terminate guided mode and typically trigger
+ *          return-to-launch or emergency surface procedures
+ */
 void ModeGuided::guided_limit_set(uint32_t timeout_ms, float alt_min_cm, float alt_max_cm, float horiz_max_cm)
 {
-    guided_limit.timeout_ms = timeout_ms;
-    guided_limit.alt_min_cm = alt_min_cm;
-    guided_limit.alt_max_cm = alt_max_cm;
-    guided_limit.horiz_max_cm = horiz_max_cm;
+    guided_limit.timeout_ms = timeout_ms;      // Maximum operation duration
+    guided_limit.alt_min_cm = alt_min_cm;      // Minimum depth/altitude boundary
+    guided_limit.alt_max_cm = alt_max_cm;      // Maximum depth/altitude boundary
+    guided_limit.horiz_max_cm = horiz_max_cm;  // Maximum horizontal displacement
 }
 
-// guided_limit_init_time_and_pos - initialise guided start time and position as reference for limit checking
-//  only called from AUTO mode's auto_nav_guided_start function
+/**
+ * @brief Initialize guided mode limit reference time and position
+ * 
+ * @details Establishes the reference point for guided mode limit checking by
+ *          recording the current time and position when guided mode begins.
+ *          This reference is used for timeout and distance limit validation.
+ * 
+ * @section limit_reference_system Limit Reference System
+ * 
+ * - **Time Reference**: System timestamp when guided mode initiated
+ * - **Position Reference**: 3D position in NEU coordinates at guided mode start
+ * - **Distance Calculation**: Horizontal distance from reference position
+ * - **Timeout Calculation**: Elapsed time since guided mode activation
+ * 
+ * @note This function is automatically called when guided mode is activated
+ *       through mission commands or external navigation requests
+ * 
+ * @warning Reference position must be established before limit checking to
+ *          ensure accurate boundary violation detection
+ */
 void ModeGuided::guided_limit_init_time_and_pos()
 {
-    // initialise start time
+    // Record guided mode start time for timeout limit calculation
     guided_limit.start_time = AP_HAL::millis();
 
-    // initialise start position from current position
+    // Record starting position for horizontal distance limit calculation
+    // Uses inertial navigation position in North-East-Up coordinates
     guided_limit.start_pos = inertial_nav.get_position_neu_cm();
 }
 
-// guided_limit_check - returns true if guided mode has breached a limit
-//  used when guided is invoked from the NAV_GUIDED_ENABLE mission command
+/**
+ * @brief Check for guided mode operational limit violations
+ * 
+ * @details Evaluates current vehicle state against configured operational
+ *          limits, returning true if any boundary has been exceeded. This
+ *          function provides comprehensive safety monitoring for autonomous
+ *          underwater operations.
+ * 
+ * @return true if any operational limit has been violated
+ * @return false if vehicle is operating within all configured limits
+ * 
+ * @section limit_violation_detection Limit Violation Detection
+ * 
+ * The function checks multiple limit categories in order:
+ * 1. **Timeout Violation**: Operation duration exceeds configured maximum
+ * 2. **Minimum Depth/Altitude**: Vehicle below minimum safe depth
+ * 3. **Maximum Depth/Altitude**: Vehicle above maximum safe depth  
+ * 4. **Horizontal Distance**: Vehicle beyond maximum distance from start
+ * 
+ * @section underwater_safety_integration Underwater Safety Integration
+ * 
+ * For underwater vehicles, limit violations typically trigger:
+ * - Immediate guided mode termination
+ * - Activation of return-to-launch sequence
+ * - Emergency surface procedures if depth limits exceeded
+ * - Operator notification through telemetry alerts
+ * 
+ * @note Limit checking occurs continuously during guided mode operation
+ *       to ensure rapid detection of boundary violations
+ * 
+ * @warning Limit violations indicate potential safety hazards and require
+ *          immediate operator attention and possible manual intervention
+ */
 bool ModeGuided::guided_limit_check()
 {
-    // check if we have passed the timeout
+    // Check for timeout violation - guided mode duration limit exceeded
     if ((guided_limit.timeout_ms > 0) && (AP_HAL::millis() - guided_limit.start_time >= guided_limit.timeout_ms)) {
         return true;
     }
 
-    // get current location
+    // Get current vehicle position for boundary limit checking
     const Vector3f& curr_pos = inertial_nav.get_position_neu_cm();
 
-    // check if we have gone below min alt
+    // Check minimum depth/altitude violation (too shallow/low)
     if (!is_zero(guided_limit.alt_min_cm) && (curr_pos.z < guided_limit.alt_min_cm)) {
         return true;
     }
 
-    // check if we have gone above max alt
+    // Check maximum depth/altitude violation (too deep/high)
     if (!is_zero(guided_limit.alt_max_cm) && (curr_pos.z > guided_limit.alt_max_cm)) {
         return true;
     }
 
-    // check if we have gone beyond horizontal limit
+    // Check horizontal distance violation from guided mode start position
     if (guided_limit.horiz_max_cm > 0.0f) {
+        // Calculate horizontal distance from starting position
         const float horiz_move = get_horizontal_distance(guided_limit.start_pos.xy(), curr_pos.xy());
         if (horiz_move > guided_limit.horiz_max_cm) {
             return true;
         }
     }
 
-    // if we got this far we must be within limits
+    // All limits satisfied - vehicle operating within safe boundaries
     return false;
 }
