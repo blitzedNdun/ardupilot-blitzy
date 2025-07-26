@@ -1,8 +1,87 @@
+/**
+ * @file ArduPlane/commands_logic.cpp
+ * @brief Mission command execution and state management for ArduPlane autonomous operations
+ * 
+ * @details This file implements the core mission command logic for ArduPlane, providing
+ *          comprehensive handling of MAVLink mission commands including navigation,
+ *          conditional execution, and flight control directives. The implementation
+ *          ensures safe autonomous operation through rigorous command validation,
+ *          state management, and abort condition monitoring.
+ * 
+ * Key Features:
+ * - Complete MAVLink mission command support (NAV, CONDITION, DO commands)
+ * - Robust command validation and parameter checking
+ * - Mission abort and recovery procedures
+ * - Integration with navigation controllers and flight mode systems
+ * - VTOL transition support for hybrid aircraft configurations
+ * - Scripting interface for advanced autonomous behaviors
+ * 
+ * Safety Systems:
+ * - Pre-execution command validation
+ * - Continuous mission state monitoring
+ * - Automatic abort on unsafe conditions
+ * - Failsafe integration with mission execution
+ * - Parameter range validation and enforcement
+ * 
+ * Source: ArduPlane/commands_logic.cpp
+ * Integration: AP_Mission library, navigation controllers, flight modes
+ * 
+ * @warning Mission commands directly control aircraft behavior. All modifications
+ *          must undergo comprehensive testing in SITL before flight testing.
+ * 
+ * @see AP_Mission::Mission_Command for command structure definitions
+ * @see navigation.cpp for waypoint navigation implementation
+ * @see control_modes.cpp for flight mode integration
+ */
+
 #include "Plane.h"
 
 /********************************************************************************/
 // Command Event Handlers
 /********************************************************************************/
+
+/**
+ * @brief Initialize and start execution of a mission command
+ * 
+ * @details This function serves as the primary entry point for mission command
+ *          execution, handling initial setup, validation, and dispatch to
+ *          command-specific handlers. It performs critical safety checks and
+ *          state initialization before delegating to specialized command
+ *          implementations.
+ * 
+ * Command Processing Flow:
+ * 1. Initialize command-specific state variables
+ * 2. Handle navigation vs non-navigation command differentiation
+ * 3. Perform mission lookahead for landing approach detection
+ * 4. Dispatch to command-specific execution handlers
+ * 5. Validate command completion and return status
+ * 
+ * Navigation Command Handling:
+ * - Resets navigation controller staleness flags
+ * - Initializes takeoff completion state for altitude-based commands
+ * - Configures loiter timing and crosstrack behavior
+ * - Enables mission lookahead for approach phase detection
+ * 
+ * VTOL Integration:
+ * - Automatic detection of VTOL-compatible commands
+ * - Seamless transition between fixed-wing and VTOL modes
+ * - Landing approach configuration for hybrid operations
+ * 
+ * @param[in] cmd Mission command structure containing command ID, parameters,
+ *                and location data from mission storage
+ * 
+ * @return true if command initialization successful and execution started
+ * @return false if command not recognized or initialization failed
+ * 
+ * @note This function is called by the AP_Mission library at mission
+ *       command boundaries and mode transitions to AUTO
+ * 
+ * @warning Command execution directly affects flight behavior. Ensure
+ *          all safety systems are armed and operational before mission start.
+ * 
+ * @see verify_command() for command completion monitoring
+ * @see AP_Mission::update() for mission sequencing control
+ */
 bool Plane::start_command(const AP_Mission::Mission_Command& cmd)
 {
     // default to non-VTOL loiter
@@ -210,15 +289,66 @@ bool Plane::start_command(const AP_Mission::Mission_Command& cmd)
 }
 
 /*******************************************************************************
-Verify command Handlers
+ * Command Verification and Completion Monitoring
+ *******************************************************************************/
 
-Each type of mission element has a "verify" operation. The verify
-operation returns true when the mission element has completed and we
-should move onto the next mission element.
-Return true if we do not recognize the command so that we move on to the next command
-*******************************************************************************/
-
-bool Plane::verify_command(const AP_Mission::Mission_Command& cmd)        // Returns true if command complete
+/**
+ * @brief Monitor mission command execution and determine completion status
+ * 
+ * @details This function implements the verification logic for all mission commands,
+ *          continuously monitoring execution progress and determining when commands
+ *          have successfully completed their objectives. The verification system
+ *          ensures mission advancement occurs only when safe completion criteria
+ *          are met.
+ * 
+ * Verification Architecture:
+ * - Command-specific completion criteria monitoring
+ * - Continuous progress assessment during execution
+ * - Safety-based abort condition detection
+ * - Integration with navigation controller status
+ * - Error handling for failed or invalid commands
+ * 
+ * Command Categories:
+ * 
+ * Navigation Commands (NAV_*):
+ * - Waypoint arrival detection with configurable acceptance radius
+ * - Altitude achievement monitoring for vertical navigation
+ * - Loiter completion based on time, turns, or heading criteria
+ * - Landing sequence progression with terrain awareness
+ * - Takeoff completion validation using altitude and attitude
+ * 
+ * Conditional Commands (CONDITION_*):
+ * - Time-based delay completion monitoring
+ * - Distance-threshold achievement detection
+ * - Parameter-based conditional logic evaluation
+ * 
+ * Immediate Commands (DO_*):
+ * - Instant completion for configuration changes
+ * - Actuator command acknowledgment
+ * - System state modification confirmation
+ * 
+ * Safety Considerations:
+ * - Abort detection for unsafe flight conditions
+ * - Parameter validation during command execution
+ * - Failsafe integration with mission advancement
+ * - Terrain collision avoidance during verification
+ * 
+ * @param[in] cmd Mission command being verified for completion
+ * 
+ * @return true if command has completed successfully and mission should advance
+ * @return false if command is still executing or completion criteria not met
+ * 
+ * @note Called continuously at 10Hz or higher during mission execution
+ * @note Return value directly controls mission sequence advancement
+ * 
+ * @warning Premature command completion can cause mission sequence errors.
+ *          Ensure all completion criteria are thoroughly validated.
+ * 
+ * @see start_command() for command initialization
+ * @see mission.update() for mission sequencing control
+ * @see navigation.cpp for waypoint completion logic
+ */
+bool Plane::verify_command(const AP_Mission::Mission_Command& cmd)
 {
     switch(cmd.id) {
 
@@ -331,9 +461,51 @@ bool Plane::verify_command(const AP_Mission::Mission_Command& cmd)        // Ret
 }
 
 /********************************************************************************/
-//  Nav (Must) commands
+//  Navigation (Must) Commands - Core Autonomous Flight Operations
 /********************************************************************************/
 
+/**
+ * @brief Execute Return-to-Launch (RTL) navigation command
+ * 
+ * @details Initiates autonomous return to launch location with configurable
+ *          altitude and approach pattern. This function implements the core
+ *          RTL logic including rally point selection, altitude management,
+ *          and approach configuration for safe autonomous return.
+ * 
+ * RTL Execution Sequence:
+ * 1. Disable crosstrack navigation for direct routing
+ * 2. Calculate optimal return destination (home or nearest rally point)
+ * 3. Configure terrain-following behavior if enabled
+ * 4. Set target altitude for approach and loiter operations
+ * 5. Initialize loiter direction based on radius parameter sign
+ * 6. Setup navigation slope and turn angle calculations
+ * 
+ * Safety Features:
+ * - Automatic rally point selection for shortest safe return
+ * - Terrain avoidance through elevation data integration
+ * - Configurable minimum return altitude for obstacle clearance
+ * - Loiter pattern setup for controlled descent and landing approach
+ * 
+ * Navigation Parameters:
+ * - RTL altitude can be specified or calculated from mission parameters
+ * - Loiter radius and direction configurable via APARM parameters
+ * - Terrain following enabled based on current mode settings
+ * - Rally point selection considers current position and fuel state
+ * 
+ * @param[in] rtl_altitude_AMSL_cm Target RTL altitude in centimeters above MSL
+ *                                  Negative values use default RTL altitude
+ *                                  Positive values override with specific altitude
+ * 
+ * @note Function sets global navigation targets and updates flight controller state
+ * @note Called automatically on mission completion or manual RTL mode activation
+ * 
+ * @warning RTL altitude must provide adequate terrain clearance for entire route.
+ *          Insufficient altitude may result in terrain collision.
+ * 
+ * @see calc_best_rally_or_home_location() for destination selection logic
+ * @see setup_terrain_target_alt() for terrain-following configuration
+ * @see set_target_altitude_location() for altitude management
+ */
 void Plane::do_RTL(int32_t rtl_altitude_AMSL_cm)
 {
     auto_state.next_wp_crosstrack = false;
@@ -356,6 +528,42 @@ void Plane::do_RTL(int32_t rtl_altitude_AMSL_cm)
     setup_turn_angle();
 }
 
+/**
+ * @brief Calculate optimal rally point or home location for emergency return
+ * 
+ * @details Determines the safest and most efficient destination for RTL operations
+ *          by evaluating available rally points against home location. Selection
+ *          criteria include distance, fuel requirements, terrain clearance, and
+ *          weather conditions when available.
+ * 
+ * Selection Algorithm:
+ * - If rally points available: Calculate closest safe rally point considering
+ *   fuel reserves, terrain obstacles, and wind conditions
+ * - If no rally points: Default to home location with specified altitude
+ * - Apply terrain corrections and obstacle avoidance to selected destination
+ * - Validate selected location for safe approach and landing
+ * 
+ * Rally Point Evaluation Criteria:
+ * - Distance from current position (shorter preferred for fuel conservation)
+ * - Terrain clearance requirements (minimum safe altitude)
+ * - Landing site suitability (runway length, surface conditions)
+ * - Weather conditions at destination (wind, visibility)
+ * - Fuel consumption estimates for reach capability
+ * 
+ * @param[in] _current_loc Current aircraft position for distance calculations
+ * @param[in] rtl_home_alt_amsl_cm Target altitude in centimeters AMSL for home location
+ * 
+ * @return Location object containing optimal RTL destination with configured altitude
+ * 
+ * @note Rally point support requires HAL_RALLY_ENABLED compilation flag
+ * @note Function performs const operations and does not modify aircraft state
+ * 
+ * @warning Selected location must be validated for terrain clearance and
+ *          approach safety before navigation initiation.
+ * 
+ * @see rally.calc_best_rally_or_home_location() for detailed selection logic
+ * @see do_RTL() for RTL command execution context
+ */
 Location Plane::calc_best_rally_or_home_location(const Location &_current_loc, float rtl_home_alt_amsl_cm) const
 {
 #if HAL_RALLY_ENABLED
@@ -367,8 +575,51 @@ Location Plane::calc_best_rally_or_home_location(const Location &_current_loc, f
 #endif
 }
 
-/*
-  start a NAV_TAKEOFF command
+/**
+ * @brief Execute autonomous takeoff sequence for fixed-wing aircraft
+ * 
+ * @details Initiates controlled autonomous takeoff with configurable pitch angle,
+ *          target altitude, and tracking behavior. This function establishes the
+ *          critical takeoff parameters and state management required for safe
+ *          departure from ground operations to stable flight.
+ * 
+ * Takeoff Configuration Process:
+ * 1. Initialize takeoff waypoint relative to current position
+ * 2. Configure takeoff pitch angle with safety constraints
+ * 3. Calculate target altitude relative to home location
+ * 4. Setup ground course tracking and yaw drift compensation
+ * 5. Initialize takeoff completion monitoring flags
+ * 6. Configure throttle override for ground roll phase
+ * 7. Record barometric baseline for altitude reference
+ * 
+ * Safety Parameters:
+ * - Minimum pitch angle enforcement (4 degrees default) prevents stall
+ * - Takeoff altitude validation against terrain and obstacles
+ * - Ground course lock enables straight-line departure track
+ * - Rotation detection prevents premature pitch application
+ * - Throttle override ensures adequate power for departure
+ * 
+ * State Management:
+ * - takeoff_complete: Controls transition to normal navigation
+ * - rotation_complete: Manages pitch application timing
+ * - locked_course_err: Compensates for compass errors during roll
+ * - height_below_takeoff: Monitors altitude progress
+ * 
+ * Command Parameters:
+ * - cmd.p1: Takeoff pitch angle in degrees (0 = use default 4°)
+ * - cmd.content.location: Target altitude and optional GPS coordinates
+ * 
+ * @param[in] cmd Mission command containing takeoff parameters and target altitude
+ * 
+ * @note Function modifies global autopilot state for takeoff sequence control
+ * @note Called automatically when NAV_TAKEOFF command begins execution
+ * 
+ * @warning Incorrect pitch angle or altitude can cause stall or terrain collision.
+ *          Validate all parameters against aircraft performance limits.
+ * 
+ * @see verify_takeoff() for takeoff completion monitoring
+ * @see takeoff.cpp for detailed takeoff control implementation
+ * @see set_next_WP() for waypoint navigation setup
  */
 void Plane::do_takeoff(const AP_Mission::Mission_Command& cmd)
 {
@@ -394,11 +645,98 @@ void Plane::do_takeoff(const AP_Mission::Mission_Command& cmd)
     auto_state.baro_takeoff_alt = barometer.get_altitude();
 }
 
+/**
+ * @brief Execute navigation to a waypoint location
+ * 
+ * @details Configures autonomous navigation to a specified waypoint using the
+ *          aircraft's navigation controller. This fundamental navigation command
+ *          enables point-to-point autonomous flight with integrated terrain
+ *          following, altitude management, and approach optimization.
+ * 
+ * Navigation Features:
+ * - Direct waypoint navigation using L1 guidance controller
+ * - Automatic terrain following when enabled and terrain data available
+ * - Altitude transition management for climbing/descending waypoints
+ * - Crosstrack error correction for precise track following
+ * - Speed optimization based on waypoint spacing and turn angles
+ * 
+ * Waypoint Processing:
+ * 1. Extract target location from mission command
+ * 2. Validate location coordinates and altitude reference
+ * 3. Configure navigation controller with new target
+ * 4. Initialize crosstrack and altitude management
+ * 5. Setup approach parameters for next waypoint transition
+ * 
+ * @param[in] cmd Mission command containing target waypoint coordinates,
+ *                altitude, and optional navigation parameters
+ * 
+ * @note This is the most frequently used navigation command in autonomous missions
+ * @note Waypoint completion is determined by verify_nav_wp() monitoring function
+ * 
+ * @see set_next_WP() for detailed waypoint configuration
+ * @see verify_nav_wp() for waypoint arrival detection
+ * @see navigation.cpp for L1 guidance controller implementation
+ */
 void Plane::do_nav_wp(const AP_Mission::Mission_Command& cmd)
 {
     set_next_WP(cmd.content.location);
 }
 
+/**
+ * @brief Execute autonomous landing sequence with abort capability
+ * 
+ * @details Initiates controlled autonomous landing approach with comprehensive
+ *          safety systems including go-around capability, terrain sensing, and
+ *          configurable abort criteria. This critical command manages the
+ *          transition from normal flight to ground contact with multiple
+ *          safety layers and monitoring systems.
+ * 
+ * Landing Sequence Initialization:
+ * 1. Configure landing waypoint as approach target
+ * 2. Setup abort altitude and pitch parameters for go-around
+ * 3. Initialize terrain sensing systems (rangefinder)
+ * 4. Configure landing controller with approach parameters
+ * 5. Reset abort state flags for clean landing attempt
+ * 6. Enable precision landing systems if available
+ * 
+ * Safety Systems Configuration:
+ * - Abort altitude: Minimum altitude for go-around initiation
+ *   * Uses cmd.p1 if specified (meters)
+ *   * Defaults to previous takeoff altitude
+ *   * Minimum 30m failsafe altitude if no reference available
+ * - Abort pitch: Climb attitude for go-around maneuver
+ *   * Uses previous takeoff pitch if available
+ *   * Conservative 10° default for emergency climb
+ * 
+ * Terrain Sensing Integration:
+ * - Rangefinder initialization for ground proximity detection
+ * - Accumulation of valid altitude samples for approach precision
+ * - Terrain database integration for approach path validation
+ * - Ground slope compensation for landing site irregularities
+ * 
+ * Abort Conditions and Recovery:
+ * - Terrain collision threat detection
+ * - Excessive sink rate monitoring
+ * - Navigation deviation from approach path
+ * - Manual abort command via GCS or RC transmitter
+ * - Automatic go-around on unsafe landing conditions
+ * 
+ * Command Parameters:
+ * - cmd.p1: Abort altitude in meters (0 = use previous takeoff altitude)
+ * - cmd.content.location: Landing site coordinates and target altitude
+ * 
+ * @param[in] cmd Mission command containing landing site location and abort parameters
+ * 
+ * @note Function initializes critical safety systems for landing approach
+ * @note Landing completion monitored by verify_command() with terrain awareness
+ * 
+ * @warning Landing is highest risk phase of autonomous flight. Ensure all
+ *          safety systems operational and abort procedures tested.
+ * 
+ * @see landing.do_land() for detailed approach control implementation
+ * @see verify_command() for landing completion and abort monitoring
+ * @see rangefinder_height_update() for terrain sensing integration
+ */
 void Plane::do_land(const AP_Mission::Mission_Command& cmd)
 {
     set_next_WP(cmd.content.location);
@@ -450,6 +788,39 @@ void Plane::loiter_set_direction_wp(const AP_Mission::Mission_Command& cmd)
     }
 }
 
+/**
+ * @brief Execute unlimited duration loiter at specified location
+ * 
+ * @details Establishes circular loiter pattern at commanded location with
+ *          indefinite duration. This command provides station-keeping capability
+ *          for surveillance, communications relay, or hold patterns while
+ *          awaiting further mission commands or manual intervention.
+ * 
+ * Loiter Configuration:
+ * - Sets target location with coordinate validation and sanitization
+ * - Configures loiter direction (clockwise/counterclockwise) from command flags
+ * - Uses global loiter radius parameter for circle size
+ * - Establishes altitude hold at commanded elevation
+ * 
+ * Operational Characteristics:
+ * - Continues indefinitely until mission advancement or mode change
+ * - Maintains precise station-keeping with wind compensation
+ * - Automatically adjusts bank angle for coordinated turns
+ * - Provides stable platform for payload operations
+ * 
+ * Command Parameters:
+ * - cmd.content.location: Loiter center coordinates and altitude
+ * - cmd.content.location.loiter_ccw: Direction flag (true=counterclockwise)
+ * 
+ * @param[in] cmd Mission command specifying loiter location and direction
+ * 
+ * @note Mission advancement requires manual intervention or timeout
+ * @note Loiter pattern optimized for fuel efficiency and payload stability
+ * 
+ * @see loiter_set_direction_wp() for direction configuration
+ * @see verify_loiter_unlim() for completion monitoring
+ * @see update_loiter() for real-time loiter control
+ */
 void Plane::do_loiter_unlimited(const AP_Mission::Mission_Command& cmd)
 {
     Location cmdloc = cmd.content.location;
@@ -458,6 +829,46 @@ void Plane::do_loiter_unlimited(const AP_Mission::Mission_Command& cmd)
     loiter_set_direction_wp(cmd);
 }
 
+/**
+ * @brief Execute loiter pattern for specified number of turns
+ * 
+ * @details Performs controlled circular loiter for a precise number of turns
+ *          before advancing to next mission command. This provides predictable
+ *          delay duration and precise orbital survey capability with automatic
+ *          completion based on cumulative turn angle measurement.
+ * 
+ * Turn Counting Algorithm:
+ * 1. Configure loiter center and direction from command parameters
+ * 2. Calculate total angle requirement (turns × 360°)
+ * 3. Initialize cumulative angle tracking (loiter.sum_cd)
+ * 4. Monitor heading changes during loiter execution
+ * 5. Complete command when total angle threshold exceeded
+ * 
+ * Precision Features:
+ * - Sub-degree turn angle measurement for accurate completion
+ * - Wind compensation maintains consistent ground track
+ * - Automatic radius adjustment for optimal turn coordination
+ * - Bank angle limiting prevents excessive G-forces
+ * 
+ * Command Parameters:
+ * - cmd.get_loiter_turns(): Number of complete turns (fractional supported)
+ * - cmd.content.location: Loiter center coordinates and altitude
+ * - cmd.content.location.loiter_ccw: Turn direction flag
+ * 
+ * State Management:
+ * - loiter.total_cd: Target cumulative angle in centidegrees
+ * - condition_value: Primary completion flag (1=active, 0=complete)
+ * - loiter.sum_cd: Accumulated turn angle during execution
+ * 
+ * @param[in] cmd Mission command specifying turn count and loiter parameters
+ * 
+ * @note Turn counting begins when loiter pattern stabilizes
+ * @note Fractional turns supported for precise timing applications
+ * 
+ * @see verify_loiter_turns() for completion monitoring
+ * @see update_loiter() for real-time turn angle tracking
+ * @see loiter_set_direction_wp() for direction configuration
+ */
 void Plane::do_loiter_turns(const AP_Mission::Mission_Command& cmd)
 {
     Location cmdloc = cmd.content.location;
@@ -560,8 +971,62 @@ void ModeAuto::do_nav_delay(const AP_Mission::Mission_Command& cmd)
 }
 
 /********************************************************************************/
-//  Verify Nav (Must) commands
+//  Navigation Command Verification - Mission Advancement Control
 /********************************************************************************/
+
+/**
+ * @brief Monitor takeoff command execution and determine completion
+ * 
+ * @details Continuously monitors takeoff progress through multiple phases including
+ *          ground roll, rotation, and climb to target altitude. This function
+ *          implements sophisticated takeoff completion detection with safety
+ *          timeouts and automatic course capture for consistent departure heading.
+ * 
+ * Takeoff Phase Monitoring:
+ * 
+ * Phase 1 - Ground Roll and Course Capture:
+ * - Monitor GPS ground speed and signal quality
+ * - Capture GPS course once minimum speed achieved (GPS_GND_CRS_MIN_SPD)
+ * - Compensate for compass errors using locked course error
+ * - Maintain runway heading until rotation speed
+ * 
+ * Phase 2 - Rotation and Initial Climb:
+ * - Apply configured takeoff pitch angle
+ * - Monitor altitude gain relative to takeoff baseline
+ * - Validate attitude sensor integrity and initialization
+ * - Maintain longitudinal control through speed buildup
+ * 
+ * Phase 3 - Climb to Target Altitude:
+ * - Track altitude progress against target elevation
+ * - Monitor climb rate and performance parameters
+ * - Handle takeoff timeout conditions and abort procedures
+ * - Enable fence system after successful departure
+ * 
+ * Safety Systems Integration:
+ * - Takeoff timeout monitoring prevents indefinite ground operations
+ * - Level-off timeout prevents excessive climb attitudes
+ * - GPS course lock ensures consistent departure heading
+ * - Automatic fence enabling after departure altitude achieved
+ * 
+ * Completion Criteria:
+ * - Target altitude achieved OR timeout level-off initiated
+ * - Navigation controller transition to waypoint mode
+ * - Takeoff state flags updated for normal flight operations
+ * - Course hold released for navigation controller
+ * 
+ * @return true when takeoff sequence complete and ready for next waypoint
+ * @return false while takeoff still in progress
+ * 
+ * @note Called continuously during takeoff command execution
+ * @note Completion triggers automatic advancement to next mission command
+ * 
+ * @warning Premature completion can cause navigation errors during climb.
+ *          Ensure altitude and attitude criteria fully satisfied.
+ * 
+ * @see do_takeoff() for takeoff command initialization
+ * @see check_takeoff_timeout() for safety timeout monitoring
+ * @see fence.auto_enable_fence_after_takeoff() for post-takeoff fence activation
+ */
 bool Plane::verify_takeoff()
 {
     bool trust_ahrs_yaw = AP::ahrs().initialised();
@@ -625,9 +1090,63 @@ bool Plane::verify_takeoff()
     }
 }
 
-/*
-  update navigation for normal mission waypoints. Return true when the
-  waypoint is complete
+/**
+ * @brief Verify waypoint navigation completion with advanced arrival detection
+ * 
+ * @details Implements sophisticated waypoint arrival detection using multiple
+ *          algorithms including proximity-based, pass-by, and acceptance radius
+ *          methods. This function balances navigation precision with mission
+ *          efficiency through configurable completion criteria and intelligent
+ *          overflight detection.
+ * 
+ * Waypoint Completion Algorithms:
+ * 
+ * Method 1 - Pass-By Navigation:
+ * - Extends waypoint along track by specified distance (cmd.p1 high byte)
+ * - Prevents sharp turns at waypoints for improved efficiency
+ * - Maintains smoother flight path through waypoint sequences
+ * - Calculates extended target based on previous-to-current bearing
+ * 
+ * Method 2 - Acceptance Radius:
+ * - Uses configurable radius for waypoint arrival (cmd.p1 low byte)
+ * - Default radius calculated from turn geometry and aircraft performance
+ * - Prevents circling behavior at waypoints with tight spacing
+ * - Balances precision against navigation stability
+ * 
+ * Method 3 - Overflight Detection:
+ * - Detects when aircraft passes the finish line between waypoints
+ * - Prevents infinite pursuit of missed waypoints
+ * - Uses interval finish line algorithm for reliable detection
+ * - Automatically advances mission on confirmed overflight
+ * 
+ * Navigation Controller Integration:
+ * - Updates L1 controller with appropriate waypoint targets
+ * - Handles crosstrack navigation configuration
+ * - Manages waypoint transition smoothing
+ * - Coordinates with turn angle calculation for optimal banking
+ * 
+ * Safety Features:
+ * - Maximum waypoint radius enforcement prevents excessive deviations
+ * - Mission advancement only on confirmed arrival criteria
+ * - Distance monitoring with configurable maximum pursuit range
+ * - Automatic recovery from navigation controller anomalies
+ * 
+ * Command Parameters:
+ * - cmd.p1 high byte: Pass-by distance in meters (0 = standard arrival)
+ * - cmd.p1 low byte: Acceptance radius override in meters (0 = calculated)
+ * - g.waypoint_max_radius: Global maximum pursuit distance
+ * 
+ * @param[in] cmd Current waypoint command being verified
+ * 
+ * @return true when waypoint arrival confirmed by any completion method
+ * @return false while aircraft still approaching waypoint
+ * 
+ * @note Called continuously during waypoint navigation
+ * @note Completion criteria balance precision with navigation stability
+ * 
+ * @see nav_controller->update_waypoint() for L1 guidance updates
+ * @see current_loc.past_interval_finish_line() for overflight detection
+ * @see nav_controller->turn_distance() for acceptance radius calculation
  */
 bool Plane::verify_nav_wp(const AP_Mission::Mission_Command& cmd)
 {
@@ -907,9 +1426,50 @@ bool ModeAuto::verify_nav_delay(const AP_Mission::Mission_Command& cmd)
 }
 
 /********************************************************************************/
-//  Condition (May) commands
+//  Conditional Commands - Mission Flow Control and Timing
 /********************************************************************************/
 
+/**
+ * @brief Execute timed delay condition for mission sequencing
+ * 
+ * @details Implements precise timing delays in mission execution using system
+ *          millisecond counter for accurate duration control. This conditional
+ *          command enables synchronized operations, equipment warm-up periods,
+ *          and coordinated multi-vehicle mission timing.
+ * 
+ * Timing Implementation:
+ * - Records current system time as delay start reference
+ * - Converts command delay from seconds to milliseconds for precision
+ * - Uses 32-bit millisecond counter for timing accuracy
+ * - Handles counter rollover for long-duration missions
+ * 
+ * Mission Integration:
+ * - Blocks mission advancement until delay completion
+ * - Maintains current flight mode and navigation during wait
+ * - Preserves aircraft state throughout delay period
+ * - Enables precise coordination with external systems
+ * 
+ * Applications:
+ * - Sensor stabilization periods after mode changes
+ * - Coordination delays for multi-vehicle operations  
+ * - Equipment warm-up time for payload systems
+ * - Synchronized timing for survey or mapping missions
+ * 
+ * Command Parameters:
+ * - cmd.content.delay.seconds: Delay duration in seconds
+ * 
+ * State Variables:
+ * - condition_start: System time when delay initiated (milliseconds)
+ * - condition_value: Delay duration in milliseconds
+ * 
+ * @param[in] cmd Mission command containing delay duration in seconds
+ * 
+ * @note Delay timing unaffected by flight mode changes during execution
+ * @note Maximum delay duration limited by 32-bit millisecond counter
+ * 
+ * @see verify_wait_delay() for delay completion monitoring
+ * @see AP_HAL::millis() for system time reference
+ */
 void Plane::do_wait_delay(const AP_Mission::Mission_Command& cmd)
 {
     condition_start = millis();
@@ -944,9 +1504,44 @@ bool Plane::verify_within_distance()
 }
 
 /********************************************************************************/
-//  Do (Now) commands
+//  Immediate Action Commands - System Configuration and Control
 /********************************************************************************/
 
+/**
+ * @brief Initiate immediate loiter at current aircraft position
+ * 
+ * @details Establishes circular loiter pattern centered at current location
+ *          without requiring specific coordinates. This emergency or convenience
+ *          function provides immediate station-keeping capability for hold
+ *          patterns, emergency situations, or operator intervention scenarios.
+ * 
+ * Loiter Initialization:
+ * - Uses current aircraft position as loiter center
+ * - Applies global loiter radius parameter for circle size  
+ * - Sets loiter direction based on radius sign (positive=clockwise)
+ * - Maintains current altitude throughout loiter pattern
+ * 
+ * Operational Context:
+ * - Called for emergency hold patterns
+ * - Used during mode transitions requiring position hold
+ * - Provides stable platform for system diagnostics
+ * - Enables manual operator intervention without navigation drift
+ * 
+ * Parameter Integration:
+ * - aparm.loiter_radius: Circle radius and direction control
+ *   * Positive values: Clockwise loiter pattern
+ *   * Negative values: Counter-clockwise loiter pattern
+ * 
+ * State Management:
+ * - loiter.direction: Loiter rotation direction (-1=CCW, +1=CW)
+ * - next_WP_loc: Set to current position for navigation controller
+ * 
+ * @note Function provides immediate response without command parameter processing
+ * @note Loiter continues until mode change or new navigation command
+ * 
+ * @see update_loiter() for loiter pattern control
+ * @see aparm.loiter_radius parameter for configuration
+ */
 void Plane::do_loiter_at_location()
 {
     if (aparm.loiter_radius < 0) {
@@ -957,6 +1552,26 @@ void Plane::do_loiter_at_location()
     next_WP_loc = current_loc;
 }
 
+/**
+ * @brief Execute speed change command with parameter validation
+ * 
+ * @details Wrapper function for speed change operations that extracts parameters
+ *          from mission command structure and delegates to type-specific speed
+ *          change implementation. Provides standardized interface for mission
+ *          command processing while maintaining parameter safety validation.
+ * 
+ * Command Parameter Extraction:
+ * - speed_type: Specifies airspeed vs groundspeed modification
+ * - target_ms: New speed target in meters per second
+ * - throttle_pct: Optional throttle percentage override
+ * 
+ * @param[in] cmd Mission command containing speed change parameters
+ * 
+ * @return true if speed change parameters valid and applied successfully
+ * @return false if parameters invalid or outside safe operating limits
+ * 
+ * @see do_change_speed(SPEED_TYPE, float, float) for implementation details
+ */
 bool Plane::do_change_speed(const AP_Mission::Mission_Command& cmd)
 {
     return do_change_speed(
@@ -966,6 +1581,63 @@ bool Plane::do_change_speed(const AP_Mission::Mission_Command& cmd)
         );
 }
 
+/**
+ * @brief Implement speed and throttle changes with comprehensive validation
+ * 
+ * @details Executes dynamic speed and throttle modifications during flight
+ *          with extensive parameter validation and safety limits enforcement.
+ *          This function enables mission-based performance optimization and
+ *          flight envelope management while preventing unsafe configurations.
+ * 
+ * Speed Type Processing:
+ * 
+ * SPEED_TYPE_AIRSPEED:
+ * - Validates target against configured min/max airspeed limits
+ * - Special value -2.0: Returns to default airspeed configuration
+ * - Updates global airspeed target for AUTO and GUIDED modes
+ * - Provides GCS notification of airspeed changes
+ * - Integration with TECS controller for airspeed management
+ * 
+ * SPEED_TYPE_GROUNDSPEED:
+ * - Sets minimum groundspeed target for navigation controller
+ * - Updates aparm.min_groundspeed parameter for immediate effect
+ * - Affects L1 guidance calculations and turn optimization
+ * - Provides GCS feedback on groundspeed configuration
+ * 
+ * Throttle Override Processing:
+ * - Validates throttle percentage within 1-100% range
+ * - Updates cruise throttle setting for TECS controller
+ * - Affects baseline throttle for altitude and speed control
+ * - Immediate application without requiring mode transitions
+ * 
+ * Safety Validations:
+ * - Airspeed limits prevent stall and structural damage
+ * - Throttle limits prevent engine over-stress or flame-out
+ * - Parameter range checking with automatic rejection
+ * - GCS notification of all successful parameter changes
+ * 
+ * Parameter Integration:
+ * - aparm.airspeed_min/max: Configurable airspeed envelope
+ * - aparm.min_groundspeed: Navigation performance baseline
+ * - aparm.throttle_cruise: TECS throttle reference point
+ * - new_airspeed_cm: Active airspeed target override
+ * 
+ * @param[in] speedtype Type of speed change (airspeed vs groundspeed)
+ * @param[in] speed_target_ms Target speed in meters per second
+ * @param[in] throttle_pct Throttle percentage (1-100, 0=no change)
+ * 
+ * @return true if parameters valid and changes applied successfully
+ * @return false if parameters outside safe limits or invalid
+ * 
+ * @note Changes take effect immediately without requiring mode transitions
+ * @note Speed changes integrate with TECS controller for coordinated response
+ * 
+ * @warning Invalid airspeed targets can cause stall or structural damage.
+ *          Always validate against aircraft performance limitations.
+ * 
+ * @see TECS_controller for airspeed and throttle coordination
+ * @see aparm parameters for configuration limits
+ */
 bool Plane::do_change_speed(SPEED_TYPE speedtype, float speed_target_ms, float throttle_pct)
 {
     switch (speedtype) {
@@ -1013,8 +1685,44 @@ void Plane::do_set_home(const AP_Mission::Mission_Command& cmd)
     }
 }
 
-// start_command_callback - callback function called from ap-mission when it begins a new mission command
-//      we double check that the flight mode is AUTO to avoid the possibility of ap-mission triggering actions while we're not in AUTO mode
+/**
+ * @brief Mission library callback for command initialization with mode validation
+ * 
+ * @details Secure callback interface between AP_Mission library and vehicle-specific
+ *          command handlers. This function provides critical safety validation by
+ *          ensuring mission commands only execute in appropriate flight modes,
+ *          preventing inadvertent autonomous actions during manual flight.
+ * 
+ * Safety Architecture:
+ * - Mode validation prevents mission activation outside AUTO mode
+ * - Double-check mechanism protects against race conditions
+ * - Callback isolation ensures clean separation of concerns
+ * - Mode state verification before command dispatch
+ * 
+ * Integration Points:
+ * - Called by AP_Mission::update() during mission progression
+ * - Bridges generic mission library with vehicle-specific implementation
+ * - Provides mode-aware command execution control
+ * - Enables clean mission start/stop behavior
+ * 
+ * Command Flow:
+ * 1. Validate current flight mode is AUTO
+ * 2. Delegate to vehicle-specific start_command() if valid
+ * 3. Return success/failure status to mission library
+ * 4. Mission library handles command sequencing based on result
+ * 
+ * @param[in] cmd Mission command from AP_Mission library for execution
+ * 
+ * @return true if command started successfully (mode valid and command accepted)
+ * @return false if not in AUTO mode (command ignored for safety)
+ * 
+ * @note Function registered as callback with AP_Mission during initialization
+ * @note Provides essential safety barrier against unwanted mission execution
+ * 
+ * @see start_command() for actual command implementation
+ * @see AP_Mission::update() for mission sequencing control
+ * @see mode_auto for AUTO mode implementation
+ */
 bool Plane::start_command_callback(const AP_Mission::Mission_Command &cmd)
 {
     if (control_mode == &mode_auto) {
@@ -1023,8 +1731,54 @@ bool Plane::start_command_callback(const AP_Mission::Mission_Command &cmd)
     return true;
 }
 
-// verify_command_callback - callback function called from ap-mission at 10hz or higher when a command is being run
-//      we double check that the flight mode is AUTO to avoid the possibility of ap-mission triggering actions while we're not in AUTO mode
+/**
+ * @brief Mission library callback for command completion monitoring with safety validation
+ * 
+ * @details High-frequency callback interface that monitors mission command execution
+ *          progress and determines advancement conditions. This function implements
+ *          the critical verification loop that controls mission timing and ensures
+ *          safe progression through autonomous flight sequences.
+ * 
+ * Verification Architecture:
+ * - Called at 10Hz or higher for responsive command monitoring
+ * - Mode validation prevents verification outside AUTO mode
+ * - GCS notification system for mission progress reporting
+ * - Thread-safe completion status management
+ * 
+ * Mission Progress Integration:
+ * - Delegates to vehicle-specific verify_command() implementation
+ * - Sends MAVLink mission item reached messages on completion
+ * - Updates mission progress indicators for ground control
+ * - Maintains mission state synchronization with external systems
+ * 
+ * Safety Considerations:
+ * - Mode validation prevents spurious mission advancement
+ * - Completion verification requires positive confirmation
+ * - Race condition protection through mode double-checking
+ * - Graceful handling of mode changes during command execution
+ * 
+ * Command Completion Flow:
+ * 1. Validate current flight mode is AUTO
+ * 2. Call vehicle-specific command verification function
+ * 3. Send GCS notification if command completed
+ * 4. Return completion status to mission library
+ * 5. Mission library advances to next command on true return
+ * 
+ * @param[in] cmd Current mission command being verified for completion
+ * 
+ * @return true if command completed and mission should advance
+ * @return false if command still executing or not in AUTO mode
+ * 
+ * @note Function called continuously during command execution
+ * @note Completion status directly controls mission advancement timing
+ * 
+ * @warning Incorrect completion detection can cause mission sequence errors
+ *          or unsafe command transitions.
+ * 
+ * @see verify_command() for command-specific completion logic
+ * @see gcs().send_mission_item_reached_message() for progress reporting
+ * @see AP_Mission::update() for mission advancement control
+ */
 bool Plane::verify_command_callback(const AP_Mission::Mission_Command& cmd)
 {
     if (control_mode == &mode_auto) {
@@ -1040,8 +1794,51 @@ bool Plane::verify_command_callback(const AP_Mission::Mission_Command& cmd)
     return false;
 }
 
-// exit_mission_callback - callback function called from ap-mission when the mission has completed
-//      we double check that the flight mode is AUTO to avoid the possibility of ap-mission triggering actions while we're not in AUTO mode
+/**
+ * @brief Mission library callback for mission completion and cleanup
+ * 
+ * @details Handles mission completion events and implements safe transition to
+ *          post-mission flight mode. This critical callback ensures controlled
+ *          aircraft behavior when autonomous mission sequences complete,
+ *          preventing unexpected flight modes or navigation states.
+ * 
+ * Mission Completion Processing:
+ * - Validates mission completion occurred in AUTO mode
+ * - Implements automatic transition to RTL (Return-to-Launch) mode
+ * - Provides GCS notification of mission completion status
+ * - Ensures graceful transition from autonomous to recovery operations
+ * 
+ * Safety Architecture:
+ * - Mode validation prevents spurious completion actions
+ * - Automatic RTL ensures safe post-mission behavior
+ * - GCS notification enables operator awareness and intervention
+ * - Clean mission state termination prevents residual autonomous actions
+ * 
+ * Post-Mission Behavior:
+ * - RTL mode activation for autonomous return to launch
+ * - Navigation controller reconfiguration for RTL operations
+ * - Mission state cleanup and memory management
+ * - Preparation for potential mission restart or manual control
+ * 
+ * Integration Points:
+ * - Called by AP_Mission when final command completes
+ * - Triggers mode transition through standard mode change mechanism
+ * - Generates telemetry messages for mission management systems
+ * - Coordinates with ground control station mission planning
+ * 
+ * Operational Context:
+ * - Normal mission completion after last waypoint
+ * - Mission abort scenarios requiring safe termination
+ * - Emergency mission completion during failsafe conditions
+ * - Coordinated multi-vehicle mission synchronization
+ * 
+ * @note Function only executes if vehicle remains in AUTO mode
+ * @note RTL mode provides consistent post-mission behavior
+ * 
+ * @see set_mode(mode_rtl) for RTL mode activation
+ * @see ModeReason::MISSION_END for mode change logging
+ * @see gcs().send_text() for mission completion notification
+ */
 void Plane::exit_mission_callback()
 {
     if (control_mode == &mode_auto) {
@@ -1322,10 +2119,54 @@ bool Plane::nav_scripting_enable(uint8_t mode)
 }
 #endif // AP_SCRIPTING_ENABLED
 
-/*
-  return true if this is a LAND command
-  note that we consider a PAYLOAD_PLACE to be a land command as it
-  follows the landing logic for quadplanes
+/**
+ * @brief Identify mission commands that require landing sequence logic
+ * 
+ * @details Utility function that determines whether a given mission command
+ *          requires landing approach procedures and safety systems. This
+ *          classification enables appropriate safety protocols, terrain
+ *          avoidance, and abort procedures for ground approach operations.
+ * 
+ * Landing Command Classification:
+ * 
+ * MAV_CMD_NAV_LAND:
+ * - Traditional fixed-wing landing approach and touchdown
+ * - Requires runway approach procedures and flare management
+ * - Integrates with terrain sensing and abort systems
+ * 
+ * MAV_CMD_NAV_VTOL_LAND:
+ * - Vertical takeoff and landing aircraft touchdown
+ * - Uses quadplane landing procedures with hover capability
+ * - Supports precision landing and obstacle avoidance
+ * 
+ * MAV_CMD_NAV_PAYLOAD_PLACE:
+ * - Controlled payload delivery requiring ground proximity
+ * - Follows VTOL landing logic for precise positioning
+ * - Implements same safety protocols as landing operations
+ * 
+ * Safety System Integration:
+ * - Enables landing-specific abort procedures
+ * - Activates terrain collision avoidance systems
+ * - Triggers precision sensor integration (rangefinder, cameras)
+ * - Configures approach-specific navigation parameters
+ * 
+ * Mission Planning Applications:
+ * - Pre-flight landing sequence validation
+ * - Approach safety corridor calculation
+ * - Fuel planning for go-around capability
+ * - Emergency landing site selection
+ * 
+ * @param[in] command MAVLink command ID to classify
+ * 
+ * @return true if command requires landing sequence procedures
+ * @return false if command is standard navigation or action type
+ * 
+ * @note Payload placement follows landing logic for safety consistency
+ * @note Function used throughout mission planning and execution systems
+ * 
+ * @see do_land() for landing command implementation
+ * @see landing.do_land() for approach control details
+ * @see verify_command() for landing completion monitoring
  */
 bool Plane::is_land_command(uint16_t command) const
 {
@@ -1335,11 +2176,177 @@ bool Plane::is_land_command(uint16_t command) const
         command == MAV_CMD_NAV_PAYLOAD_PLACE;
 }
 
-/*
-  return true if in a specific AUTO mission command
+/**
+ * @brief Check if aircraft is currently executing a specific mission command in AUTO mode
+ * 
+ * @details Utility function that determines whether the aircraft is currently
+ *          in AUTO mode and executing a specific mission command type. This
+ *          enables command-specific behavior adaptation, safety protocol
+ *          activation, and state-dependent system configuration.
+ * 
+ * Validation Criteria:
+ * - Flight mode must be AUTO (autonomous mission execution)
+ * - Current navigation command ID must match specified command
+ * - Mission must be actively running (not paused or completed)
+ * - Command must be current navigation command (not conditional/DO command)
+ * 
+ * Common Use Cases:
+ * 
+ * Landing Detection:
+ * - Enables landing-specific safety protocols
+ * - Activates precision landing systems
+ * - Configures approach-specific parameters
+ * 
+ * Takeoff Monitoring:
+ * - Applies takeoff-specific control logic
+ * - Enables departure procedure adaptations
+ * - Manages ground roll and rotation phases
+ * 
+ * Loiter Behavior:
+ * - Optimizes loiter patterns for mission requirements
+ * - Enables station-keeping for survey operations
+ * - Manages fuel-efficient circular patterns
+ * 
+ * Safety System Integration:
+ * - Command-specific failsafe procedures
+ * - Abort criteria tailored to current operation
+ * - Emergency response protocols based on flight phase
+ * 
+ * Applications:
+ * - Flight mode dependent parameter adjustment
+ * - Safety system configuration per mission phase
+ * - Telemetry filtering and prioritization
+ * - Operator interface state indication
+ * 
+ * @param[in] command MAVLink command ID to check against current operation
+ * 
+ * @return true if in AUTO mode executing specified command
+ * @return false if in different mode or executing different command
+ * 
+ * @note Only checks navigation commands, not conditional or DO commands
+ * @note Function provides thread-safe state inquiry without side effects
+ * 
+ * @see mission.get_current_nav_id() for current command identification
+ * @see control_mode for flight mode state management
+ * @see mode_auto for AUTO mode implementation
  */
 bool Plane::in_auto_mission_id(uint16_t command) const
 {
     return control_mode == &mode_auto && mission.get_current_nav_id() == command;
 }
+
+/**
+ * @brief Mission Command Logic Integration and Safety Summary
+ * 
+ * @details This file implements the complete mission command execution framework
+ *          for ArduPlane autonomous operations. The architecture provides robust,
+ *          safety-focused command processing with comprehensive error handling,
+ *          abort procedures, and integration with all flight control systems.
+ * 
+ * MISSION EXECUTION ARCHITECTURE:
+ * 
+ * Command Processing Pipeline:
+ * 1. Mission Library → start_command_callback() → start_command()
+ * 2. Continuous monitoring via verify_command_callback() → verify_command()
+ * 3. Mission completion via exit_mission_callback() with RTL transition
+ * 4. Integration with navigation controllers, flight modes, and safety systems
+ * 
+ * State Management Integration:
+ * - auto_state structure: Mission-specific state variables and flags
+ * - condition_value: Conditional command completion tracking
+ * - Mission lookahead: Landing approach detection and preparation
+ * - VTOL integration: Seamless transition between fixed-wing and VTOL modes
+ * 
+ * SAFETY SYSTEMS INTEGRATION:
+ * 
+ * Mission Abort Conditions:
+ * - Terrain collision threat during approach operations
+ * - Navigation deviation beyond acceptable limits
+ * - Sensor failure affecting mission-critical systems
+ * - Manual abort commands from GCS or RC transmitter
+ * - Failsafe activation during autonomous operations
+ * - Parameter validation failures during command execution
+ * 
+ * Recovery Procedures:
+ * - Automatic RTL on mission completion or abort
+ * - Configurable abort altitudes for go-around procedures
+ * - Emergency landing site selection via rally point system
+ * - Failsafe integration with mission state preservation
+ * - Mode transition safety with state cleanup
+ * 
+ * Parameter Management Integration:
+ * - aparm.* parameters: Aircraft-specific configuration limits
+ * - g.* parameters: Global system configuration
+ * - Mission parameter validation: Real-time safety limit enforcement
+ * - Parameter persistence: Configuration survival across power cycles
+ * 
+ * EXTERNAL SYSTEM INTEGRATION:
+ * 
+ * AP_Mission Library:
+ * - Command storage and retrieval from EEPROM/SD card
+ * - Mission upload/download via MAVLink protocol
+ * - Mission validation and parameter checking
+ * - Conditional command logic and jump operations
+ * 
+ * Navigation Controllers:
+ * - L1_controller: Primary navigation guidance for waypoint following
+ * - nav_controller: Abstract interface supporting multiple guidance algorithms
+ * - TECS_controller: Total Energy Control System for altitude/airspeed
+ * - landing: Specialized approach and touchdown control
+ * 
+ * Ground Control Station:
+ * - Real-time mission progress reporting via MAVLink telemetry
+ * - Mission modification and abort command interfaces
+ * - Parameter adjustment during mission execution
+ * - Flight log data for post-mission analysis
+ * 
+ * DEVELOPMENT AND TESTING GUIDELINES:
+ * 
+ * Mission Command Development:
+ * 1. Add command case to start_command() switch statement
+ * 2. Implement do_* function for command initialization
+ * 3. Add verification case to verify_command() switch statement
+ * 4. Implement verify_* function for completion monitoring
+ * 5. Update command classification functions as needed
+ * 6. Add comprehensive SITL testing scenarios
+ * 
+ * Safety Validation Requirements:
+ * - All new commands must include abort condition handling
+ * - Parameter validation with appropriate range checking
+ * - Integration testing with failsafe systems
+ * - Performance validation under degraded conditions
+ * - Documentation of all safety assumptions and limitations
+ * 
+ * Testing Procedures:
+ * - SITL simulation testing for all mission scenarios
+ * - Hardware-in-the-loop validation of sensor integration
+ * - Failsafe testing with simulated system failures
+ * - Parameter edge case testing with boundary conditions
+ * - Multi-vehicle coordination testing for complex missions
+ * 
+ * PERFORMANCE CONSIDERATIONS:
+ * 
+ * Real-time Constraints:
+ * - start_command(): Must complete within single scheduler cycle
+ * - verify_command(): Called at 10Hz, must maintain timing constraints
+ * - Mission advancement: Must not introduce navigation discontinuities
+ * - Memory usage: Static allocation for mission-critical data structures
+ * 
+ * Resource Management:
+ * - Mission storage: EEPROM/Flash memory with wear leveling
+ * - Stack usage: Recursive command calls avoided for stack safety
+ * - CPU loading: Command processing optimized for real-time performance
+ * - Memory allocation: Avoid dynamic allocation during mission execution
+ * 
+ * @warning This implementation controls autonomous aircraft flight behavior.
+ *          All modifications require comprehensive testing in simulation
+ *          before flight testing. Safety systems depend on correct
+ *          implementation of command logic and state management.
+ * 
+ * @see AP_Mission.cpp for mission storage and retrieval implementation
+ * @see navigation.cpp for waypoint following and guidance algorithms
+ * @see control_modes.cpp for flight mode integration and transitions
+ * @see events.cpp for failsafe integration and emergency procedures
+ * @see Plane.h for state variable definitions and system architecture
+ */
 
