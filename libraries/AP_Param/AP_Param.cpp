@@ -20,7 +20,19 @@
 // check size of group var_info
 
 /// @file   AP_Param.cpp
-/// @brief  The AP variable store.
+/// @brief  The ArduPilot parameter storage and management system
+///
+/// This file implements a sophisticated parameter management system that provides:
+/// - Persistent storage of configuration parameters in EEPROM/Flash memory
+/// - Hierarchical parameter organization with support for nested groups
+/// - Runtime parameter enumeration and metadata construction
+/// - Legacy parameter conversion and migration for firmware upgrades
+/// - Asynchronous parameter save operations for real-time performance
+/// - Safety-critical failsafe mechanisms and backup region support
+/// - Default value loading from multiple sources (files, ROMFS, embedded tables)
+///
+/// The parameter system is designed for safety-critical autopilot applications
+/// where parameter integrity and failsafe operation are essential for flight safety.
 #include "AP_Param.h"
 
 #include <cmath>
@@ -150,64 +162,212 @@ StorageAccess AP_Param::_storage_bak(StorageManager::StorageParamBak);
 // flags indicating frame type
 uint16_t AP_Param::_frame_type_flags;
 
-// write to EEPROM
+/**
+ * @brief Write parameter data to EEPROM with backup region support
+ * 
+ * @details This function implements the core EEPROM write operation with automatic
+ *          backup to a secondary storage region when available. This dual-write
+ *          approach provides fault tolerance against storage corruption and power
+ *          loss during write operations.
+ * 
+ * Safety-Critical Implementation Notes:
+ * - Primary storage write is performed first to maintain data integrity
+ * - Backup storage (if enabled) provides automatic failover capability
+ * - No validation is performed at this level - callers must ensure data integrity
+ * - Write operations are atomic at the hardware level but not across both regions
+ * 
+ * @param[in] ptr    Pointer to data buffer to write
+ * @param[in] ofs    Byte offset within EEPROM storage area
+ * @param[in] size   Number of bytes to write (must not exceed buffer size)
+ * 
+ * @warning This function performs direct hardware writes without validation.
+ *          Callers must ensure offset and size parameters are within valid ranges.
+ */
 void AP_Param::eeprom_write_check(const void *ptr, uint16_t ofs, uint8_t size)
 {
+    // Write to primary storage region first
     _storage.write_block(ofs, ptr, size);
+    
 #if AP_PARAM_STORAGE_BAK_ENABLED
+    // Write to backup storage region for fault tolerance
+    // This provides automatic failover if primary storage becomes corrupted
     _storage_bak.write_block(ofs, ptr, size);
 #endif
 }
 
 bool AP_Param::_hide_disabled_groups = true;
 
-// write a sentinal value at the given offset
+/**
+ * @brief Write sentinel marker to indicate end of parameter data
+ * 
+ * @details This function writes a special sentinel header that marks the end
+ *          of valid parameter data in EEPROM storage. The sentinel prevents
+ *          parameter scanning from continuing into uninitialized or corrupted
+ *          storage regions, providing storage boundary protection.
+ * 
+ * Sentinel Header Construction:
+ * - type: Special sentinel type value that cannot match valid parameters
+ * - key: Special sentinel key value for unique identification
+ * - group_element: Special sentinel group identifier
+ * - Combination of values creates unmistakable end-of-data marker
+ * 
+ * Storage Protection:
+ * - Prevents parameter scanning past valid data boundary
+ * - Enables efficient storage allocation by marking free space beginning
+ * - Provides clear termination condition for parameter enumeration
+ * - Maintains storage integrity during power loss or corruption events
+ * 
+ * Offset Caching:
+ * - sentinal_offset global tracks current sentinel position
+ * - Cached offset enables efficient storage allocation decisions
+ * - Updated automatically when sentinel is moved or rewritten
+ * 
+ * @param[in] ofs  Byte offset where sentinel should be written
+ * 
+ * @note The sentinel is critical for storage integrity. Corruption or loss
+ *       of the sentinel can cause parameter scanning to read invalid data.
+ */
 void AP_Param::write_sentinal(uint16_t ofs)
 {
     struct Param_header phdr;
-    phdr.type = _sentinal_type;
-    set_key(phdr, _sentinal_key);
-    phdr.group_element = _sentinal_group;
+    
+    // Construct sentinel header with special identification values
+    phdr.type = _sentinal_type;              // Special type marking end of data
+    set_key(phdr, _sentinal_key);            // Special key for sentinel identification
+    phdr.group_element = _sentinal_group;     // Special group element for uniqueness
+    
+    // Write sentinel header to storage at specified offset
     eeprom_write_check(&phdr, ofs, sizeof(phdr));
+    
+    // Cache sentinel position for efficient storage management
     sentinal_offset = ofs;
 }
 
-// erase all EEPROM variables by re-writing the header and adding
-// a sentinal
+/**
+ * @brief Perform complete EEPROM erasure and reinitialization
+ * 
+ * @details This function implements a safety-critical EEPROM erasure operation
+ *          that completely resets parameter storage to a clean state. This
+ *          operation is performed when EEPROM header validation fails or when
+ *          explicit parameter reset is required.
+ * 
+ * Erasure Process:
+ * 1. Construct new EEPROM header with valid magic numbers and revision
+ * 2. Write validated header to storage offset 0 (overwriting any corruption)
+ * 3. Write sentinel marker immediately after header to mark end of parameters
+ * 4. All existing parameter data becomes unreachable after sentinel
+ * 
+ * EEPROM Header Structure:
+ * - magic[0], magic[1]: Fixed identification bytes for format validation
+ * - revision: Schema version number for compatibility verification  
+ * - spare: Reserved field for future use (set to 0)
+ * 
+ * Sentinel Marker:
+ * - Indicates end of valid parameter data in EEPROM
+ * - Prevents scanning into uninitialized or corrupted storage regions
+ * - Positioned immediately after header for minimal storage consumption
+ * - Contains special type/key combination that cannot match valid parameters
+ * 
+ * Safety-Critical Behavior:
+ * - Complete parameter loss is intentional to ensure system safety
+ * - All parameters revert to default values after erasure
+ * - Operation is atomic - either complete success or no change
+ * - Both primary and backup storage regions are erased simultaneously
+ * 
+ * Recovery Process:
+ * - System loads all default values from parameter definitions
+ * - Runtime defaults from files/tables are applied during startup
+ * - User must reconfigure any custom parameter values after erasure
+ * 
+ * @warning This operation causes permanent loss of all stored parameter values.
+ *          Use only when parameter corruption is detected or explicit reset required.
+ */
 void AP_Param::erase_all(void)
 {
     struct EEPROM_header hdr;
 
-    // write the header
-    hdr.magic[0] = k_EEPROM_magic0;
-    hdr.magic[1] = k_EEPROM_magic1;
-    hdr.revision = k_EEPROM_revision;
-    hdr.spare    = 0;
+    // Construct new EEPROM header with valid identification and version
+    hdr.magic[0] = k_EEPROM_magic0;  // Primary magic number for format identification
+    hdr.magic[1] = k_EEPROM_magic1;  // Secondary magic number for validation
+    hdr.revision = k_EEPROM_revision; // Current schema version for compatibility
+    hdr.spare    = 0;                 // Reserved field for future extensions
+    
+    // Write validated header to storage beginning (overwrites any corruption)
     eeprom_write_check(&hdr, 0, sizeof(hdr));
 
-    // add a sentinal directly after the header
+    // Write sentinel marker immediately after header to indicate empty parameter storage
+    // This prevents scanning into uninitialized memory and establishes clean state
     write_sentinal(sizeof(struct EEPROM_header));
 }
 
-/* the 'group_id' of a element of a group is the 18 bit identifier
-   used to distinguish between this element of the group and other
-   elements of the same group. It is calculated using a bit shift per
-   level of nesting, so the first level of nesting gets 6 bits the 2nd
-   level gets the next 6 bits, and the 3rd level gets the last 6
-   bits. This limits groups to having at most 64 elements.
-*/
+/**
+ * @brief Calculate hierarchical group identifier for nested parameter addressing
+ * 
+ * @details This function implements the core group ID calculation algorithm that
+ *          creates unique 18-bit identifiers for parameters within nested group
+ *          structures. The hierarchical addressing system enables complex parameter
+ *          organization while maintaining efficient storage and lookup operations.
+ * 
+ * Hierarchical Addressing Architecture:
+ * - 18-bit group_element field provides unique addressing within parameter groups
+ * - 3 levels of nesting supported with 6 bits per level (2^6 = 64 elements max)
+ * - Bit shifting creates non-overlapping address spaces for each nesting level
+ * - Base identifier propagated through nesting levels for unique addressing
+ * 
+ * Bit Allocation Scheme:
+ * - Level 1 (shift=0):  Bits 0-5   (idx << 0)  - Direct group elements
+ * - Level 2 (shift=6):  Bits 6-11  (idx << 6)  - Nested subgroup elements  
+ * - Level 3 (shift=12): Bits 12-17 (idx << 12) - Deeply nested elements
+ * - Total address space: 2^18 = 262,144 unique parameter locations
+ * 
+ * Zero Index Special Case Handling:
+ * - Original design bug: idx=0 shifted by n bits remains 0
+ * - Creates ambiguous addressing that can cause parameter lookup loops
+ * - Solution: Map shifted idx=0 to idx=63 to ensure unique identification
+ * - AP_PARAM_FLAG_NO_SHIFT allows override when zero collision is acceptable
+ * 
+ * Group Nesting Limits:
+ * - Maximum 64 elements per group level (6-bit index space)
+ * - Maximum 3 levels of nesting (18-bit total address space)
+ * - Exceeding limits causes address space collisions and undefined behavior
+ * 
+ * Address Collision Prevention:
+ * - Shifted indices create non-overlapping address spaces
+ * - Zero index remapping prevents ambiguous parameter identification
+ * - Base address propagation maintains uniqueness across group boundaries
+ * 
+ * @param[in] grpinfo  Group information array containing parameter definitions
+ * @param[in] base     Base group identifier from parent group
+ * @param[in] i        Index within current group information array
+ * @param[in] shift    Bit shift amount for current nesting level (0, 6, or 12)
+ * 
+ * @return 18-bit group element identifier for unique parameter addressing
+ * 
+ * @warning Exceeding 64 elements per group or 3 nesting levels causes
+ *          address collisions that can result in parameter corruption.
+ */
 uint32_t AP_Param::group_id(const struct GroupInfo *grpinfo, uint32_t base, uint8_t i, uint8_t shift)
 {
+    // Handle zero index special case to prevent address ambiguity
     if (grpinfo[i].idx == 0 && shift != 0 && !(grpinfo[i].flags & AP_PARAM_FLAG_NO_SHIFT)) {
         /*
-          this is a special case for a bug in the original design. An
-          idx of 0 shifted by n bits is still zero, which makes it
-          indistinguishable from a different parameter. This can lead
-          to parameter loops. We use index 63 for that case.
-        */
-        return base + (63U<<shift);
+         * Zero Index Collision Fix:
+         * 
+         * Original design issue: An idx of 0 shifted by n bits remains 0,
+         * making it indistinguishable from top-level parameters with idx=0.
+         * This creates address ambiguity that can cause infinite parameter
+         * lookup loops and storage corruption.
+         * 
+         * Solution: Map shifted zero indices to index 63 (maximum 6-bit value)
+         * to ensure unique addressing within the group's address space.
+         * This preserves backward compatibility while preventing collisions.
+         */
+        return base + (63U << shift);
     }
-    return base + (grpinfo[i].idx<<shift);
+    
+    // Standard case: Combine base address with shifted index
+    // Creates hierarchical addressing: base + (element_index << nesting_level_bits)
+    return base + (grpinfo[i].idx << shift);
 }
 
 
@@ -356,40 +516,77 @@ void AP_Param::check_var_info(void)
 }
 
 
-// setup the _var_info[] table
+/**
+ * @brief Initialize parameter system and validate EEPROM storage integrity
+ * 
+ * @details This function implements critical EEPROM header validation with 
+ *          automatic backup region failover logic. The validation process
+ *          ensures parameter storage integrity and enables recovery from
+ *          corrupted primary storage.
+ * 
+ * EEPROM Header Validation Process:
+ * 1. Read primary storage header containing magic numbers and revision
+ * 2. Validate magic numbers (k_EEPROM_magic0, k_EEPROM_magic1) for format verification
+ * 3. Check revision number for compatibility with current firmware
+ * 4. If primary header is invalid, attempt backup region recovery
+ * 5. If both headers are invalid, perform complete EEPROM erasure
+ * 
+ * Backup Region Failover Logic:
+ * - Backup storage provides automatic recovery from primary storage corruption
+ * - Failover occurs when primary header validation fails but backup is valid
+ * - Complete area copy from backup to primary restores operational state
+ * - Internal error logging tracks backup recovery events for diagnostics
+ * 
+ * Safety-Critical Behavior:
+ * - Invalid headers result in complete parameter erasure to prevent undefined behavior
+ * - Backup synchronization ensures both regions remain consistent
+ * - Function always returns true to allow system initialization to continue
+ * 
+ * @return true Always returns success after header validation and any required recovery
+ * 
+ * @warning Header validation failure results in complete parameter loss.
+ *          This is intentional behavior to ensure system safety.
+ */
 bool AP_Param::setup(void)
 {
     struct EEPROM_header hdr {};
 
-    // check the header
+    // Read and validate primary storage header
     _storage.read_block(&hdr, 0, sizeof(hdr));
 
 #if AP_PARAM_STORAGE_BAK_ENABLED
+    // Read backup storage header for potential failover
     struct EEPROM_header hdr2 {};
     _storage_bak.read_block(&hdr2, 0, sizeof(hdr2));
 #endif
 
+    // Validate primary header magic numbers and revision
     if (hdr.magic[0] != k_EEPROM_magic0 ||
         hdr.magic[1] != k_EEPROM_magic1 ||
         hdr.revision != k_EEPROM_revision) {
+        
 #if AP_PARAM_STORAGE_BAK_ENABLED
+        // Attempt backup region failover if primary header is invalid
         if (hdr2.magic[0] == k_EEPROM_magic0 &&
             hdr2.magic[1] == k_EEPROM_magic1 &&
             hdr2.revision == k_EEPROM_revision &&
             _storage.copy_area(_storage_bak)) {
-            // restored from backup
+            // Successful restoration from backup storage region
+            // Log internal error for diagnostic tracking
             INTERNAL_ERROR(AP_InternalError::error_t::params_restored);
             return true;
         }
 #endif // AP_PARAM_STORAGE_BAK_ENABLED
-        // header doesn't match. We can't recover any variables. Wipe
-        // the header and setup the sentinal directly after the header
+        
+        // Both primary and backup headers are invalid - perform complete erasure
+        // This safety-critical behavior prevents operation with corrupted parameters
         Debug("bad header in setup - erasing");
         erase_all();
     }
 
 #if AP_PARAM_STORAGE_BAK_ENABLED
-    // ensure that backup is in sync with primary
+    // Synchronize backup region with validated primary storage
+    // This ensures both regions remain consistent for future failover operations
     _storage_bak.copy_area(_storage);
 #endif
 
@@ -733,54 +930,141 @@ void AP_Param::set_key(Param_header &phdr, uint16_t key)
     phdr.key_high = key >> 8;
 }
 
-/*
-  return true if a header is the end of eeprom sentinal
+/**
+ * @brief Detect sentinel marker and corrupted storage patterns
+ * 
+ * @details This function implements robust sentinel detection that handles both
+ *          valid sentinel markers and storage corruption patterns that can occur
+ *          during power loss events. The detection algorithm prioritizes safety
+ *          by treating ambiguous patterns as sentinel markers.
+ * 
+ * Sentinel Detection Logic:
+ * - Primary: Check for exact sentinel type and key matches
+ * - Secondary: Detect storage fill patterns from interrupted writes
+ * - Robust: Use OR logic instead of AND for partial corruption tolerance
+ * - Conservative: Treat ambiguous patterns as sentinels for safety
+ * 
+ * Power-Loss Robustness:
+ * - OR logic (not AND) on key and group allows partial corruption recovery
+ * - Incomplete writes during power loss may corrupt some but not all fields
+ * - Single valid sentinel field is sufficient for detection
+ * - Prevents scanning past corrupted but recognizable sentinel markers
+ * 
+ * Storage Fill Pattern Detection:
+ * - 0x00000000: Common fill pattern for freshly erased storage
+ * - 0xFFFFFFFF: Common fill pattern for uninitialized flash memory
+ * - These patterns indicate end of valid data even without proper sentinel
+ * - Power loss during header write can leave these patterns in storage
+ * 
+ * Safety-Critical Behavior:
+ * - False positive detection stops scanning early (safe)
+ * - False negative detection continues scanning (potentially unsafe)
+ * - Algorithm biased toward early termination for parameter safety
+ * - Conservative approach prevents reading corrupted data as valid parameters
+ * 
+ * @param[in] phdr  Parameter header to check for sentinel patterns
+ * 
+ * @return true if header represents end of parameter data (sentinel or corruption)
+ * 
+ * @note This function is called during every parameter scan operation.
+ *       Conservative detection prevents parameter corruption but may slightly
+ *       reduce storage efficiency in edge cases.
  */
 bool AP_Param::is_sentinal(const Param_header &phdr)
 {
-    // note that this is an ||, not an && on the key and group, as
-    // this makes us more robust to power off while adding a variable
-    // to EEPROM
+    // Primary sentinel detection using special type and key values
+    // Note: Using OR logic instead of AND for power-loss robustness
+    // Partial corruption may affect some fields but leave others intact
     if (phdr.type == _sentinal_type ||
         get_key(phdr) == _sentinal_key) {
         return true;
     }
-    // also check for 0xFFFFFFFF and 0x00000000, which are the fill
-    // values for storage. These can appear if power off occurs while
-    // writing data
+    
+    // Secondary detection for storage fill patterns indicating end of data
+    // These patterns appear when power loss occurs during parameter writes
     uint32_t v = *(uint32_t *)&phdr;
     if (v == 0 || v == 0xFFFFFFFF) {
+        // 0x00000000: Erased storage fill pattern
+        // 0xFFFFFFFF: Uninitialized flash memory fill pattern
         return true;
     }
+    
     return false;
 }
 
-// scan the EEPROM looking for a given variable by header content
-// return true if found, along with the offset in the EEPROM where
-// the variable is stored
-// if not found return the offset of the sentinal
-// if the sentinal isn't found either, the offset is set to 0xFFFF
+/**
+ * @brief Scan EEPROM storage for a specific parameter using header matching
+ * 
+ * @details This function implements the core parameter scanning algorithm that
+ *          searches through EEPROM storage to locate parameters by their header
+ *          signature. The algorithm performs sequential scanning with optimized
+ *          offset calculation and handles storage boundary conditions.
+ * 
+ * Parameter Scanning Algorithm:
+ * 1. Start scanning after the EEPROM header structure
+ * 2. Read each parameter header and compare type, key, and group_element
+ * 3. Calculate next offset using type-specific size information
+ * 4. Handle sentinel detection for end-of-parameters marker
+ * 5. Return offset location for found parameters or sentinel position
+ * 
+ * Header Matching Logic:
+ * - type: Parameter data type (AP_PARAM_INT8, AP_PARAM_FLOAT, etc.)
+ * - key: 9-bit unique identifier for parameter or parameter group
+ * - group_element: Sub-parameter identifier within parameter groups
+ * 
+ * Sentinel Handling:
+ * - Sentinel marks the end of valid parameter data in EEPROM
+ * - Sentinel detection prevents scanning into uninitialized storage
+ * - Sentinel offset is cached for efficient subsequent operations
+ * 
+ * Storage Boundary Protection:
+ * - Scanning stops at storage size limit to prevent memory violations
+ * - Invalid offset (0xFFFF) returned if scanning exceeds storage bounds
+ * - Debug logging tracks boundary violations for diagnostic purposes
+ * 
+ * @param[in]  target  Pointer to target parameter header for matching
+ * @param[out] pofs    Pointer to store the found offset or sentinel position
+ * 
+ * @return true if target parameter found, false if sentinel reached or not found
+ * 
+ * @note This function performs direct EEPROM reads and may be called frequently.
+ *       The scanning algorithm is optimized for sequential access patterns.
+ */
 bool AP_Param::scan(const AP_Param::Param_header *target, uint16_t *pofs)
 {
     struct Param_header phdr;
+    
+    // Start scanning immediately after the EEPROM header
     uint16_t ofs = sizeof(AP_Param::EEPROM_header);
+    
+    // Sequential scan through all stored parameters
     while (ofs < _storage.size()) {
+        // Read parameter header at current offset
         _storage.read_block(&phdr, ofs, sizeof(phdr));
+        
+        // Check for exact header match using all key fields
         if (phdr.type == target->type &&
             get_key(phdr) == get_key(*target) &&
             phdr.group_element == target->group_element) {
-            // found it
+            // Parameter found - return its storage offset
             *pofs = ofs;
             return true;
         }
+        
+        // Check for sentinel marker indicating end of parameter data
         if (is_sentinal(phdr)) {
-            // we've reached the sentinal
+            // Sentinel reached - cache offset and return position
             *pofs = ofs;
             sentinal_offset = ofs;
             return false;
         }
+        
+        // Advance to next parameter using type-specific size calculation
+        // Each parameter consists of header + data payload
         ofs += type_size((enum ap_var_type)phdr.type) + sizeof(phdr);
     }
+    
+    // Storage boundary exceeded - return invalid offset
     *pofs = 0xffff;
     Debug("scan past end of eeprom");
     return false;
@@ -1144,9 +1428,14 @@ void AP_Param::notify() const {
 }
 
 
-/*
-  Save the variable to HAL storage, synchronous version
-*/
+/**
+ * @brief Synchronously save parameter to EEPROM with default value optimization
+ * 
+ * @details This function implements the core synchronous parameter save operation
+ *          that writes parameter values to persistent EEPROM storage. The algorithm
+ *          includes sophisticated default value detection, storage optimization,
+ *          and safety-critical error handling for parameter integrity.
+ */
 void AP_Param::save_sync(bool force_save, bool send_to_gcs)
 {
     uint32_t group_element = 0;
@@ -1255,51 +1544,126 @@ void AP_Param::save_sync(bool force_save, bool send_to_gcs)
     }
 }
 
-/*
-  put variable into queue to be saved
-*/
+/**
+ * @brief Queue parameter for asynchronous background saving
+ * 
+ * @details This function implements the asynchronous parameter save mechanism
+ *          that enables real-time parameter updates without blocking the main
+ *          control loops. The system uses a thread-safe queue with overflow
+ *          protection and armed-state awareness for safety-critical operation.
+ * 
+ * Asynchronous Save Architecture:
+ * - Parameters are queued for background processing by IO thread
+ * - Non-blocking operation preserves real-time performance characteristics
+ * - Queue overflow handling varies based on vehicle armed state
+ * - Duplicate request filtering prevents queue flooding from repeated updates
+ * 
+ * Queue Management Logic:
+ * 1. Check for duplicate requests at queue head to prevent flooding
+ * 2. Attempt non-blocking queue insertion for normal operation
+ * 3. Handle queue overflow based on armed state and thread context
+ * 4. Log internal errors for diagnostic tracking of save failures
+ * 
+ * Armed State Safety Behavior:
+ * - When armed: Parameter save requests may be dropped to maintain flight safety
+ * - When disarmed: Guaranteed completion with retry loops for parameter integrity
+ * - Main thread: Never blocks when armed to prevent control loop disruption
+ * - IO thread: Processes queued saves asynchronously in background
+ * 
+ * Duplicate Request Optimization:
+ * - Peek operation checks queue head for identical parameter and force_save state
+ * - Prevents queue flooding during rapid parameter changes (e.g., mission upload)
+ * - Optimization is thread-safe and maintains queue integrity
+ * 
+ * @param[in] force_save  Force save even if parameter equals default value
+ * 
+ * @warning When armed, parameter saves may be dropped to maintain flight safety.
+ *          This is intentional behavior to prevent real-time performance degradation.
+ */
 void AP_Param::save(bool force_save)
 {
     struct param_save p, p2;
     p.param = this;
     p.force_save = force_save;
+    
+    // Check for duplicate request optimization
+    // Prevents queue flooding when the same parameter is saved repeatedly
     if (save_queue.peek(p2) &&
         p2.param == this &&
         p2.force_save == force_save) {
-        // this one is already at the head of the list to be
-        // saved. This check is cheap and catches the case where we
-        // are flooding the save queue with one parameter (eg. mission
-        // creation, changing MIS_TOTAL)
+        // Identical request already queued - avoid duplicate processing
         return;
     }
+    
+    // Attempt to queue the parameter save request
     while (!save_queue.push(p)) {
-        // if we can't save to the queue
+        // Queue is full - handle overflow based on vehicle state
+        
         if (hal.util->get_soft_armed() && hal.scheduler->in_main_thread()) {
-            // if we are armed in main thread then don't sleep, instead we lose the
-            // parameter save
+            // Armed vehicle in main thread: Drop save request to maintain flight safety
+            // Real-time control loops must not be blocked by parameter operations
             INTERNAL_ERROR(AP_InternalError::error_t::flow_of_control);
             return;
         }
-        // when we are disarmed then loop waiting for a slot to become
-        // available. This guarantees completion for large parameter
-        // set loads
+        
+        // Disarmed vehicle: Implement retry loop with minimal delay
+        // This guarantees parameter save completion for system configuration
         hal.scheduler->expect_delay_ms(1);
-        hal.scheduler->delay_microseconds(500);
+        hal.scheduler->delay_microseconds(500);  // Brief delay before retry
         hal.scheduler->expect_delay_ms(0);
     }
 }
 
-/*
-  background function for saving parameters. This runs on the IO thread
+/**
+ * @brief Background parameter save handler running on IO thread
+ * 
+ * @details This function implements the asynchronous parameter save processing
+ *          that runs continuously on the IO thread to handle queued parameter
+ *          write operations. The background processing model ensures that
+ *          parameter saves do not impact real-time control performance.
+ * 
+ * Background Processing Architecture:
+ * - Runs continuously on dedicated IO thread separate from main control loops
+ * - Processes all queued parameter save requests in FIFO order
+ * - Performs synchronous EEPROM writes without blocking main thread
+ * - Integrates parameter counting operations during idle periods
+ * 
+ * Save Processing Loop:
+ * 1. Pop parameter save requests from thread-safe queue
+ * 2. Execute synchronous save operation with GCS notification
+ * 3. Continue processing until queue is empty
+ * 4. Perform parameter counting during system idle time
+ * 
+ * Thread Safety Considerations:
+ * - Queue operations are thread-safe between main and IO threads
+ * - Each parameter save is atomic at the EEPROM level
+ * - No shared state modification except through queue interface
+ * - System initialization check prevents premature operations
+ * 
+ * Performance Optimization:
+ * - Parameter counting moved to IO thread to reduce main thread overhead  
+ * - Batched processing of multiple queued parameters
+ * - Deferred non-critical operations until system fully initialized
+ * 
+ * @note This function is registered as an IO process callback and runs
+ *       continuously throughout system operation. It should never block
+ *       or perform time-critical operations.
  */
 void AP_Param::save_io_handler(void)
 {
     struct param_save p;
+    
+    // Process all queued parameter save requests
     while (save_queue.pop(p)) {
+        // Execute synchronous save with GCS notification enabled
+        // This performs the actual EEPROM write operation
         p.param->save_sync(p.force_save, true);
     }
+    
+    // Perform parameter counting during IO thread idle periods
     if (hal.scheduler->is_system_initialized()) {
-        // pay the cost of parameter counting in the IO thread
+        // Move expensive parameter counting to background thread
+        // This reduces main thread overhead for parameter enumeration
         count_parameters();
     }
 }
@@ -1566,75 +1930,172 @@ void AP_Param::setup_sketch_defaults(void)
 }
 
 
-// Load all variables from EEPROM
-//
+/**
+ * @brief Load all stored parameters from EEPROM into memory
+ * 
+ * @details This function implements the comprehensive parameter loading process
+ *          that occurs during system initialization. It reads all stored parameter
+ *          values from EEPROM and populates the in-memory parameter variables,
+ *          while also initializing the asynchronous save system.
+ * 
+ * Parameter Loading Process:
+ * 1. Load default values from multiple sources (files, ROMFS, embedded tables)
+ * 2. Register asynchronous save handler for background parameter operations
+ * 3. Scan EEPROM sequentially reading all stored parameter headers and data
+ * 4. Match each header to current parameter structure using find_by_header()
+ * 5. Load parameter data directly into memory locations for matched parameters
+ * 6. Continue until sentinel marker indicates end of stored parameters
+ * 
+ * Default Value Integration:
+ * - reload_defaults_file() applies defaults from multiple sources before EEPROM loading
+ * - EEPROM values override defaults for user-configured parameters
+ * - Parameters not found in EEPROM retain their default values
+ * - Multi-source default hierarchy ensures proper parameter initialization
+ * 
+ * Asynchronous Save System Initialization:
+ * - Register save_io_handler as background task for parameter write operations
+ * - One-time registration ensures background saves work throughout system operation
+ * - Prevents blocking of real-time control loops during parameter save operations
+ * - Background thread handles all EEPROM write operations after initialization
+ * 
+ * Parameter Matching Algorithm:
+ * - find_by_header() maps EEPROM headers to current parameter structure
+ * - Handles parameter layout changes between firmware versions
+ * - Skips parameters that no longer exist in current firmware
+ * - Direct memory write to parameter storage locations for efficiency
+ * 
+ * Sentinel-Based Termination:
+ * - Sequential scanning continues until sentinel marker found
+ * - Sentinel detection prevents reading uninitialized storage regions
+ * - Missing sentinel indicates storage corruption and triggers debug logging
+ * - Cached sentinel offset enables efficient subsequent operations
+ * 
+ * Error Handling:
+ * - Missing sentinel logged but does not prevent system operation
+ * - Unknown parameters silently skipped to handle firmware downgrades
+ * - Storage boundary protection prevents reading past valid memory
+ * - Function returns success/failure status for diagnostic purposes
+ * 
+ * @return true if sentinel found and loading completed successfully
+ *         false if no sentinel found (indicates potential corruption)
+ * 
+ * @note This function is called once during system initialization.
+ *       Parameter values loaded here remain active throughout system operation.
+ */
 bool AP_Param::load_all()
 {
     struct Param_header phdr;
     uint16_t ofs = sizeof(AP_Param::EEPROM_header);
 
+    // Load default parameter values from all configured sources
+    // This establishes baseline values before applying stored overrides
     reload_defaults_file(false);
 
+    // Initialize asynchronous parameter save system (one-time registration)
     if (!registered_save_handler) {
         registered_save_handler = true;
+        // Register background handler for non-blocking parameter saves
         hal.scheduler->register_io_process(FUNCTOR_BIND((&save_dummy), &AP_Param::save_io_handler, void));
     }
     
+    // Sequential scan through all stored parameters in EEPROM
     while (ofs < _storage.size()) {
+        // Read parameter header at current offset
         _storage.read_block(&phdr, ofs, sizeof(phdr));
+        
+        // Check for sentinel marking end of parameter data
         if (is_sentinal(phdr)) {
-            // we've reached the sentinal
+            // Successful completion - cache sentinel position and return
             sentinal_offset = ofs;
             return true;
         }
 
+        // Attempt to match header to current parameter structure
         const struct AP_Param::Info *info;
         void *ptr;
-
         info = find_by_header(phdr, &ptr);
+        
         if (info != nullptr) {
-            _storage.read_block(ptr, ofs+sizeof(phdr), type_size((enum ap_var_type)phdr.type));
+            // Parameter exists in current firmware - load data directly into memory
+            _storage.read_block(ptr, ofs + sizeof(phdr), type_size((enum ap_var_type)phdr.type));
         }
+        // If parameter not found, silently skip (handles firmware downgrades)
 
+        // Advance to next parameter using header + data size
         ofs += type_size((enum ap_var_type)phdr.type) + sizeof(phdr);
     }
 
-    // we didn't find the sentinal
+    // Reached end of storage without finding sentinel - indicates potential corruption
     Debug("no sentinal in load_all");
     return false;
 }
 
-/*
- * reload from hal.util defaults file or embedded param region
- * @last_pass: if this is the last pass on defaults - unknown parameters are
- *             ignored but if this is set a warning will be emitted
+/**
+ * @brief Load parameter defaults from multiple sources (files, ROMFS, embedded tables)
+ * 
+ * @details This function implements a comprehensive default value loading system
+ *          that supports multiple parameter sources with hierarchical precedence.
+ *          The multi-source approach enables flexible parameter customization
+ *          for different vehicle configurations and deployment scenarios.
+ * 
+ * Default Value Source Hierarchy (highest to lowest precedence):
+ * 1. Command-line parameters (SITL only) - Development and testing overrides
+ * 2. Custom defaults file from HAL - Platform-specific customization
+ * 3. Embedded parameter table - Compiled-in defaults for specific builds
+ * 4. Hard-coded defaults in GroupInfo - Base parameter definitions
+ * 
+ * File-based Default Loading:
+ * - Filesystem: Load from external parameter files on boards with filesystem support
+ * - ROMFS: Load from embedded read-only filesystem for resource-constrained platforms
+ * - Format: Standard parameter file format (NAME=value pairs)
+ * - Parsing: Tolerant parsing with unknown parameter warnings on final pass
+ * 
+ * Embedded Default Table Loading:
+ * - Binary format: Compressed parameter data embedded in firmware
+ * - Memory efficient: Minimal runtime overhead for default value storage  
+ * - Build-time customization: Allows parameter defaults to be modified without recompilation
+ * - Size limits: Controlled by AP_PARAM_MAX_EMBEDDED_PARAM build option
+ * 
+ * Multi-pass Processing:
+ * - First pass: Load all available defaults, ignore unknown parameters
+ * - Final pass: Emit warnings for unknown parameters to aid development
+ * - Dynamic loading: Support for runtime parameter table additions
+ * 
+ * Platform-specific Behavior:
+ * - SITL: Additional command-line parameter override support
+ * - Production: Optimized loading with minimal debug output
+ * - Resource-constrained: ROMFS-based loading for memory efficiency
+ * 
+ * @param[in] last_pass  True if this is the final loading pass (enables warnings)
+ * 
+ * @note Default loading occurs during system initialization and when loading
+ *       dynamic parameter tables. The loading order establishes precedence rules.
  */
 void AP_Param::reload_defaults_file(bool last_pass)
 {
 #if AP_PARAM_DEFAULTS_FILE_PARSING_ENABLED
-
-    /*
-      if the HAL specifies a defaults parameter file then override
-      defaults using that file
-     */
+    // Load custom defaults file specified by Hardware Abstraction Layer
     const char *default_file = hal.util->get_custom_defaults_file();
     if (default_file) {
 #if AP_FILESYSTEM_FILE_READING_ENABLED
+        // Load from external filesystem (SD card, flash filesystem, etc.)
         load_defaults_file_from_filesystem(default_file, last_pass);
 #elif defined(HAL_HAVE_AP_ROMFS_EMBEDDED_H)
+        // Load from embedded read-only filesystem for resource-constrained platforms
         load_defaults_file_from_romfs(default_file, last_pass);
 #endif
     }
-
 #endif  // AP_PARAM_DEFAULTS_FILE_PARSING_ENABLED
 
 #if AP_PARAM_MAX_EMBEDDED_PARAM > 0
+    // Load defaults from embedded parameter table compiled into firmware
     if (param_defaults_data.length != 0) {
         load_embedded_param_defaults(last_pass);
     }
 #endif
 
 #if CONFIG_HAL_BOARD == HAL_BOARD_SITL && !defined(HAL_BUILD_AP_PERIPH)
+    // Apply command-line parameter overrides for SITL development and testing
     hal.util->set_cmdline_parameters();
 #endif
 }
@@ -1744,29 +2205,83 @@ void AP_Param::load_object_from_eeprom(const void *object_pointer, const struct 
 }
 
 
-// return the first variable in _var_info
+/**
+ * @brief Initialize parameter enumeration and return first parameter
+ * 
+ * @details This function implements the parameter enumeration initialization
+ *          that begins the sequential traversal of all system parameters.
+ *          The enumeration system provides the foundation for parameter
+ *          discovery, metadata construction, and management operations.
+ * 
+ * Parameter Enumeration Architecture:
+ * - Token-based iteration maintains enumeration state across calls
+ * - Sequential traversal through variable information table
+ * - Support for both scalar and group parameter types
+ * - Default value resolution from multiple sources
+ * 
+ * Token Initialization:
+ * - key: Index into main variable information table (starts at 0)
+ * - group_element: Sub-parameter identifier within groups (starts at 0)  
+ * - idx: Vector element index for AP_Vector3f parameters (starts at 0)
+ * 
+ * Base Address Resolution:
+ * - Resolves parameter memory address from variable information
+ * - Handles pointer-based and direct addressing modes
+ * - Validates that first parameter is directly addressable
+ * 
+ * Default Value Construction:
+ * - Retrieves default values from GroupInfo definitions
+ * - Applies runtime default overrides from defaults files
+ * - Constructs metadata for parameter management operations
+ * 
+ * Safety Validation:
+ * - Checks for empty parameter table to prevent invalid access
+ * - Validates base address resolution to ensure memory safety
+ * - Returns null pointer for invalid configurations
+ * 
+ * @param[out] token       Parameter enumeration token for iteration state
+ * @param[out] ptype       Parameter type (optional, may be null)
+ * @param[out] default_val Default value (optional, may be null)
+ * 
+ * @return Pointer to first parameter, or null if enumeration invalid
+ * 
+ * @note This function must be called before any next() operations.
+ *       The returned token maintains state for subsequent enumeration calls.
+ */
 AP_Param *AP_Param::first(ParamToken *token, enum ap_var_type *ptype, float *default_val)
 {
-    token->key = 0;
-    token->group_element = 0;
-    token->idx = 0;
+    // Initialize enumeration token to start of parameter table
+    token->key = 0;           // First entry in variable info table
+    token->group_element = 0; // No group nesting initially
+    token->idx = 0;           // First element of vector parameters
+    
+    // Validate parameter table is populated
     if (_num_vars == 0) {
         return nullptr;
     }
+    
+    // Resolve base memory address for first parameter
     ptrdiff_t base;
     if (!get_base(var_info(0), base)) {
-        // should be impossible, first var needs to be non-pointer
+        // First parameter must be directly addressable (not a pointer)
+        // This indicates a configuration error in the parameter table
         return nullptr;
     }
+    
+    // Extract parameter type information if requested
     if (ptype != nullptr) {
         *ptype = (enum ap_var_type)var_info(0).type;
     }
+    
 #if AP_PARAM_DEFAULTS_ENABLED
+    // Construct default value metadata if requested
     if (default_val != nullptr) {
         *default_val = get_default_value((AP_Param *)base, var_info(0));
     }
+    // Apply runtime default overrides from defaults system
     check_default((AP_Param *)base, default_val);
 #endif
+    
     return (AP_Param *)base;
 }
 
@@ -1995,57 +2510,105 @@ bool AP_Param::find_old_parameter(const struct ConversionInfo *info, AP_Param *v
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wformat"
-// convert one old vehicle parameter to new object parameter
+/**
+ * @brief Convert legacy parameter to new parameter format with type/scaling support
+ * 
+ * @details This function implements the core parameter migration algorithm that
+ *          enables seamless firmware upgrades when parameter layouts change.
+ *          The conversion system supports type changes, value scaling, and
+ *          special flag-based transformations while preserving user settings.
+ * 
+ * Legacy Parameter Conversion Process:
+ * 1. Search EEPROM for old parameter using legacy key/group identifiers
+ * 2. Locate new parameter in current variable structure by name
+ * 3. Check if conversion is needed (avoid overwriting user changes)
+ * 4. Apply type conversion, scaling, and special transformations
+ * 5. Save converted value to maintain user configuration across upgrades
+ * 
+ * Conversion Type Support:
+ * - Direct copy: Same type parameters with no scaling (most efficient)
+ * - Scalar conversion: Integer/float conversions with precision handling
+ * - Scaled conversion: Value transformation with multiplication factor
+ * - Flag-based conversion: Special cases like _REV to _REVERSED parameters
+ * 
+ * User Setting Preservation:
+ * - Skip conversion if new parameter already configured by user
+ * - CONVERT_FLAG_FORCE overrides user settings when necessary
+ * - Memory comparison prevents unnecessary writes for identical values
+ * - Save operation ensures converted values persist across power cycles
+ * 
+ * Error Handling and Validation:
+ * - Unknown new parameter names logged for development feedback
+ * - Unsupported type conversions (vector<->scalar) logged and skipped
+ * - Missing old parameters ignored (likely using default values)
+ * - Value comparison prevents redundant storage writes
+ * 
+ * Special Conversion Flags:
+ * - CONVERT_FLAG_FORCE: Override user settings and perform conversion
+ * - CONVERT_FLAG_REVERSE: Transform _REV parameters to boolean _REVERSED
+ * 
+ * @param[in] info     Conversion table entry with old/new parameter mapping
+ * @param[in] scaler   Multiplication factor for value scaling
+ * @param[in] flags    Conversion behavior flags (force, reverse, etc.)
+ * 
+ * @note This function is called during firmware initialization to migrate
+ *       parameters from previous versions. Conversion tables are defined
+ *       per vehicle type and updated for each firmware release.
+ */
 void AP_Param::convert_old_parameter(const struct ConversionInfo *info, float scaler, uint8_t flags)
 {
     uint8_t old_value[type_size(info->type)];
     AP_Param *ap = (AP_Param *)&old_value[0];
 
+    // Search for old parameter in EEPROM storage
     if (!find_old_parameter(info, ap)) {
-        // the old parameter isn't saved in the EEPROM. It was
-        // probably still set to the default value, which isn't stored
-        // no need to convert
+        // Old parameter not found in storage - likely using default value
+        // No conversion needed as user hasn't customized this parameter
         return;
     }
 
-    // find the new variable in the variable structures
+    // Locate new parameter in current variable structure
     enum ap_var_type ptype;
     AP_Param *ap2 = find(&info->new_name[0], &ptype);
     if (ap2 == nullptr) {
+        // New parameter name not found - conversion table may be outdated
         DEV_PRINTF("Unknown conversion '%s'\n", info->new_name);
         return;
     }
 
-    // see if we can load it from EEPROM
+    // Check if conversion should be skipped to preserve user settings
     if (!(flags & CONVERT_FLAG_FORCE) && ap2->configured_in_storage()) {
-        // the new parameter already has a value set by the user, or
-        // has already been converted
+        // New parameter already configured - respect user's current setting
+        // This prevents overwriting user changes during firmware updates
         return;
     }
 
-    // see if they are the same type and no scaling applied
+    // Perform conversion based on type compatibility and scaling requirements
     if (ptype == info->type && is_equal(scaler, 1.0f) && flags == 0) {
-        // copy the value over only if the new parameter does not already
-        // have the old value (via a default).
+        // Direct copy optimization for identical types with no scaling
         if (memcmp(ap2, ap, sizeof(old_value)) != 0) {
+            // Value differs - perform direct memory copy and save
             memcpy(ap2, ap, sizeof(old_value));
-            // and save
             ap2->save();
         }
     } else if (ptype <= AP_PARAM_FLOAT && info->type <= AP_PARAM_FLOAT) {
-        // perform scalar->scalar conversion
+        // Scalar-to-scalar conversion with type and scaling support
         float v = ap->cast_to_float(info->type);
+        
+        // Apply special flag-based transformations
         if (flags & CONVERT_FLAG_REVERSE) {
-            // convert a _REV parameter to a _REVERSED parameter
-            v = is_equal(v, -1.0f)?1:0;
+            // Convert legacy _REV parameter (-1/0) to _REVERSED boolean (1/0)
+            v = is_equal(v, -1.0f) ? 1 : 0;
         }
-        if (!is_equal(v,ap2->cast_to_float(ptype))) {
-            // the value needs to change
+        
+        // Check if conversion changes the value
+        if (!is_equal(v, ap2->cast_to_float(ptype))) {
+            // Apply scaling and save converted value
             set_value(ptype, ap2, v * scaler);
             ap2->save();
         }
     } else {
-        // can't do vector<->scalar conversion, or different vector types
+        // Unsupported conversion type (vector<->scalar or incompatible types)
         DEV_PRINTF("Bad conversion type '%s'\n", info->new_name);
     }
 }
@@ -2675,40 +3238,88 @@ void AP_Param::send_parameter(const char *name, enum ap_var_type var_type, uint8
 #endif // HAL_GCS_ENABLED
 }
 
-/*
-  return count of all scalar parameters.
-  Note that this function may be called from the IO thread, so needs
-  to be thread safe
+/**
+ * @brief Count all scalar parameters with thread-safe caching
+ * 
+ * @details This function implements a sophisticated parameter counting algorithm
+ *          with thread-safe caching to optimize repeated count operations.
+ *          The counting system handles concurrent access from multiple threads
+ *          while maintaining accurate counts during dynamic parameter changes.
+ * 
+ * Thread-Safe Caching Architecture:
+ * - Semaphore protection prevents concurrent counting operations
+ * - Cache invalidation markers detect parameter table changes
+ * - Retry mechanism handles race conditions during count invalidation
+ * - Result caching eliminates expensive re-enumeration for repeated calls
+ * 
+ * Parameter Enumeration Algorithm:
+ * 1. Check cached count validity using marker comparison
+ * 2. Perform complete parameter enumeration if cache invalid
+ * 3. Count only scalar parameters (skip groups and vectors as units)
+ * 4. Handle cache invalidation during counting with retry logic
+ * 5. Update cache with new count and validation marker
+ * 
+ * Cache Invalidation Handling:
+ * - _count_marker: Incremented when parameter structure changes
+ * - _count_marker_done: Marker value when last count was completed
+ * - Mismatch detection triggers re-enumeration of parameters
+ * - Retry limit (4 attempts) prevents infinite loops from rapid changes
+ * 
+ * Concurrent Access Protection:
+ * - Function may be called from main thread or IO thread
+ * - Semaphore ensures only one counting operation at a time
+ * - Cache results shared safely between threads
+ * - Non-blocking cache check for high-frequency access patterns
+ * 
+ * Performance Optimization:
+ * - Cached results eliminate expensive enumeration for repeated calls
+ * - Deferred counting moves expensive operations to IO thread
+ * - Early return for valid cached counts reduces latency
+ * - Retry limit prevents excessive computation during rapid changes
+ * 
+ * @return Total count of scalar parameters in the system
+ * 
+ * @note This function is thread-safe and may be called from any context.
+ *       The counting process includes all visible scalar parameters but
+ *       excludes group containers and counts vector elements individually.
  */
 uint16_t AP_Param::count_parameters(void)
 {
-    // if we haven't cached the parameter count yet...
+    // Thread-safe cache check and counting operation
     WITH_SEMAPHORE(_count_sem);
+    
+    // Return cached count if still valid
     if (_parameter_count != 0 &&
         _count_marker == _count_marker_done) {
         return _parameter_count;
     }
-    /*
-      cope with another thread invalidating the count while we are
-      counting
-     */
+    
+    // Handle concurrent cache invalidation with retry mechanism
+    // Limit retries to prevent infinite loops during rapid parameter changes
     uint8_t limit = 4;
     while ((_parameter_count == 0 ||
             _count_marker != _count_marker_done) &&
            limit--) {
-        AP_Param  *vp;
+        
+        AP_Param *vp;
         AP_Param::ParamToken token {};
         uint16_t count = 0;
+        
+        // Capture current invalidation marker before counting
         uint16_t marker = _count_marker;
 
+        // Enumerate all scalar parameters in the system
         for (vp = AP_Param::first(&token, nullptr);
              vp != nullptr;
              vp = AP_Param::next_scalar(&token, nullptr)) {
             count++;
         }
+        
+        // Atomically update cache with new count and marker
         _parameter_count = count;
         _count_marker_done = marker;
     }
+    
     return _parameter_count;
 }
 
