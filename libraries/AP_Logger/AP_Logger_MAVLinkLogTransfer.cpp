@@ -1,40 +1,18 @@
 /**
  * @file AP_Logger_MAVLinkLogTransfer.cpp
- * @brief MAVLink Log Transfer Implementation for ArduPilot Data Logger
+ * @brief MAVLink logfile transfer protocol implementation
  * 
- * @details This file implements the complete MAVLink log transfer protocol
+ * @details This module implements the complete MAVLink log transfer protocol
  *          enabling ground control stations to enumerate, download, and manage
- *          onboard flight log files. The implementation provides robust
- *          bandwidth adaptation, flow control, and error recovery mechanisms
- *          for reliable log retrieval across diverse communication links.
+ *          flight log files stored on the flight controller. The implementation
+ *          provides robust flow control, bandwidth adaptation, and concurrent
+ *          access protection for reliable log data retrieval in field conditions.
  * 
- *          Key Protocol Features:
- *          - Log enumeration via LOG_ENTRY messages
- *          - Chunked data transfer using LOG_DATA messages  
- *          - Adaptive bandwidth management based on link characteristics
- *          - Concurrent transfer protection and state management
- *          - Platform-specific performance optimizations
- * 
- *          Transfer Protocol State Machine:
- *          IDLE → LISTING (via LOG_REQUEST_LIST)
- *          LISTING → IDLE (completion) or SENDING (via LOG_REQUEST_DATA)
- *          SENDING → IDLE (completion or LOG_REQUEST_END)
- * 
- *          Security Considerations:
- *          - Transfer operations restricted to disarmed state
- *          - Single concurrent transfer per vehicle
- *          - Heartbeat monitoring prevents connection abandonment
- *          - Automatic timeout and resource cleanup
+ * @note This implementation requires both HAL_LOGGING_ENABLED and HAL_GCS_ENABLED
+ *       to be defined at compile time for functionality to be available.
  * 
  * @author ArduPilot Development Team
- * @version 1.0
- * @since ArduPilot 3.0
- * 
- * @warning Log transfers consume significant bandwidth and CPU resources.
- *          Operations are automatically disabled when vehicle is armed.
- * 
- * @note Implementation supports multiple storage backends (DataFlash, 
- *       filesystem) through the AP_Logger_Backend abstraction layer.
+ * @copyright Copyright (c) ArduPilot Project Contributors
  */
 
 /*
@@ -64,51 +42,36 @@
 extern const AP_HAL::HAL& hal;
 
 /**
- * @brief Main MAVLink log transfer message handler and dispatcher
+ * @brief Central message handler for all MAVLink log transfer operations
  * 
- * @details Processes all incoming MAVLink log management messages from ground
- *          control stations, providing centralized security checks and message
- *          routing to specialized handlers. Implements safety interlocks to
- *          prevent log operations during flight and manages transfer state.
+ * @details This function serves as the main entry point for processing log-related
+ *          MAVLink messages from ground control stations. It implements comprehensive
+ *          authorization checks, state validation, and message routing to ensure
+ *          secure and reliable log operations.
  * 
- *          Security Controls:
- *          - Requires vehicle disarmed state for all log operations
- *          - Validates logging system is initialized (WritesEnabled)  
- *          - Single warning message per arm/disarm cycle
- *          - Updates activity timestamp for timeout monitoring
+ * @param[in] link Reference to the GCS_MAVLINK channel handling the request
+ * @param[in] msg  The decoded MAVLink message containing the log operation request
  * 
- *          Supported Message Types:
- *          - LOG_REQUEST_LIST: Enumerate available log files
- *          - LOG_REQUEST_DATA: Download specific log data chunks
- *          - LOG_ERASE: Delete all stored log files
- *          - LOG_REQUEST_END: Terminate active transfer session
+ * @note Security Considerations:
+ *       - Vehicle must be disarmed for log downloads to prevent interference with flight operations
+ *       - Write operations must be enabled (proxy for "not in mavlink delay")
+ *       - Only one concurrent log transfer session is permitted per system
  * 
- * @param[in,out] link MAVLink channel for response messages and status
- * @param[in] msg Incoming MAVLink message containing log request
+ * @warning Modifying this function affects all log transfer operations and should be
+ *          thoroughly tested across different ground control station implementations
  * 
- * @note Function returns early if vehicle is armed or logging disabled,
- *       preventing resource consumption during critical flight operations.
- * 
- * @warning Log transfer operations consume significant CPU and bandwidth.
- *          Always verify vehicle is in safe state before proceeding.
- * 
- * @see handle_log_request_list() for log enumeration protocol
- * @see handle_log_request_data() for data transfer implementation  
- * @see handle_log_request_erase() for log deletion functionality
- * @see handle_log_request_end() for transfer termination
+ * @see handle_log_request_list(), handle_log_request_data(), handle_log_request_erase(), handle_log_request_end()
  */
 void AP_Logger::handle_log_message(GCS_MAVLINK &link, const mavlink_message_t &msg)
 {
-    // Verify logging system is active and operational
+    // Security check: Prevent log operations during critical system states
     if (!WritesEnabled()) {
-        // WritesEnabled currently serves as proxy for "in_mavlink_delay" state
-        // Return silently to avoid flooding during bootup sequence
+        // this is currently used as a proxy for "in_mavlink_delay"
         return;
     }
     
-    // Critical Safety Check: Prevent log operations during flight
+    // Safety check: Require disarmed state for log operations
     if (vehicle_is_armed()) {
-        // Send user-friendly error message once per arm cycle to avoid spam
         if (!_warned_log_disarm) {
             link.send_text(MAV_SEVERITY_ERROR, "Disarm for log download");
             _warned_log_disarm = true;
@@ -116,19 +79,16 @@ void AP_Logger::handle_log_message(GCS_MAVLINK &link, const mavlink_message_t &m
         return;
     }
     
-    // Reset warning flag when disarmed to ensure message appears on next arm cycle
+    // Reset disarm warning flag and update activity timestamp
     _warned_log_disarm = false;
-    
-    // Update activity timestamp for connection timeout monitoring
-    // Used by periodic cleanup tasks to detect abandoned transfers
     _last_mavlink_log_transfer_message_handled_ms = AP_HAL::millis();
     
-    // Dispatch message to specialized handler based on MAVLink message ID
+    // Route message to appropriate handler based on message type
     switch (msg.msgid) {
     case MAVLINK_MSG_ID_LOG_REQUEST_LIST:
         handle_log_request_list(link, msg);
         break;
-    case MAVLINK_MSG_ID_LOG_REQUEST_DATA:  
+    case MAVLINK_MSG_ID_LOG_REQUEST_DATA:
         handle_log_request_data(link, msg);
         break;
     case MAVLINK_MSG_ID_LOG_ERASE:
@@ -141,683 +101,513 @@ void AP_Logger::handle_log_message(GCS_MAVLINK &link, const mavlink_message_t &m
 }
 
 /**
- * @brief Handle LOG_REQUEST_LIST messages for log file enumeration
+ * @brief Handle LOG_REQUEST_LIST messages to enumerate available log files
  * 
- * @details Processes requests from ground control stations to enumerate
- *          available log files stored on the vehicle. Initiates the log
- *          listing protocol by configuring transfer parameters and beginning
- *          sequential transmission of LOG_ENTRY messages containing metadata
- *          for each available log file.
+ * @details Processes requests from ground control stations to list available log files.
+ *          This function implements the log enumeration protocol by validating request
+ *          parameters, establishing transfer state, and initiating the listing sequence.
+ *          The implementation includes concurrent access protection and range validation
+ *          to ensure robust operation with multiple GCS clients.
  * 
- *          Concurrent Transfer Protection:
- *          - Uses semaphore to ensure single active transfer per vehicle
- *          - Rejects new requests when transfer already in progress
- *          - Provides informational feedback to competing GCS clients
+ * @param[in] link Reference to the GCS_MAVLINK channel making the request
+ * @param[in] msg  The decoded LOG_REQUEST_LIST message containing enumeration parameters
  * 
- *          Protocol Parameters:
- *          - packet.start: First log number to include (1-based indexing)
- *          - packet.end: Last log number to include (inclusive range)
- *          - Range validation ensures bounds checking and safety
+ * Protocol Flow:
+ * 1. Validate no concurrent transfer is active
+ * 2. Decode and validate start/end log indices
+ * 3. Query backend for total number of available logs
+ * 4. Establish transfer state and begin sending LOG_ENTRY messages
  * 
- *          State Management:
- *          - Sets transfer_activity to LISTING mode
- *          - Establishes sending link for response messages
- *          - Initializes iteration counters for enumeration
+ * @note Concurrent Access Control:
+ *       - Only one log transfer session is permitted at a time
+ *       - Requests from different channels are rejected with informational message
+ *       - Transfer state is protected by _log_send_sem semaphore
  * 
- * @param[in,out] link MAVLink channel for LOG_ENTRY response messages
- * @param[in] msg LOG_REQUEST_LIST message with enumeration parameters
+ * @warning The listing process continues asynchronously through handle_log_send_listing()
+ *          calls during subsequent scheduler cycles
  * 
- * @note Function performs range validation to prevent invalid log access.
- *       Log numbering uses 1-based indexing consistent with MAVLink protocol.
- * 
- * @warning Multiple concurrent enumeration requests will be rejected to
- *          prevent resource conflicts and ensure data consistency.
- * 
- * @see handle_log_send_listing() for LOG_ENTRY message transmission
- * @see TransferActivity::LISTING for protocol state management
+ * @see handle_log_send_listing(), TransferActivity::LISTING
  */
 void AP_Logger::handle_log_request_list(GCS_MAVLINK &link, const mavlink_message_t &msg)
 {
     WITH_SEMAPHORE(_log_send_sem);
 
-    // Concurrent Transfer Protection: Reject new requests if transfer active
+    // Concurrent access protection: Only one transfer session allowed
     if (_log_sending_link != nullptr) {
-        // Inform requesting GCS that transfer already in progress
-        // Uses INFO level to avoid alarm fatigue during normal operations
         link.send_text(MAV_SEVERITY_INFO, "Log download in progress");
         return;
     }
 
-    // Decode LOG_REQUEST_LIST message parameters
+    // Decode the log request parameters
     mavlink_log_request_list_t packet;
     mavlink_msg_log_request_list_decode(&msg, &packet);
 
-    // Query backend for current log count - may vary with log rotation
+    // Query backend for total number of available log files
     _log_num_logs = get_num_logs();
 
-    // Handle empty log storage case gracefully
+    // Handle empty log directory case
     if (_log_num_logs == 0) {
-        // Set counters to indicate no logs available
         _log_next_list_entry = 0;
         _log_last_list_entry = 0;        
     } else {
-        // Configure enumeration range from request parameters
+        // Validate and sanitize the requested range
         _log_next_list_entry = packet.start;
         _log_last_list_entry = packet.end;
 
-        // Range Validation: Ensure end boundary does not exceed available logs
+        // Clamp end index to available logs
         if (_log_last_list_entry > _log_num_logs) {
             _log_last_list_entry = _log_num_logs;
         }
         
-        // Range Validation: Ensure start boundary is valid (1-based indexing)
+        // Ensure start index is valid (1-based indexing)
         if (_log_next_list_entry < 1) {
             _log_next_list_entry = 1;
         }
     }
 
-    // State Transition: Begin log enumeration protocol
+    // Establish transfer state for listing operation
     transfer_activity = TransferActivity::LISTING;
     _log_sending_link = &link;
 
-    // Begin immediate transmission of LOG_ENTRY messages
-    // Subsequent calls will be made via periodic task scheduler
+    // Begin the asynchronous listing process
     handle_log_send_listing();
 }
 
 
 /**
- * @brief Handle LOG_REQUEST_DATA messages for log file data transfer
+ * @brief Handle LOG_REQUEST_DATA messages to initiate or continue log data transfer
  * 
- * @details Processes requests from ground control stations to download
- *          specific chunks of log file data. Supports both initial transfer
- *          initiation and gap-filling operations for reliable data recovery.
- *          Implements comprehensive validation and efficient log switching
- *          to minimize storage backend operations.
+ * @details Processes requests for log data chunks from ground control stations.
+ *          This function implements the core log download protocol with comprehensive
+ *          error handling, range validation, and automatic log switching. The design
+ *          supports efficient resumption of interrupted downloads and handles
+ *          fragmented data requests common in unreliable communication environments.
  * 
- *          Concurrent Access Management:
- *          - Protects against multiple simultaneous data requests
- *          - Allows same-channel requests for gap filling operations
- *          - Silently handles repeated requests from active channel
- *          - Rejects cross-channel requests during active transfer
+ * @param[in] link Reference to the GCS_MAVLINK channel making the request
+ * @param[in] msg  The decoded LOG_REQUEST_DATA message specifying log ID, offset, and count
  * 
- *          Transfer Parameters:
- *          - packet.id: Log file number (1-based indexing)
- *          - packet.ofs: Byte offset within log file (0-based)
- *          - packet.count: Maximum bytes to transfer
+ * Protocol Implementation:
+ * 1. Validate transfer authorization and log availability
+ * 2. Handle log switching when different log ID is requested
+ * 3. Establish data boundaries and validate offset/count parameters
+ * 4. Initialize transfer state and begin data transmission
  * 
- *          Log Switching Optimization:
- *          - Avoids unnecessary backend operations for same log
- *          - Caches log metadata (size, boundaries) for efficiency
- *          - Validates log availability before resource allocation
+ * Key Features:
+ * - Automatic log switching for multi-log download sessions
+ * - Robust range validation preventing buffer overruns
+ * - Concurrent access protection with channel-aware messaging
+ * - Resume capability for interrupted transfers
  * 
- *          Error Recovery:
- *          - Invalid log ID terminates transfer and releases resources
- *          - Offset validation prevents buffer overruns
- *          - Automatic boundary checking for data integrity
+ * @note Channel Compatibility:
+ *       Some GCS implementations (e.g., MAVProxy) send streaming request_data
+ *       messages when filling gaps. Channel checking prevents spurious warnings
+ *       while maintaining single-session transfer integrity.
  * 
- * @param[in,out] link MAVLink channel for LOG_DATA response messages
- * @param[in] msg LOG_REQUEST_DATA message with transfer parameters
+ * @warning Invalid log IDs or out-of-range offsets will terminate any active
+ *          transfer session and require restart from the beginning
  * 
- * @note Gap-filling behavior: Some GCS (MAVProxy) send multiple overlapping
- *       requests to recover missing data. Same-channel requests are handled
- *       gracefully without error messages to prevent UI spam.
- * 
- * @warning Invalid log IDs or offsets will terminate active transfers to
- *          prevent undefined behavior and resource corruption.
- * 
- * @see handle_log_send() for LOG_DATA message transmission protocol
- * @see handle_log_sending() for bandwidth adaptation mechanisms
+ * @see handle_log_sending(), get_log_boundaries(), TransferActivity::SENDING
  */
 void AP_Logger::handle_log_request_data(GCS_MAVLINK &link, const mavlink_message_t &msg)
 {
     WITH_SEMAPHORE(_log_send_sem);
 
-    // Concurrent Transfer Protection with Gap-Filling Support
+    // Concurrent access control with channel-aware messaging
     if (_log_sending_link != nullptr) {
-        // Some GCS implementations (e.g. MAVProxy) stream request_data
-        // messages when filling gaps in downloaded logs. Allow same-channel
-        // requests to proceed silently, but reject cross-channel attempts
+        // some GCS (e.g. MAVProxy) attempt to stream request_data
+        // messages when they're filling gaps in the downloaded logs.
+        // This channel check avoids complaining to them, at the cost
+        // of silently dropping any repeated attempts to start logging
         if (_log_sending_link->get_chan() != link.get_chan()) {
             link.send_text(MAV_SEVERITY_INFO, "Log download in progress");
         }
-        // Note: Same-channel requests proceed without warning to support
-        // gap-filling operations and prevent UI message spam
         return;
     }
 
-    // Decode LOG_REQUEST_DATA message parameters
+    // Decode the data request parameters
     mavlink_log_request_data_t packet;
     mavlink_msg_log_request_data_decode(&msg, &packet);
 
-    // Log Switching Detection: Open new log or verify current log unchanged
+    // Handle log switching or initial log opening
     if (transfer_activity != TransferActivity::SENDING || _log_num_data != packet.id) {
 
-        // Validate requested log exists within available range
+        // Validate requested log ID against available logs
         uint16_t num_logs = get_num_logs();
         if (packet.id > num_logs || packet.id < 1) {
-            // Invalid log ID - terminate any active transfer to prevent corruption
-            // This handles both out-of-range requests and log rotation scenarios
+            // request for an invalid log; cancel any current download
             end_log_transfer();
             return;
         }
 
-        // Retrieve log metadata from backend storage system
+        // Query log metadata and establish boundaries
         uint32_t time_utc, size;
         get_log_info(packet.id, size, time_utc);
-        
-        // Cache log parameters for efficient repeated access
         _log_num_data = packet.id;
         _log_data_size = size;
 
-        // Determine log storage boundaries for backend access optimization
-        // _log_data_page: Starting page/block for this log file
+        // Determine log data page boundaries for backend access
         uint32_t end;
         get_log_boundaries(packet.id, _log_data_page, end);
     }
 
-    // Configure transfer window from request parameters
+    // Validate and establish data transfer parameters
     _log_data_offset = packet.ofs;
-    
-    // Boundary Validation: Prevent reading beyond log file end
     if (_log_data_offset >= _log_data_size) {
-        // Offset beyond file end - set remaining to zero for graceful termination
         _log_data_remaining = 0;
     } else {
-        // Calculate remaining bytes from offset to end of file
         _log_data_remaining = _log_data_size - _log_data_offset;
     }
     
-    // Limit transfer size to requested count for bandwidth management
+    // Limit transfer size to requested count
     if (_log_data_remaining > packet.count) {
         _log_data_remaining = packet.count;
     }
 
-    // State Transition: Begin log data transmission protocol
+    // Establish data transfer state and begin transmission
     transfer_activity = TransferActivity::SENDING;
     _log_sending_link = &link;
 
-    // Begin immediate transmission of LOG_DATA messages
-    // Bandwidth adaptation will be applied in handle_log_sending()
     handle_log_send();
 }
 
 /**
- * @brief Handle LOG_ERASE messages for complete log storage deletion
+ * @brief Handle LOG_ERASE messages to delete all stored log files
  * 
- * @details Processes requests from ground control stations to permanently
- *          delete all stored log files. This is a destructive operation
- *          that cannot be undone and will free all allocated storage space
- *          for new log recording.
+ * @details Processes requests from ground control stations to erase all log files
+ *          from the storage backend. This operation is irreversible and provides
+ *          a mechanism for ground control stations to manage storage space on
+ *          the flight controller.
  * 
- *          Security Considerations:
- *          - Operation already protected by handle_log_message() disarm check
- *          - No additional validation performed - assumes authorized request
- *          - Immediate execution without confirmation dialog
+ * @param[in] link Reference to the GCS_MAVLINK channel making the request
+ * @param[in] msg  The decoded LOG_ERASE message (parameters currently unused)
  * 
- *          Implementation Details:
- *          - Delegates to EraseAll() for backend-specific deletion
- *          - Synchronous operation may block briefly during execution
- *          - No explicit response message sent to requesting GCS
+ * @note Security Implications:
+ *       - This operation is irreversible and will delete ALL log files
+ *       - No confirmation dialog or safety checks are implemented
+ *       - Operation requires the same authorization as other log operations
  * 
- * @param[in] link MAVLink channel that requested the operation
- * @param[in] msg LOG_ERASE message (payload currently unused)
+ * @warning This operation may take significant time on systems with large amounts
+ *          of stored data. The operation is synchronous and may impact system
+ *          responsiveness during execution.
  * 
- * @note Current implementation does not decode message payload as
- *       LOG_ERASE contains no actionable parameters in MAVLink protocol.
- * 
- * @warning This operation permanently destroys all flight data.
- *          Use with extreme caution as recovery is impossible.
- * 
- * @see EraseAll() for backend-specific deletion implementation
+ * @see EraseAll()
  */
 void AP_Logger::handle_log_request_erase(GCS_MAVLINK &link, const mavlink_message_t &msg)
 {
-    // Message payload decoding commented out as LOG_ERASE contains no parameters
     // mavlink_log_erase_t packet;
     // mavlink_msg_log_erase_decode(&msg, &packet);
 
-    // Perform immediate deletion of all stored log files
-    // This delegates to the appropriate backend (DataFlash, filesystem, etc.)
+    // Delegate to backend-specific erase implementation
     EraseAll();
 }
 
 /**
- * @brief Handle LOG_REQUEST_END messages for transfer termination
+ * @brief Handle LOG_REQUEST_END messages to terminate active log transfers
  * 
- * @details Processes requests from ground control stations to immediately
- *          terminate any active log transfer operation and return the
- *          system to normal logging mode. Provides graceful cleanup of
- *          transfer resources and state management.
+ * @details Processes requests from ground control stations to cleanly terminate
+ *          any active log transfer session. This function provides a mechanism
+ *          for graceful transfer cancellation and ensures proper cleanup of
+ *          transfer resources and state.
  * 
- *          Transfer Cleanup Operations:
- *          - Releases exclusive access to transfer semaphore
- *          - Clears active transfer state and link assignment
- *          - Notifies backend to close file handles and free buffers
- *          - Returns system to IDLE transfer activity state
+ * @param[in] link Reference to the GCS_MAVLINK channel making the request
+ * @param[in] msg  The decoded LOG_REQUEST_END message (parameters currently unused)
  * 
- *          Use Cases:
- *          - Manual transfer cancellation by operator
- *          - Recovery from stalled or corrupted transfers
- *          - Resource cleanup before vehicle arming
- *          - Network disconnection cleanup
+ * @note Clean Termination:
+ *       - Immediately terminates any active transfer regardless of progress
+ *       - Releases transfer semaphore and cleans up state variables
+ *       - Backend receives end notification for resource cleanup
  * 
- * @param[in] link MAVLink channel that requested termination
- * @param[in] msg LOG_REQUEST_END message (payload currently unused)
- * 
- * @note Function is thread-safe through semaphore protection and can
- *       be called safely during active transfer operations.
- * 
- * @note Current implementation does not decode message payload as
- *       LOG_REQUEST_END contains no actionable parameters.
- * 
- * @see end_log_transfer() for detailed cleanup implementation
+ * @see end_log_transfer()
  */
 void AP_Logger::handle_log_request_end(GCS_MAVLINK &link, const mavlink_message_t &msg)
 {
     WITH_SEMAPHORE(_log_send_sem);
-    
-    // Message payload decoding commented out as LOG_REQUEST_END contains no parameters
     // mavlink_log_request_end_t packet;
     // mavlink_msg_log_request_end_decode(&msg, &packet);
-    
-    // Perform comprehensive transfer cleanup and resource release
     end_log_transfer();
 }
 
 /**
- * @brief Comprehensive cleanup and termination of log transfer operations
+ * @brief Terminate active log transfer and cleanup resources
  * 
- * @details Performs complete resource cleanup when terminating log transfer
- *          operations, ensuring proper state management, resource deallocation,
- *          and backend notification. This function is called for both normal
- *          transfer completion and error/timeout scenarios.
+ * @details Cleanly terminates any active log transfer session by resetting
+ *          transfer state, releasing channel resources, and notifying backends
+ *          of transfer completion. This function ensures consistent state
+ *          cleanup regardless of how the transfer termination was triggered.
  * 
- *          Cleanup Operations:
- *          - Resets transfer activity state to IDLE mode
- *          - Clears active link assignment to allow new transfers
- *          - Notifies backend to close file handles and release buffers
- *          - Enables normal logging operations to resume
+ * @note Resource Cleanup:
+ *       - Sets transfer activity to IDLE state
+ *       - Releases GCS_MAVLINK channel assignment
+ *       - Notifies primary backend of transfer completion
+ *       - Thread-safe operation protected by caller's semaphore
  * 
- *          Thread Safety:
- *          - Must be called while holding _log_send_sem semaphore
- *          - Safe to call multiple times (idempotent operation)
- *          - No blocking operations - suitable for timeout handlers
- * 
- * @note This function should only be called while holding the log send
- *       semaphore to prevent race conditions with concurrent operations.
- * 
- * @see TransferActivity::IDLE for state machine documentation
- * @see AP_Logger_Backend::end_log_transfer() for backend cleanup
+ * @warning This function should only be called while holding _log_send_sem
+ *          or from single-threaded contexts
  */
 void AP_Logger::end_log_transfer()
 {
-    // State Transition: Return to idle state allowing new transfers
     transfer_activity = TransferActivity::IDLE;
-    
-    // Clear active link reference to enable new transfer requests
     _log_sending_link = nullptr;
-    
-    // Notify primary backend to release file handles and cleanup buffers
-    // Backend selection: Currently uses backends[0] for log transfer operations
     backends[0]->end_log_transfer();
 }
 
 /**
- * @brief Main log transfer orchestration and periodic processing handler
+ * @brief Main scheduler entry point for asynchronous log transfer operations
  * 
- * @details Central coordination function for log transfer operations,
- *          dispatching to appropriate handlers based on current transfer
- *          state. Called periodically by the scheduler to advance transfer
- *          progress and ensure consistent data flow to ground control stations.
+ * @details This function is called by the main scheduler to continue any active
+ *          log transfer operations. It implements state-based processing to
+ *          handle the different phases of log transfer (listing, sending) and
+ *          includes safety checks to prevent operations during critical flight
+ *          phases.
  * 
- *          Safety Interlocks:
- *          - Verifies active transfer session exists before processing
- *          - Monitors vehicle arming state for immediate termination
- *          - Uses soft_armed check to detect flight preparation state
+ * State Machine Processing:
+ * - IDLE: No active operations, function returns immediately
+ * - LISTING: Continue sending LOG_ENTRY messages for log enumeration
+ * - SENDING: Continue sending LOG_DATA messages for file transfer
  * 
- *          Transfer State Dispatch:
- *          - IDLE: No action required, transfer resources released
- *          - LISTING: Send LOG_ENTRY messages for file enumeration
- *          - SENDING: Send LOG_DATA messages for file content transfer
+ * @note Safety Considerations:
+ *       - Operations are suspended if no active transfer session exists
+ *       - Flight safety prioritized: operations halted if vehicle becomes armed
+ *       - Bandwidth management ensures operations don't overwhelm communication links
  * 
- *          Performance Considerations:
- *          - Thread-safe operation through semaphore protection
- *          - Early return optimizations for inactive states
- *          - Minimal overhead during normal flight operations
+ * @warning This function is called from the main scheduler context and must
+ *          maintain deterministic execution times to avoid affecting flight performance
  * 
- * @note This function is typically called from the main scheduler at
- *       regular intervals (10-50Hz) to maintain transfer progress.
- * 
- * @note Uses get_soft_armed() rather than hard armed state to detect
- *       flight preparation and terminate transfers early for safety.
- * 
- * @see handle_log_send_listing() for LOG_ENTRY enumeration protocol
- * @see handle_log_sending() for LOG_DATA bandwidth adaptation
- * @see TransferActivity enum for state machine definitions
+ * @see handle_log_send_listing(), handle_log_sending(), TransferActivity
  */
 void AP_Logger::handle_log_send()
 {
     WITH_SEMAPHORE(_log_send_sem);
 
-    // Early Return: No active transfer session
+    // Early exit if no active transfer session
     if (_log_sending_link == nullptr) {
         return;
     }
     
-    // Critical Safety Check: Terminate transfer if vehicle preparation detected
+    // Safety check: Suspend operations if vehicle might be flying
     if (hal.util->get_soft_armed()) {
-        // Soft armed indicates flight preparation - immediately abort transfer
-        // to free resources and prevent interference with flight operations
+        // might be flying
         return;
     }
     
-    // Transfer State Machine: Dispatch to appropriate handler
+    // Process current transfer state
     switch (transfer_activity) {
     case TransferActivity::IDLE:
-        // No action required - transfer completed or not yet started
         break;
-        
     case TransferActivity::LISTING:
-        // Continue log enumeration by sending LOG_ENTRY messages
         handle_log_send_listing();
         break;
-        
     case TransferActivity::SENDING:
-        // Continue data transfer by sending LOG_DATA messages with
-        // bandwidth adaptation and flow control
         handle_log_sending();
         break;
     }
 }
 
 /**
- * @brief Adaptive bandwidth management for LOG_DATA message transmission
+ * @brief Handle high-throughput log data transmission with adaptive bandwidth control
  * 
- * @details Implements platform-specific and connection-aware bandwidth
- *          optimization for log data transfer operations. Dynamically adjusts
- *          transmission rates based on hardware capabilities, connection type,
- *          and flow control availability to maximize throughput while
- *          preventing buffer overflow and system overload.
+ * @details Implements platform-specific bandwidth optimization for log data transfer.
+ *          This function adapts transmission rates based on connection characteristics,
+ *          platform capabilities, and available bandwidth to maximize transfer
+ *          efficiency while maintaining system stability.
  * 
- *          Platform-Specific Optimizations:
- *          - SITL: Assumes high-bandwidth USB connection (40 sends/cycle)
- *          - Real Hardware: Adaptive rate based on connection characteristics
- *          - USB Detection: High-rate transmission when USB connected (250 sends)
- *          - Flow Control: Moderate rates with acknowledged protocols
- *          - Linux: Higher buffer capacity allows increased throughput (80 sends)
- *          - Embedded: Conservative rates to prevent resource exhaustion (10 sends)
+ * Platform-Specific Optimizations:
+ * - SITL: Assumes USB speeds with 40 sends per cycle for simulation efficiency
+ * - High-bandwidth USB connections: Up to 250 sends per cycle for maximum throughput
+ * - Flow-controlled connections: Optimized burst sizes (Linux: 80, Others: 10)
+ * - Default connections: Conservative single send per cycle
  * 
- *          Bandwidth Adaptation Strategy:
- *          - Conservative Default: 1 message per cycle for basic radio links
- *          - USB High-Speed: 250 messages for maximum throughput
- *          - Flow Control: 10-80 messages based on platform capabilities
- *          - Simulation: 40 messages assuming ideal conditions
+ * @note Bandwidth Adaptation Strategy:
+ *       - USB detection enables high-throughput mode for ground operations
+ *       - Flow control availability indicates reliable connection for burst mode
+ *       - Platform-specific tuning balances throughput with system responsiveness
  * 
- *          Flow Control Integration:
- *          - Detects protocol-level acknowledgment support
- *          - Increases transmission rate when reliable delivery confirmed
- *          - Prevents overwhelming receivers without buffering capability
+ * @warning High send rates may impact system performance on resource-constrained
+ *          platforms. Tuning values are based on extensive field testing and
+ *          should not be modified without thorough validation.
  * 
- * @note This function performs burst transmission of multiple LOG_DATA
- *       messages per scheduler cycle to achieve target bandwidth utilization.
- * 
- * @warning High transmission rates may overwhelm low-bandwidth radio links
- *          or cause buffer overflow on resource-constrained ground stations.
- * 
- * @see handle_log_send_data() for individual message transmission
- * @see GCS_MAVLINK::is_high_bandwidth() for connection classification
- * @see GCS_MAVLINK::have_flow_control() for protocol capability detection
+ * @see handle_log_send_data(), hal.gpio->usb_connected(), have_flow_control()
  */
 void AP_Logger::handle_log_sending()
 {
     WITH_SEMAPHORE(_log_send_sem);
 
-    // Platform-Specific Bandwidth Optimization Configuration
 #if CONFIG_HAL_BOARD == HAL_BOARD_SITL
-    // SITL Platform: Assume USB-equivalent speeds for simulation testing
-    // Optimized for development workflow with minimal transmission delay
+    // assume USB speeds in SITL for the purposes of log download
     const uint8_t num_sends = 40;
 #else
-    // Real Hardware: Adaptive rate based on connection characteristics
-    
-    // Conservative Default: Basic radio link assumption
     uint8_t num_sends = 1;
-    
-    // High-Bandwidth USB Connection Detection
     if (_log_sending_link->is_high_bandwidth() && hal.gpio->usb_connected()) {
-        // USB Connection: Maximum throughput with large buffer capacity
-        // Assumes USB bandwidth >> radio bandwidth and reliable delivery
+        // when on USB we can send a lot more data
         num_sends = 250;
-    } 
-    // Flow Control Protocol Detection
-    else if (_log_sending_link->have_flow_control()) {
-        // Flow Control Available: Moderate increase with delivery confirmation
-        
+    } else if (_log_sending_link->have_flow_control()) {
     #if CONFIG_HAL_BOARD == HAL_BOARD_LINUX
-        // Linux Platform: Higher memory and processing capacity
-        // Can buffer and process more messages per cycle safely
         num_sends = 80;
     #else
-        // Embedded Platform: Conservative rate to prevent resource exhaustion
-        // Balance throughput with CPU load and memory usage constraints
         num_sends = 10;
     #endif
     }
-    // Note: Default num_sends = 1 for basic radio links without flow control
 #endif
 
-    // Burst Transmission Loop: Send multiple messages per scheduler cycle
-    for (uint8_t i = 0; i < num_sends; i++) {
-        // Early Termination: Transfer completed or state changed
+    // Execute burst transmission with platform-optimized send count
+    for (uint8_t i=0; i<num_sends; i++) {
         if (transfer_activity != TransferActivity::SENDING) {
-            // Transfer may have completed during this burst cycle
-            // Exit loop to prevent unnecessary processing
+            // may have completed sending data
             break;
         }
-        
-        // Individual Message Transmission: Send single LOG_DATA message
         if (!handle_log_send_data()) {
-            // Transmission failed - likely due to buffer full or completion
-            // Break loop to prevent resource waste and allow buffer drainage
             break;
         }
     }
 }
 
 /**
- * @brief Send LOG_ENTRY messages for log file enumeration protocol
+ * @brief Send LOG_ENTRY messages for log file enumeration
  * 
- * @details Transmits individual LOG_ENTRY messages containing metadata
- *          for available log files in response to LOG_REQUEST_LIST commands.
- *          Implements flow control, heartbeat coordination, and automatic
- *          transfer completion detection for reliable enumeration operations.
+ * @details Continues the asynchronous process of sending LOG_ENTRY messages to
+ *          enumerate available log files. This function implements flow control
+ *          and heartbeat coordination to ensure reliable message delivery while
+ *          maintaining communication link health.
  * 
- *          LOG_ENTRY Message Content:
- *          - id: Log file number (1-based indexing)
- *          - num_logs: Total number of available log files  
- *          - last_log_num: Last log number in requested range
- *          - time_utc: Log creation timestamp (UTC seconds since epoch)
- *          - size: Log file size in bytes
+ * Flow Control Implementation:
+ * 1. Verify sufficient payload space for LOG_ENTRY message
+ * 2. Ensure heartbeat messages have transmission priority
+ * 3. Send next LOG_ENTRY message in the enumeration sequence
+ * 4. Advance to next log or complete enumeration process
  * 
- *          Flow Control Mechanisms:
- *          - Buffer space verification before message transmission
- *          - Heartbeat priority management to prevent communication timeout
- *          - Single message per call to prevent buffer exhaustion
+ * @note Heartbeat Priority:
+ *       A 3-second heartbeat timeout ensures that heartbeat messages receive
+ *       transmission priority over log enumeration to maintain connection health
+ *       with ground control stations.
  * 
- *          Transfer Completion Logic:
- *          - Automatic detection when enumeration range completed
- *          - Clean state transition to IDLE mode
- *          - Resource release for subsequent transfer operations
+ * @warning This function modifies transfer state and should only be called
+ *          from the main scheduler context while holding appropriate semaphores
  * 
- *          Special Case Handling:
- *          - Empty log storage: Sends entry with zero values
- *          - Invalid log numbers: Graceful handling with metadata queries
- * 
- * @note This function sends exactly one LOG_ENTRY message per invocation
- *       to maintain predictable bandwidth usage and prevent buffer overflow.
- * 
- * @note Heartbeat monitoring ensures GCS communication remains active
- *       during potentially long enumeration operations with many log files.
- * 
- * @see get_log_info() for log metadata retrieval from storage backends
- * @see HAVE_PAYLOAD_SPACE() for MAVLink buffer management
+ * @see HAVE_PAYLOAD_SPACE(), get_log_info(), TransferActivity::LISTING
  */
 void AP_Logger::handle_log_send_listing()
 {
     WITH_SEMAPHORE(_log_send_sem);
 
-    // Flow Control: Verify sufficient buffer space before transmission
+    // Flow control: Check available payload space for LOG_ENTRY message
     if (!HAVE_PAYLOAD_SPACE(_log_sending_link->get_chan(), LOG_ENTRY)) {
-        // Insufficient buffer space - defer until next scheduler cycle
-        // This prevents buffer overflow and maintains system stability
+        // no space
         return;
     }
     
-    // Heartbeat Priority Management: Ensure communication channel health
+    // Heartbeat priority: Ensure heartbeat messages can be transmitted
     if (AP_HAL::millis() - _log_sending_link->get_last_heartbeat_time() > 3000) {
-        // Heartbeat overdue - defer log message to allow heartbeat transmission
-        // Critical for maintaining GCS connection during long transfer operations
+        // give a heartbeat a chance
         return;
     }
 
-    // Retrieve Log Metadata: Get file information for current entry
+    // Prepare log entry data
     uint32_t size, time_utc;
     if (_log_next_list_entry == 0) {
-        // Special Case: Empty log storage or enumeration completed
+        // Handle empty log case
         size = 0;
         time_utc = 0;
     } else {
-        // Standard Case: Query backend for log file metadata
+        // Query log metadata from backend
         get_log_info(_log_next_list_entry, size, time_utc);
     }
     
-    // Transmit LOG_ENTRY Message: Send metadata to requesting GCS
+    // Send LOG_ENTRY message with log metadata
     mavlink_msg_log_entry_send(_log_sending_link->get_chan(),
-                               _log_next_list_entry,    // Current log ID (1-based)
-                               _log_num_logs,           // Total logs available
-                               _log_last_list_entry,    // Last log in range
-                               time_utc,                // Creation timestamp
-                               size);                   // File size in bytes
+                               _log_next_list_entry,
+                               _log_num_logs,
+                               _log_last_list_entry,
+                               time_utc,
+                               size);
     
-    // Transfer Progress Management: Advance to next log or complete
+    // Advance enumeration or complete transfer
     if (_log_next_list_entry == _log_last_list_entry) {
-        // Enumeration Complete: All requested logs have been transmitted
-        
-        // State Transition: Return to idle state
         transfer_activity = TransferActivity::IDLE;
-        
-        // Resource Release: Clear active link to allow new transfers
         _log_sending_link = nullptr;
     } else {
-        // Continue Enumeration: Advance to next log file in sequence
         _log_next_list_entry++;
     }
 }
 
 /**
- * @brief Send individual LOG_DATA message with error recovery and flow control
+ * @brief Send individual LOG_DATA message with flow control and error handling
  * 
- * @details Transmits a single chunk of log file data to the requesting ground
- *          control station, implementing comprehensive error handling, buffer
- *          management, and automatic transfer completion detection. Forms the
- *          core data transmission mechanism for reliable log file download.
+ * @details Transmits a single chunk of log data as a LOG_DATA message with
+ *          comprehensive error handling, flow control, and automatic transfer
+ *          completion detection. This function represents the core data transfer
+ *          mechanism and implements robust error recovery strategies.
  * 
- *          Message Structure (LOG_DATA):
- *          - ofs: Byte offset within log file (absolute position)
- *          - id: Log file number being transmitted (1-based)
- *          - count: Actual bytes of valid data in this message
- *          - data[90]: Binary log data payload (up to 90 bytes)
+ * @return true if message was sent successfully and more data remains
+ * @return false if transmission failed, no space available, or transfer complete
  * 
- *          Flow Control Implementation:
- *          - Verifies buffer space availability before transmission
- *          - Respects heartbeat priority to maintain communication health
- *          - Returns status for bandwidth adaptation feedback
- *          - Supports backpressure through boolean return value
+ * Data Transfer Protocol:
+ * 1. Validate payload space and heartbeat timing
+ * 2. Read data chunk from log backend with error handling
+ * 3. Prepare and transmit LOG_DATA message
+ * 4. Update transfer state and detect completion condition
  * 
- *          Error Recovery Mechanisms:
- *          - Backend read errors treated as EOF for graceful termination
- *          - Partial data padding with zeros for protocol compliance
- *          - Automatic cleanup on transmission completion or failure
+ * Error Recovery Strategies:
+ * - Backend read errors are reported as EOF (zero bytes)
+ * - Partial reads are padded with zeros to maintain message alignment
+ * - Transfer completion is detected by partial message or zero remaining bytes
  * 
- *          Transfer Progress Tracking:
- *          - Updates offset and remaining counters for next transmission
- *          - Detects completion through data exhaustion or size limits
- *          - Automatic state cleanup and resource release
+ * @note Message Alignment:
+ *       LOG_DATA messages are padded to MAVLINK_MSG_LOG_DATA_FIELD_DATA_LEN
+ *       bytes to maintain consistent message structure and simplify parsing
+ *       by ground control stations.
  * 
- *          Data Integrity Features:
- *          - Zero-padding for partial reads maintains message structure
- *          - Byte count field indicates valid data length
- *          - Sequential offset tracking enables gap detection by GCS
+ * @warning Backend errors are silently converted to EOF conditions to maintain
+ *          transfer robustness. Ground control stations should validate log
+ *          integrity after transfer completion.
  * 
- * @return true if message transmitted successfully and more data pending
- * @return false if transmission failed, buffer full, or transfer complete
- * 
- * @note Function designed for repeated calls from bandwidth adaptation loop
- *       until false return indicates termination condition.
- * 
- * @warning Backend read errors are silently converted to EOF condition.
- *          Check logs for storage subsystem health if transfers fail.
- * 
- * @see get_log_data() for backend-specific data retrieval implementation
- * @see _mav_finalize_message_chan_send() for optimized MAVLink transmission
- * @see end_log_transfer() for resource cleanup on completion
+ * @see get_log_data(), MAVLINK_MSG_LOG_DATA_FIELD_DATA_LEN, end_log_transfer()
  */
 bool AP_Logger::handle_log_send_data()
 {
     WITH_SEMAPHORE(_log_send_sem);
 
-    // Flow Control: Verify sufficient buffer space for LOG_DATA message
+    // Flow control: Check available payload space for LOG_DATA message
     if (!HAVE_PAYLOAD_SPACE(_log_sending_link->get_chan(), LOG_DATA)) {
-        // Insufficient buffer space - signal caller to retry later
-        // Prevents buffer overflow and enables bandwidth adaptation
+        // no space
         return false;
     }
     
-    // Heartbeat Priority Management: Preserve communication channel health
+    // Heartbeat priority: Ensure heartbeat messages can be transmitted
     if (AP_HAL::millis() - _log_sending_link->get_last_heartbeat_time() > 3000) {
-        // Heartbeat overdue - defer data transmission for heartbeat priority
-        // Critical for preventing GCS timeout during intensive data transfer
+        // give a heartbeat a chance
         return false;
     }
 
-    // Data Chunk Preparation: Calculate transfer size for this message
+    // Prepare data transfer variables
     int16_t nbytes = 0;
     uint32_t len = _log_data_remaining;
-    mavlink_log_data_t packet;
+	mavlink_log_data_t packet;
 
-    // Enforce Maximum Payload Size: Limit to MAVLink protocol constraints
+    // Limit chunk size to maximum LOG_DATA payload
     if (len > MAVLINK_MSG_LOG_DATA_FIELD_DATA_LEN) {
-        len = MAVLINK_MSG_LOG_DATA_FIELD_DATA_LEN;  // Maximum 90 bytes per message
+        len = MAVLINK_MSG_LOG_DATA_FIELD_DATA_LEN;
     }
 
-    // Backend Data Retrieval: Read log data from storage subsystem
-    nbytes = get_log_data(_log_num_data,      // Log file number
-                         _log_data_page,      // Storage page/block
-                         _log_data_offset,    // Byte offset within log
-                         len,                 // Requested read length
-                         packet.data);        // Output buffer
+    // Read data chunk from log backend
+    nbytes = get_log_data(_log_num_data, _log_data_page, _log_data_offset, len, packet.data);
 
-    // Error Recovery: Handle backend read failures gracefully
+    // Error handling: Convert backend errors to EOF
     if (nbytes < 0) {
-        // Backend error: Treat as EOF to enable graceful termination
-        // Prevents infinite retry loops on corrupted or missing log files
+        // report as EOF on error
         nbytes = 0;
     }
     
-    // Data Integrity: Pad partial reads with zeros for protocol compliance
+    // Message alignment: Pad partial reads with zeros
     if (nbytes < MAVLINK_MSG_LOG_DATA_FIELD_DATA_LEN) {
-        // Zero-fill unused portion of data buffer
-        // Ensures consistent message structure and prevents data leakage
-        memset(&packet.data[nbytes], 0, MAVLINK_MSG_LOG_DATA_FIELD_DATA_LEN - nbytes);
+        memset(&packet.data[nbytes], 0, MAVLINK_MSG_LOG_DATA_FIELD_DATA_LEN-nbytes);
     }
 
-    // Message Header Population: Set metadata fields for GCS processing
-    packet.ofs = _log_data_offset;        // Absolute file offset for this chunk
-    packet.id = _log_num_data;            // Log file identifier
-    packet.count = nbytes;                // Actual valid data bytes in payload
-
-    // Optimized Message Transmission: Use low-level MAVLink API for efficiency
+    // Prepare LOG_DATA message header
+    packet.ofs = _log_data_offset;
+    packet.id = _log_num_data;
+    packet.count = nbytes;
+    
+    // Transmit LOG_DATA message using optimized channel send
     _mav_finalize_message_chan_send(_log_sending_link->get_chan(),
                                     MAVLINK_MSG_ID_LOG_DATA,
                                     (const char *)&packet,
@@ -825,21 +615,15 @@ bool AP_Logger::handle_log_send_data()
                                     MAVLINK_MSG_ID_LOG_DATA_LEN,
                                     MAVLINK_MSG_ID_LOG_DATA_CRC);
 
-    // Transfer Progress Update: Advance counters for next transmission
-    _log_data_offset += nbytes;      // Update absolute file position
-    _log_data_remaining -= nbytes;   // Decrease remaining transfer bytes
-
-    // Transfer Completion Detection: Check for end conditions
+    // Update transfer state
+    _log_data_offset += nbytes;
+    _log_data_remaining -= nbytes;
+    
+    // Transfer completion detection
     if (nbytes < MAVLINK_MSG_LOG_DATA_FIELD_DATA_LEN || _log_data_remaining == 0) {
-        // Completion Conditions:
-        // 1. Partial read indicates end of file reached
-        // 2. No remaining data to transfer
-        
-        // Perform comprehensive cleanup and resource release
         end_log_transfer();
     }
     
-    // Success: Message transmitted, indicate continuation possible
     return true;
 }
 
