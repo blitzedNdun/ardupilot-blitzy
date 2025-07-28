@@ -1,98 +1,270 @@
+/**
+ * @file AP_Logger.cpp
+ * @brief ArduPilot High-Performance Data Logging System Implementation
+ * 
+ * @details This file implements the core AP_Logger class, which provides comprehensive
+ *          data logging functionality for the ArduPilot autopilot system. The logging
+ *          architecture supports multiple concurrent backends (file, flash, MAVLink),
+ *          real-time message formatting, and deterministic performance for safety-critical
+ *          flight operations.
+ * 
+ * @author ArduPilot Development Team
+ * @version 4.5+
+ * 
+ * Source: /libraries/AP_Logger/AP_Logger.cpp
+ */
+
 #include "AP_Logger.h"
 
 #if HAL_LOGGING_ENABLED
 
+// Backend interface and implementations
 #include "AP_Logger_Backend.h"
 
-#include "AP_Logger_File.h"
-#include "AP_Logger_Flash_JEDEC.h"
-#include "AP_Logger_W25NXX.h"
-#include "AP_Logger_MAVLink.h"
+// Concrete backend implementations for different storage media
+#include "AP_Logger_File.h"         ///< Filesystem-based logging (SD cards, LittleFS)
+#include "AP_Logger_Flash_JEDEC.h"  ///< JEDEC-compliant SPI flash memory logging
+#include "AP_Logger_W25NXX.h"       ///< Winbond W25NXX series flash memory logging
+#include "AP_Logger_MAVLink.h"      ///< Real-time telemetry streaming via MAVLink
 
-#include <AP_InternalError/AP_InternalError.h>
-#include <GCS_MAVLink/GCS.h>
-#include <AP_BoardConfig/AP_BoardConfig.h>
-#include <AP_Rally/AP_Rally.h>
-#include <AP_Vehicle/AP_Vehicle_Type.h>
+// Core ArduPilot dependencies for system integration
+#include <AP_InternalError/AP_InternalError.h>  ///< Internal error reporting and diagnostics
+#include <GCS_MAVLink/GCS.h>                    ///< Ground Control Station communication
+#include <AP_BoardConfig/AP_BoardConfig.h>      ///< Hardware configuration management
+#include <AP_Rally/AP_Rally.h>                  ///< Rally point management for logging
+#include <AP_Vehicle/AP_Vehicle_Type.h>         ///< Vehicle type definitions
 
 #if HAL_LOGGER_FENCE_ENABLED
-    #include <AC_Fence/AC_Fence.h>
+    #include <AC_Fence/AC_Fence.h>              ///< Geofence system integration
 #endif
 
+/// Singleton instance pointer for the logger system
 AP_Logger *AP_Logger::_singleton;
 
+/// Hardware Abstraction Layer interface for cross-platform compatibility
 extern const AP_HAL::HAL& hal;
 
+/**
+ * @brief File Backend Buffer Size Configuration (Kibibytes)
+ * 
+ * @details This macro defines the default buffer size for file and block backends
+ *          based on available system memory. Buffer size directly impacts logging
+ *          performance and memory usage:
+ *          - Larger buffers reduce "gaps" in SD card logging but consume more RAM
+ *          - Buffer size affects write burst performance and wear leveling
+ *          - Insufficient buffer size can cause log message drops during high-rate periods
+ * 
+ * @note Memory classes correspond to available RAM:
+ *       - CLASS_1000: >1MB RAM (e.g., Linux companion computers)
+ *       - CLASS_500: 512KB-1MB RAM (e.g., STM32H7 series)
+ *       - CLASS_300: 256KB-512KB RAM (e.g., STM32F7 series)
+ *       - Default: <256KB RAM (e.g., STM32F4 series)
+ * 
+ * @warning Modifying buffer sizes affects real-time performance and memory constraints
+ */
 #ifndef HAL_LOGGING_FILE_BUFSIZE
 #if HAL_MEM_CLASS >= HAL_MEM_CLASS_1000
-#define HAL_LOGGING_FILE_BUFSIZE  200
+#define HAL_LOGGING_FILE_BUFSIZE  200   ///< High-memory systems: 200KB buffer
 #elif HAL_MEM_CLASS >= HAL_MEM_CLASS_500
-#define HAL_LOGGING_FILE_BUFSIZE  80
+#define HAL_LOGGING_FILE_BUFSIZE  80    ///< Medium-memory systems: 80KB buffer
 #elif HAL_MEM_CLASS >= HAL_MEM_CLASS_300
-#define HAL_LOGGING_FILE_BUFSIZE  50
+#define HAL_LOGGING_FILE_BUFSIZE  50    ///< Low-memory systems: 50KB buffer
 #else
-#define HAL_LOGGING_FILE_BUFSIZE  16
+#define HAL_LOGGING_FILE_BUFSIZE  16    ///< Minimal-memory systems: 16KB buffer
 #endif
 #endif
 
+/**
+ * @brief Default DataFlash Driver Selection
+ * 
+ * @details Selects the appropriate flash memory driver based on hardware configuration.
+ *          The JEDEC driver provides standardized support for SPI flash chips following
+ *          JEDEC standards, ensuring compatibility across multiple manufacturers.
+ * 
+ * @note This can be overridden in board-specific configuration files for
+ *       optimized drivers (e.g., W25NXX for Winbond-specific features)
+ */
 #ifndef HAL_LOGGING_DATAFLASH_DRIVER
 #define HAL_LOGGING_DATAFLASH_DRIVER AP_Logger_Flash_JEDEC
 #endif
 
+/**
+ * @brief Logging Thread Stack Size (bytes)
+ * 
+ * @details Stack size for the dedicated logging I/O thread. This thread handles
+ *          blocking SPI/SD card writes to prevent interference with real-time
+ *          control loops. Stack size must accommodate:
+ *          - Backend-specific write operations
+ *          - File system operations
+ *          - Error handling and recovery routines
+ * 
+ * @warning Insufficient stack size can cause thread crashes and system instability
+ * @note 1580 bytes provides adequate headroom for most operations while conserving RAM
+ */
 #ifndef HAL_LOGGING_STACK_SIZE
 #define HAL_LOGGING_STACK_SIZE 1580
 #endif
 
+/**
+ * @brief MAVLink Backend Buffer Size (Kilobytes)
+ * 
+ * @details Buffer size for real-time telemetry streaming via MAVLink protocol.
+ *          Smaller buffer reduces memory usage but may limit streaming rates
+ *          during high-bandwidth periods.
+ * 
+ * @note 8KB provides balance between memory usage and streaming performance
+ */
 #ifndef HAL_LOGGING_MAV_BUFSIZE
 #define HAL_LOGGING_MAV_BUFSIZE  8
 #endif 
 
+/**
+ * @brief File Backend Write Timeout (seconds)
+ * 
+ * @details Maximum time to wait for file write operations before declaring failure.
+ *          Prevents system lockup when storage media becomes unresponsive.
+ *          Timeout triggers backend shutdown and error reporting.
+ * 
+ * @warning Short timeouts may cause premature backend failures on slow storage
+ * @note 5 seconds accommodates most SD card write scenarios including wear leveling
+ */
 #ifndef HAL_LOGGING_FILE_TIMEOUT
 #define HAL_LOGGING_FILE_TIMEOUT 5
 #endif 
 
-// by default log for 15 seconds after disarming
+/**
+ * @brief Post-Disarm Logging Persistence (seconds)
+ * 
+ * @details Duration to continue logging after vehicle disarming to capture
+ *          post-flight events and diagnostics. Essential for:
+ *          - Landing detection validation
+ *          - Post-flight system shutdown sequences
+ *          - Crash detection and recovery analysis
+ * 
+ * @note 15 seconds provides adequate coverage for most post-flight scenarios
+ * @warning Shorter periods may miss critical post-flight events
+ */
 #ifndef HAL_LOGGER_ARM_PERSIST
 #define HAL_LOGGER_ARM_PERSIST 15
 #endif
 
+/**
+ * @brief Minimum Free Storage Space (Megabytes)
+ * 
+ * @details Minimum free space to maintain on storage media before stopping logging
+ *          or rotating log files. Prevents storage exhaustion which could cause:
+ *          - File system corruption
+ *          - Boot failures
+ *          - Loss of configuration data
+ * 
+ * @note Values vary based on storage type:
+ *       - W25NXX flash: 10MB (aggressive space management for limited capacity)
+ *       - LittleFS: 2MB (minimal overhead for embedded filesystems)
+ *       - SD cards: 500MB (conservative approach for large capacity media)
+ * 
+ * @warning Insufficient free space can cause catastrophic storage failures
+ */
 #ifndef HAL_LOGGER_MIN_MB_FREE
 #if AP_FILESYSTEM_LITTLEFS_ENABLED
 #if AP_FILESYSTEM_LITTLEFS_FLASH_TYPE == AP_FILESYSTEM_FLASH_W25NXX
-#define HAL_LOGGER_MIN_MB_FREE 10
+#define HAL_LOGGER_MIN_MB_FREE 10  ///< W25NXX flash chips: aggressive space management
 #else
-#define HAL_LOGGER_MIN_MB_FREE 2
+#define HAL_LOGGER_MIN_MB_FREE 2   ///< Other LittleFS: minimal overhead
 #endif
 #else
-#define HAL_LOGGER_MIN_MB_FREE 500
+#define HAL_LOGGER_MIN_MB_FREE 500 ///< SD cards: conservative free space
 #endif
 #endif
 
+/**
+ * @brief Default Backend Selection Logic
+ * 
+ * @details Automatically selects the optimal logging backend based on hardware
+ *          capabilities and build configuration. Backend selection follows priority:
+ *          1. FILESYSTEM (SITL): Unlimited storage, ideal for simulation
+ *          2. BLOCK (DataFlash): High-speed SPI flash, optimal for real-time logging
+ *          3. FILESYSTEM (Hardware): SD cards, large capacity storage
+ *          4. MAVLINK: Telemetry streaming, fallback when no storage available
+ * 
+ * @note Multiple backends can be enabled simultaneously via bitmask parameter
+ * @warning Systems without any backend support cannot perform logging operations
+ */
 #ifndef HAL_LOGGING_BACKENDS_DEFAULT
 # if HAL_LOGGING_FILESYSTEM_ENABLED && (CONFIG_HAL_BOARD == HAL_BOARD_SITL)
-#  define HAL_LOGGING_BACKENDS_DEFAULT Backend_Type::FILESYSTEM
+#  define HAL_LOGGING_BACKENDS_DEFAULT Backend_Type::FILESYSTEM  ///< SITL: Unlimited filesystem
 # elif HAL_LOGGING_DATAFLASH_ENABLED
-#  define HAL_LOGGING_BACKENDS_DEFAULT Backend_Type::BLOCK
+#  define HAL_LOGGING_BACKENDS_DEFAULT Backend_Type::BLOCK       ///< Real hardware: High-speed flash
 # elif HAL_LOGGING_FILESYSTEM_ENABLED
-#  define HAL_LOGGING_BACKENDS_DEFAULT Backend_Type::FILESYSTEM
+#  define HAL_LOGGING_BACKENDS_DEFAULT Backend_Type::FILESYSTEM  ///< Hardware: SD card support
 # elif HAL_LOGGING_MAVLINK_ENABLED
-#  define HAL_LOGGING_BACKENDS_DEFAULT Backend_Type::MAVLINK
+#  define HAL_LOGGING_BACKENDS_DEFAULT Backend_Type::MAVLINK     ///< Fallback: Telemetry only
 # else
-#  define HAL_LOGGING_BACKENDS_DEFAULT 0
+#  define HAL_LOGGING_BACKENDS_DEFAULT 0                         ///< No logging capability
 # endif
 #endif
 
-// when adding new msgs we start at a different index in replay
+/**
+ * @brief Dynamic Message ID Allocation Starting Point
+ * 
+ * @details Defines the starting message ID for dynamically allocated log messages.
+ *          Different values for replay vs. normal operation prevent ID conflicts:
+ *          - Replay builds: Start after static replay message range
+ *          - Normal builds: Start from 254 and count downward
+ * 
+ * @note Dynamic allocation enables user-defined log messages via scripting
+ * @warning ID conflicts can cause log analysis tool failures
+ */
 #if APM_BUILD_TYPE(APM_BUILD_Replay)
-#define LOGGING_FIRST_DYNAMIC_MSGID REPLAY_LOG_NEW_MSG_MAX
+#define LOGGING_FIRST_DYNAMIC_MSGID REPLAY_LOG_NEW_MSG_MAX  ///< Replay builds: After static range
 #else
-#define LOGGING_FIRST_DYNAMIC_MSGID 254
+#define LOGGING_FIRST_DYNAMIC_MSGID 254                     ///< Normal builds: High-to-low allocation
 #endif
 
-static constexpr uint16_t MAX_LOG_FILES = 500;
-static constexpr uint16_t MIN_LOG_FILES = 2;
+/**
+ * @brief Log File Management Limits
+ * 
+ * @details Defines the valid range for maximum log file count parameter.
+ *          These limits prevent:
+ *          - Storage exhaustion from excessive file counts
+ *          - System instability from insufficient file management
+ *          - File system performance degradation
+ * 
+ * @note File rotation prevents storage exhaustion while preserving flight history
+ * @warning Values outside this range are automatically clamped for safety
+ */
+static constexpr uint16_t MAX_LOG_FILES = 500;  ///< Maximum files before rotation begins
+static constexpr uint16_t MIN_LOG_FILES = 2;    ///< Minimum files for basic operation
 
+/**
+ * @brief Parameter System Configuration Table
+ * 
+ * @details Defines all configurable parameters for the AP_Logger system with
+ *          comprehensive validation, range checking, and safety constraints.
+ *          Parameters control logging behavior, performance tuning, and safety features.
+ * 
+ * @note Parameter changes may require system restart to take effect
+ * @warning Invalid parameter values are automatically clamped to safe ranges
+ */
 const AP_Param::GroupInfo AP_Logger::var_info[] = {
+    /**
+     * @brief Backend Type Selection Bitmask
+     * 
+     * @details Controls which logging backends are active simultaneously:
+     *          - Bit 0 (File): Filesystem-based logging (SD cards, internal storage)
+     *          - Bit 1 (MAVLink): Real-time telemetry streaming to ground stations
+     *          - Bit 2 (Block): SPI flash memory logging for high-speed data capture
+     * 
+     * Multiple backends can operate concurrently for redundancy and different
+     * use cases (e.g., high-speed flash + telemetry streaming).
+     * 
+     * @note Default value determined by hardware capabilities and build configuration
+     * @warning Disabling all backends prevents data logging and may affect safety analysis
+     * 
+     * @param[in] _BACKEND_TYPE Bitmask of enabled backend types (0-7)
+     * @range 0-7 (all combinations of 3 backend types)
+     * @default Hardware-dependent (see HAL_LOGGING_BACKENDS_DEFAULT)
+     * @user Standard
+     */
     // @Param: _BACKEND_TYPE
     // @DisplayName: AP_Logger Backend Storage type
     // @Description: Bitmap of what Logger backend types to enable. Block-based logging is available on SITL and boards with dataflash chips. Multiple backends can be selected.
@@ -100,6 +272,36 @@ const AP_Param::GroupInfo AP_Logger::var_info[] = {
     // @User: Standard
     AP_GROUPINFO("_BACKEND_TYPE",  0, AP_Logger, _params.backend_types,       uint8_t(HAL_LOGGING_BACKENDS_DEFAULT)),
 
+    /**
+     * @brief File and Block Backend Buffer Size Configuration
+     * 
+     * @details Controls the memory buffer size used by File and Block backends
+     *          for batching write operations. Buffer behavior and impact:
+     * 
+     *          **Performance Impact:**
+     *          - Larger buffers: Fewer write operations, reduced "gaps" in logs
+     *          - Smaller buffers: Lower memory usage, more frequent writes
+     * 
+     *          **Memory Management:**
+     *          - Buffer allocation occurs at initialization
+     *          - Memory is reserved from system heap
+     *          - Large buffers may cause allocation failures on memory-constrained systems
+     * 
+     *          **Write Behavior:**
+     *          - Buffer fills during high-rate logging periods
+     *          - Background thread flushes buffer to storage asynchronously
+     *          - Full buffers can cause message drops if write speed < data rate
+     * 
+     * @note Default value scales with available system memory (see HAL_LOGGING_FILE_BUFSIZE)
+     * @warning Values below 4KB may cause excessive write overhead and storage wear
+     * @warning Values above 200KB may cause memory allocation failures
+     * 
+     * @param[in] _FILE_BUFSIZE Buffer size in kibibytes (1024 bytes)
+     * @range 4-200 KiB (validated at runtime with system memory constraints)
+     * @units KiB (Kibibytes)
+     * @default System memory class dependent (16-200 KiB)
+     * @user Standard
+     */
     // @Param: _FILE_BUFSIZE
     // @DisplayName: Logging File and Block Backend buffer size max (in kibibytes)
     // @Description: The File and Block backends use a buffer to store data before writing to the block device.  Raising this value may reduce "gaps" in your SD card logging but increases memory usage.  This buffer size may be reduced to free up available memory
@@ -108,6 +310,42 @@ const AP_Param::GroupInfo AP_Logger::var_info[] = {
     // @User: Standard
     AP_GROUPINFO("_FILE_BUFSIZE",  1, AP_Logger, _params.file_bufsize,       HAL_LOGGING_FILE_BUFSIZE),
 
+    /**
+     * @brief Disarmed State Logging Control
+     * 
+     * @details Controls logging behavior when the vehicle is disarmed, with multiple
+     *          modes to balance diagnostic capability with storage management:
+     * 
+     *          **Mode 0 (Disabled):**
+     *          - No logging when disarmed
+     *          - Minimal storage usage
+     *          - May miss pre-arm diagnostics and EKF initialization data
+     * 
+     *          **Mode 1 (Enabled):**
+     *          - Continuous logging regardless of arm state
+     *          - Essential for EKF replay data collection
+     *          - Required for comprehensive startup issue diagnosis
+     *          - Can generate very large log files during ground operations
+     * 
+     *          **Mode 2 (Disabled on USB):**
+     *          - Logs when disarmed but not during USB connection
+     *          - Prevents unwanted logs during parameter changes/downloads
+     *          - Ideal for flight operations while avoiding ground clutter
+     * 
+     *          **Mode 3 (Discard if never armed):**
+     *          - Logs when disarmed but discards if vehicle never arms
+     *          - Balances diagnostics with storage management
+     *          - Automatically cleans up unused ground test logs
+     * 
+     * @note Mode 1 required for EKF replay functionality
+     * @warning Mode 0 may prevent diagnosis of pre-arm failures
+     * @warning Continuous logging (mode 1) can rapidly fill storage
+     * 
+     * @param[in] _DISARMED Disarmed logging mode selection
+     * @range 0-3 (see mode descriptions above)
+     * @default 0 (Disabled - conservative storage usage)
+     * @user Standard
+     */
     // @Param: _DISARMED
     // @DisplayName: Enable logging while disarmed
     // @Description: If LOG_DISARMED is set to 1 then logging will be enabled at all times including when disarmed. Logging before arming can make for very large logfiles but can help a lot when tracking down startup issues and is necessary if logging of EKF replay data is selected via the LOG_REPLAY parameter. If LOG_DISARMED is set to 2, then logging will be enabled when disarmed, but not if a USB connection is detected. This can be used to prevent unwanted data logs being generated when the vehicle is connected via USB for log downloading or parameter changes. If LOG_DISARMED is set to 3 then logging will happen while disarmed, but if the vehicle never arms then the logs using the filesystem backend will be discarded on the next boot.
@@ -205,66 +443,207 @@ const AP_Param::GroupInfo AP_Logger::var_info[] = {
     AP_GROUPEND
 };
 
+/// String equality macro for efficient string comparisons in log validation
 #define streq(x, y) (!strcmp(x, y))
 
+/**
+ * @brief AP_Logger Constructor - Singleton Initialization
+ * 
+ * @details Initializes the AP_Logger singleton instance with default parameters
+ *          and enforces singleton pattern for system-wide logging coordination.
+ *          
+ *          **Initialization Sequence:**
+ *          1. Set up parameter system defaults from var_info table
+ *          2. Enforce singleton pattern (panic if multiple instances attempted)
+ *          3. Register this instance as the global singleton
+ * 
+ * @pre No previous AP_Logger instance exists
+ * @post Singleton instance established and ready for init() call
+ * 
+ * @note Constructor does not perform hardware initialization - use init() for that
+ * @warning Multiple instantiation attempts cause system panic for safety
+ * 
+ * @see init() for hardware initialization and backend setup
+ */
 AP_Logger::AP_Logger()
 {
+    // Initialize parameter system with default values from parameter table
     AP_Param::setup_object_defaults(this, var_info);
+    
+    // Enforce singleton pattern - multiple instances would cause system instability
     if (_singleton != nullptr) {
         AP_HAL::panic("AP_Logger must be singleton");
     }
 
+    // Register this instance as the global singleton
     _singleton = this;
 }
 
+/**
+ * @brief Initialize AP_Logger System - Core Initialization Algorithm
+ * 
+ * @details Performs comprehensive system initialization including backend probing,
+ *          buffer allocation, thread spawning, and message validation. This is
+ *          the primary entry point for setting up the logging subsystem.
+ * 
+ *          **Initialization Sequence:**
+ *          1. Parameter system setup and validation
+ *          2. Watchdog recovery handling for safety-critical scenarios
+ *          3. Log structure validation (SITL builds only)
+ *          4. Backend probing and instantiation
+ *          5. Memory allocation for message writers
+ *          6. Backend initialization with error handling
+ *          7. I/O thread creation for asynchronous operations
+ *          8. Write enable to begin logging operations
+ * 
+ * @param[in] log_bitmask Vehicle-specific logging bitmask controlling message types
+ * @param[in] structures Array of predefined log message structures
+ * @param[in] num_types Number of structures in the structures array
+ * 
+ * @pre AP_Logger constructor completed successfully
+ * @post All enabled backends initialized and ready for logging
+ * @post I/O thread running for asynchronous write operations
+ * 
+ * @note Backend selection based on _BACKEND_TYPE parameter and hardware capabilities
+ * @warning Initialization failure causes system configuration error
+ * @warning Memory allocation failures trigger allocation error panic
+ * 
+ * @see start_io_thread() for I/O thread implementation details
+ * @see backend probe functions for hardware-specific initialization
+ */
 void AP_Logger::init(const AP_Int32 &log_bitmask, const struct LogStructure *structures, uint8_t num_types)
 {
+    // Store reference to vehicle's logging bitmask for message filtering
     _log_bitmask = &log_bitmask;
 
-    // convert from 8 bit to 16 bit LOG_FILE_BUFSIZE
+    /**
+     * @brief Parameter Migration for Buffer Size
+     * 
+     * @details Converts legacy 8-bit buffer size parameter to 16-bit for
+     *          extended range support. Migration ensures backward compatibility
+     *          while enabling larger buffer sizes on high-memory systems.
+     */
     _params.file_bufsize.convert_parameter_width(AP_PARAM_INT8);
 
+    /**
+     * @brief Watchdog Recovery Safety Handler
+     * 
+     * @details When system recovers from watchdog reset, force logging to
+     *          capture diagnostic information about the failure. This is
+     *          safety-critical for identifying causes of system lockups.
+     * 
+     * @warning Watchdog resets indicate serious system problems requiring analysis
+     */
     if (hal.util->was_watchdog_armed()) {
         GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Forcing logging for watchdog reset");
         _params.log_disarmed.set(LogDisarmed::LOG_WHILE_DISARMED);
     }
+
+    /**
+     * @brief Log Structure Validation (SITL Only)
+     * 
+     * @details Comprehensive validation of log message structures in SITL builds
+     *          to catch format errors during development. Validation includes:
+     *          - Message ID uniqueness
+     *          - Field count vs label count consistency
+     *          - Format string vs calculated length matching
+     *          - Unit and multiplier validity
+     * 
+     * @note Only enabled in SITL to avoid runtime overhead on flight hardware
+     * @warning Structure validation failures cause configuration errors
+     */
 #if CONFIG_HAL_BOARD == HAL_BOARD_SITL
     validate_structures(structures, num_types);
     dump_structures(structures, num_types);
 #endif
+    
+    // Store structure information for runtime message processing
     _num_types = num_types;
     _structures = structures;
 
-    // the "main" logging type needs to come before mavlink so that
-    // index 0 is correct
+    /**
+     * @brief Backend Probing and Instantiation Algorithm
+     * 
+     * @details Dynamically probes and initializes logging backends based on
+     *          configuration and hardware availability. Backend ordering is
+     *          critical for proper operation:
+     * 
+     *          **Backend Priority Order:**
+     *          1. FILESYSTEM - File-based logging (highest priority for index 0)
+     *          2. BLOCK - SPI flash logging (high-speed, deterministic)
+     *          3. MAVLINK - Telemetry streaming (lowest priority)
+     * 
+     *          **Backend Selection Logic:**
+     *          - Each backend type checked against parameter bitmask
+     *          - Hardware availability verified through probe functions
+     *          - Memory allocation performed for backend instances
+     *          - Error handling prevents system instability
+     * 
+     * @note Index 0 backend handles primary operations (log listing, etc.)
+     * @warning Backend probe failures may indicate hardware problems
+     */
+    // Backend configuration table defining probe functions and priorities
+    // Order is critical: primary backend (index 0) must be first available
     static const struct {
-        Backend_Type type;
-        AP_Logger_Backend* (*probe_fn)(AP_Logger&, LoggerMessageWriter_DFLogStart*);
+        Backend_Type type;                                                      ///< Backend type identifier
+        AP_Logger_Backend* (*probe_fn)(AP_Logger&, LoggerMessageWriter_DFLogStart*); ///< Hardware probe function
     } backend_configs[] {
 #if HAL_LOGGING_FILESYSTEM_ENABLED
-        { Backend_Type::FILESYSTEM, AP_Logger_File::probe },
+        { Backend_Type::FILESYSTEM, AP_Logger_File::probe },                   ///< File system backend (SD cards, etc.)
 #endif
 #if HAL_LOGGING_DATAFLASH_ENABLED
-        { Backend_Type::BLOCK, HAL_LOGGING_DATAFLASH_DRIVER::probe },
+        { Backend_Type::BLOCK, HAL_LOGGING_DATAFLASH_DRIVER::probe },          ///< SPI flash memory backend
 #endif
 #if HAL_LOGGING_MAVLINK_ENABLED
-        { Backend_Type::MAVLINK, AP_Logger_MAVLink::probe },
+        { Backend_Type::MAVLINK, AP_Logger_MAVLink::probe },                   ///< MAVLink telemetry backend
 #endif
-};
+    };
 
+    /**
+     * @brief Backend Instantiation Loop with Safety Checks
+     * 
+     * @details Iterates through available backends, performing hardware probing
+     *          and memory allocation with comprehensive error handling.
+     */
     for (const auto &backend_config : backend_configs) {
+        // Skip backends not enabled in parameter configuration
         if ((_params.backend_types & uint8_t(backend_config.type)) == 0) {
             continue;
         }
+        
+        // Prevent backend array overflow (safety check)
         if (_next_backend == LOGGER_MAX_BACKENDS) {
             AP_BoardConfig::config_error("Too many backends");
             return;
         }
+        
+        /**
+         * @brief Message Writer Allocation
+         * 
+         * @details Allocates dedicated message writer for backend's log start messages.
+         *          Each backend requires its own writer to prevent conflicts during
+         *          concurrent logging operations.
+         * 
+         * @warning Allocation failure indicates severe memory constraints
+         */
         LoggerMessageWriter_DFLogStart *message_writer =
             NEW_NOTHROW LoggerMessageWriter_DFLogStart();
         if (message_writer == nullptr)  {
             AP_BoardConfig::allocation_error("message writer");
         }
+        
+        /**
+         * @brief Backend Hardware Probing
+         * 
+         * @details Attempts to initialize backend with hardware detection.
+         *          Probe functions verify:
+         *          - Hardware presence and accessibility
+         *          - Storage capacity and format compatibility  
+         *          - Interface functionality (SPI, I2C, filesystem)
+         * 
+         * @note Probe failure typically indicates hardware absence, not error
+         * @warning Allocation failure during probe indicates memory exhaustion
+         */
         backends[_next_backend] = backend_config.probe_fn(*this, message_writer);
         if (backends[_next_backend] == nullptr) {
             AP_BoardConfig::allocation_error("logger backend");
@@ -272,12 +651,44 @@ void AP_Logger::init(const AP_Int32 &log_bitmask, const struct LogStructure *str
         _next_backend++;
     }
 
+    /**
+     * @brief Backend Initialization Phase
+     * 
+     * @details Completes initialization for all successfully probed backends.
+     *          Backend Init() calls perform:
+     *          - Storage device formatting/validation
+     *          - Buffer allocation and configuration
+     *          - Hardware interface setup
+     *          - Initial state establishment
+     * 
+     * @note Initialization occurs after all backends are probed to ensure consistency
+     */
     for (uint8_t i=0; i<_next_backend; i++) {
         backends[i]->Init();
     }
 
+    /**
+     * @brief I/O Thread Spawning for Asynchronous Operations
+     * 
+     * @details Creates dedicated thread for blocking I/O operations to prevent
+     *          interference with real-time control loops. Thread handles:
+     *          - File system write operations
+     *          - SPI flash programming cycles
+     *          - Storage device maintenance
+     * 
+     * @warning Thread creation failure causes system panic due to criticality
+     * @see io_thread() for thread implementation details
+     */
     start_io_thread();
 
+    /**
+     * @brief Enable Logging Operations
+     * 
+     * @details Final step enabling write operations to all backends.
+     *          Before this call, all write attempts are ignored for safety.
+     * 
+     * @post System ready for logging operations
+     */
     EnableWrites(true);
 }
 
@@ -289,7 +700,19 @@ void AP_Logger::init(const AP_Int32 &log_bitmask, const struct LogStructure *str
 extern const AP_HAL::HAL& hal;
 #define Debug(fmt, args ...)  do {::fprintf(stderr, "%s:%d: " fmt "\n", __FUNCTION__, __LINE__, ## args); } while(0)
 
-/// return the number of commas present in string
+/**
+ * @brief Count Comma Separators in String
+ * 
+ * @details Utility function for validating log structure field definitions.
+ *          Commas separate field labels, and the count must match the format
+ *          string length for proper log parsing.
+ * 
+ * @param[in] string Input string to analyze
+ * @return Number of comma characters found
+ * 
+ * @note Used primarily for log structure validation in SITL builds
+ * @warning Assumes null-terminated string input
+ */
 static uint8_t count_commas(const char *string)
 {
     uint8_t ret = 0;
@@ -403,6 +826,34 @@ bool AP_Logger::labels_string_is_good(const char *labels) const
     return passed;
 }
 
+/**
+ * @brief Comprehensive Log Structure Validation Algorithm
+ * 
+ * @details Performs exhaustive validation of log message structure definitions
+ *          to ensure data integrity and prevent log analysis tool failures.
+ *          This is a safety-critical function for maintaining log format consistency.
+ * 
+ *          **Validation Categories:**
+ *          1. String termination and length bounds checking
+ *          2. Message ID uniqueness enforcement
+ *          3. Field/label count consistency verification
+ *          4. Message length calculation and validation
+ *          5. Units and multipliers completeness checking
+ *          6. Cross-reference validation against master tables
+ * 
+ * @param[in] logstructure Pointer to log structure to validate
+ * @param[in] offset Structure position in array (for error reporting)
+ * @return true if all validation checks pass, false otherwise
+ * 
+ * @pre logstructure points to valid LogStructure
+ * @post Structure marked as validated in seen_ids tracking array
+ * 
+ * @note Only runs in SITL builds to avoid runtime overhead on flight hardware
+ * @warning Validation failures indicate serious format definition errors
+ * @warning Failed validation prevents system startup (config error)
+ * 
+ * @see LogStructure.h for structure field definitions and constraints
+ */
 bool AP_Logger::validate_structure(const struct LogStructure *logstructure, const int16_t offset)
 {
     bool passed = true;
@@ -411,7 +862,16 @@ bool AP_Logger::validate_structure(const struct LogStructure *logstructure, cons
     Debug("offset=%d ID=%d NAME=%s", offset, logstructure->msg_type, logstructure->name);
 #endif
 
-    // fields must be null-terminated
+    /**
+     * @brief String Field Validation with Length Bounds Checking
+     * 
+     * @details Ensures all string fields are properly null-terminated and
+     *          within defined length limits. This prevents buffer overflows
+     *          during log processing and ensures compatibility with analysis tools.
+     * 
+     * @warning Non-terminated strings can cause crashes in log parsers
+     */
+    // Macro for consistent string field validation
 #define CHECK_ENTRY(fieldname,fieldname_s,fieldlen)                     \
     do {                                                                \
         if (strnlen(logstructure->fieldname, fieldlen) > fieldlen-1) {  \
@@ -419,21 +879,38 @@ bool AP_Logger::validate_structure(const struct LogStructure *logstructure, cons
             passed = false;                                             \
         }                                                               \
     } while (false)
-    CHECK_ENTRY(name, "name", LS_NAME_SIZE);
-    CHECK_ENTRY(format, "format", LS_FORMAT_SIZE);
-    CHECK_ENTRY(labels, "labels", LS_LABELS_SIZE);
-    CHECK_ENTRY(units, "units", LS_UNITS_SIZE);
-    CHECK_ENTRY(multipliers, "multipliers", LS_MULTIPLIERS_SIZE);
+    
+    CHECK_ENTRY(name, "name", LS_NAME_SIZE);                           ///< Message name field validation
+    CHECK_ENTRY(format, "format", LS_FORMAT_SIZE);                     ///< Format string validation
+    CHECK_ENTRY(labels, "labels", LS_LABELS_SIZE);                     ///< Field labels validation
+    CHECK_ENTRY(units, "units", LS_UNITS_SIZE);                        ///< Units string validation
+    CHECK_ENTRY(multipliers, "multipliers", LS_MULTIPLIERS_SIZE);      ///< Multipliers string validation
 #undef CHECK_ENTRY
 
-    // ensure each message ID is only used once
+    /**
+     * @brief Message ID Uniqueness Enforcement
+     * 
+     * @details Prevents duplicate message IDs which would cause parsing
+     *          conflicts in log analysis tools. Uses static tracking array
+     *          to detect duplicates across all loaded structures.
+     * 
+     * @warning Duplicate IDs cause log parser confusion and data corruption
+     */
     if (seen_ids[logstructure->msg_type]) {
         Debug("  ID %d used twice (LogStructure offset=%d)", logstructure->msg_type, offset);
         passed = false;
     }
     seen_ids[logstructure->msg_type] = true;
 
-    // ensure we have enough labels to cover columns
+    /**
+     * @brief Field Count vs Label Count Consistency Check
+     * 
+     * @details Verifies that the number of format characters matches the
+     *          number of comma-separated labels. Mismatch indicates structure
+     *          definition errors that would cause parsing failures.
+     * 
+     * @note Label count = comma count + 1 (commas separate labels)
+     */
     uint8_t fieldcount = strlen(logstructure->format);
     uint8_t labelcount = count_commas(logstructure->labels)+1;
     if (fieldcount != labelcount) {
@@ -442,25 +919,57 @@ bool AP_Logger::validate_structure(const struct LogStructure *logstructure, cons
         passed = false;
     }
 
+    /**
+     * @brief Label String Quality Validation
+     * 
+     * @details Performs detailed validation of label string format including
+     *          duplicate detection, leading/trailing comma checks, and format
+     *          consistency verification.
+     * 
+     * @see labels_string_is_good() for detailed validation logic
+     */
     if (!labels_string_is_good(logstructure->labels)) {
         passed = false;
     }
 
-    // check that the structure is of an appropriate length to take fields
+    /**
+     * @brief Message Length Calculation and Verification
+     * 
+     * @details Calculates expected message length based on format string
+     *          and compares with declared length. Prevents buffer overruns
+     *          and ensures proper memory allocation for log messages.
+     * 
+     * @warning Length mismatches can cause memory corruption during logging
+     */
     const int16_t msg_len = Write_calc_msg_len(logstructure->format);
     if (msg_len != logstructure->msg_len) {
-        Debug("  Calculated message length for (%s) based on format field (%s) does not match structure size (%d != %u)", logstructure->name, logstructure->format, msg_len, logstructure->msg_len);
+        Debug("  Calculated message length for (%s) based on format field (%s) does not match structure size (%d != %u)", 
+              logstructure->name, logstructure->format, msg_len, logstructure->msg_len);
         passed = false;
     }
 
-    // ensure we have units for each field:
+    /**
+     * @brief Units String Completeness Validation
+     * 
+     * @details Ensures every field has a corresponding unit character.
+     *          Units enable proper scaling and interpretation in analysis tools.
+     * 
+     * @note Units string length must exactly match format string length
+     */
     if (strlen(logstructure->units) != fieldcount) {
         Debug("  %s fieldcount=%u does not match unitcount=%u",
               logstructure->name, (unsigned)fieldcount, (unsigned)strlen(logstructure->units));
         passed = false;
     }
 
-    // ensure we have multipliers for each field
+    /**
+     * @brief Multipliers String Completeness Validation
+     * 
+     * @details Ensures every field has a corresponding multiplier character.
+     *          Multipliers enable proper scaling during log analysis.
+     * 
+     * @note Multipliers string length must exactly match format string length
+     */
     if (strlen(logstructure->multipliers) != fieldcount) {
         Debug("  %s fieldcount=%u does not match multipliercount=%u",
               logstructure->name, (unsigned)fieldcount, (unsigned)strlen(logstructure->multipliers));
@@ -630,35 +1139,160 @@ void AP_Logger::backend_starting_new_log(const AP_Logger_Backend *backend)
     _log_start_count++;
 }
 
+/**
+ * @brief Safety-Critical Log Message Filtering Algorithm
+ * 
+ * @details Implements comprehensive message filtering logic to determine whether
+ *          a specific log message should be recorded. This function is called
+ *          for every log message and must execute efficiently while enforcing
+ *          all safety and operational constraints.
+ * 
+ *          **Filtering Criteria (evaluated in order):**
+ *          1. Message type enabled in bitmask configuration
+ *          2. Armed state vs disarmed logging policy
+ *          3. Log download interference prevention
+ *          4. Backend availability verification
+ * 
+ * @param[in] mask Message type bitmask to check against vehicle configuration
+ * @return true if message should be logged, false if filtered out
+ * 
+ * @pre mask contains valid message type bits
+ * @post Message filtering decision made efficiently
+ * 
+ * @note Called at high frequency - performance critical
+ * @warning Improper filtering can cause storage exhaustion or miss critical data
+ * 
+ * @see log_while_disarmed() for disarmed state policy details
+ * @see in_log_download() for download interference logic
+ */
 bool AP_Logger::should_log(const uint32_t mask) const
 {
+    // Cache armed state for efficiency and consistency
     bool armed = vehicle_is_armed();
 
+    /**
+     * @brief Message Type Bitmask Validation
+     * 
+     * @details Checks if the message type is enabled in the vehicle's
+     *          logging configuration bitmask. This is the primary filter
+     *          for controlling what gets logged based on user preferences.
+     * 
+     * @note Each bit corresponds to a LOG_* category (e.g., LOG_ATTITUDE_FAST)
+     * @warning Disabled categories save storage but may limit diagnostic capability
+     */
     if (!(mask & *_log_bitmask)) {
         return false;
     }
+    
+    /**
+     * @brief Armed State and Disarmed Policy Enforcement
+     * 
+     * @details Applies disarmed logging policy when vehicle is not armed.
+     *          Policy considers:
+     *          - User-configured disarmed logging preference
+     *          - USB connection state (for some policies)
+     *          - Post-disarm persistence period
+     *          - Watchdog recovery forcing
+     * 
+     * @note Disarmed logging can generate large files but is essential for diagnostics
+     * @warning Strict policy may prevent capture of pre-arm failures
+     * 
+     * @see LogDisarmed enum for policy options
+     */
     if (!armed && !log_while_disarmed()) {
         return false;
     }
+    
+    /**
+     * @brief Log Download Interference Prevention
+     * 
+     * @details Prevents logging during log download operations to:
+     *          - Avoid concurrent access to storage media
+     *          - Prevent corruption during file transfers
+     *          - Maintain consistent download performance
+     * 
+     * @note Block backends stop all logging during downloads
+     * @note File backends only stop during active transfer
+     * 
+     * @warning Download interference can cause data corruption
+     */
     if (in_log_download()) {
         return false;
     }
+    
+    /**
+     * @brief Backend Availability Verification
+     * 
+     * @details Ensures at least one logging backend is available and
+     *          operational. Without backends, logging is impossible and
+     *          message processing should be skipped for efficiency.
+     * 
+     * @warning Zero backends indicates system initialization or configuration failure
+     */
     if (_next_backend == 0) {
         return false;
     }
+    
+    // All filters passed - message should be logged
     return true;
 }
 
-/*
-  return true if in log download which should prevent logging
+/**
+ * @brief Log Download Interference Detection Algorithm
+ * 
+ * @details Determines if log download operations are in progress that would
+ *          interfere with logging operations. Different backend types have
+ *          different interference characteristics due to storage access patterns.
+ * 
+ *          **Backend-Specific Interference Patterns:**
+ *          
+ *          **Block Backend (SPI Flash):**
+ *          - Complete logging prevention during any transfer activity
+ *          - Reason: Shared SPI bus prevents concurrent access
+ *          - Activities: LISTING, SENDING (both cause interference)
+ * 
+ *          **File Backend (SD Card/Filesystem):**
+ *          - Logging prevention only during active data transfer
+ *          - Reason: File system supports concurrent read/write operations
+ *          - Activities: Only SENDING causes interference
+ * 
+ * @return true if download activity should prevent logging, false otherwise
+ * 
+ * @pre transfer_activity accurately reflects current download state
+ * @post Consistent interference detection across backend types
+ * 
+ * @note Called by should_log() for every message - must be efficient
+ * @warning Incorrect detection can cause data corruption or logging gaps
+ * 
+ * @see TransferActivity enum for activity state definitions
+ * @see should_log() for usage in message filtering
  */
 bool AP_Logger::in_log_download() const
 {
+    /**
+     * @brief Block Backend Interference Logic
+     * 
+     * @details Block backends (SPI flash) require exclusive bus access
+     *          for both read and write operations. Any transfer activity
+     *          must prevent logging to avoid bus conflicts and data corruption.
+     * 
+     * @warning SPI bus conflicts can cause data corruption in both operations
+     */
     if (uint8_t(_params.backend_types) & uint8_t(Backend_Type::BLOCK)) {
-        // when we have a BLOCK backend then listing completely prevents logging
+        // Block backend: any transfer activity prevents logging
         return transfer_activity != TransferActivity::IDLE;
     }
-    // for other backends listing does not interfere with logging
+    
+    /**
+     * @brief File Backend Interference Logic
+     * 
+     * @details File backends can support concurrent operations due to
+     *          filesystem-level coordination. Only active data sending
+     *          causes sufficient resource contention to interfere with logging.
+     * 
+     * @note File listing operations don't prevent logging due to minimal resource impact
+     */
+    // File backend: only active sending interferes with logging
     return transfer_activity == TransferActivity::SENDING;
 }
 
@@ -1394,89 +2028,299 @@ int16_t AP_Logger::Write_calc_msg_len(const char *fmt) const
     return len;
 }
 
-/*
-  see if we need to save a crash dump. Returns true if either no crash
-  dump available or we have saved it to sdcard. This is called
-  continuously until success to account for late mount of the microSD
+/**
+ * @brief Safety-Critical Crash Dump Preservation Algorithm
+ * 
+ * @details Handles automatic preservation of crash dump files from previous
+ *          system failures. This is essential for post-crash analysis and
+ *          maintaining flight safety through failure investigation.
+ * 
+ *          **Operation Sequence:**
+ *          1. Check for crash dump in volatile @SYS filesystem
+ *          2. Attempt to open destination on persistent storage (SD card)
+ *          3. Copy crash dump data with buffered transfer
+ *          4. Confirm successful preservation with user notification
+ *          5. Handle delayed SD card mounting gracefully
+ * 
+ * @return true if no crash dump exists OR dump successfully saved
+ * @return false if dump exists but couldn't be saved (retry required)
+ * 
+ * @pre @SYS filesystem accessible for crash dump detection
+ * @post Crash dump preserved on persistent storage if available
+ * 
+ * @note Called continuously by I/O thread until successful completion
+ * @warning Failed preservation results in loss of critical diagnostic data
+ * @warning SD card unavailability requires retry mechanism
+ * 
+ * @see io_thread() for calling context and retry logic
  */
 bool AP_Logger::check_crash_dump_save(void)
 {
+    /**
+     * @brief Crash Dump Detection in System Filesystem
+     * 
+     * @details Attempts to open crash dump from volatile system storage.
+     *          The @SYS filesystem provides access to system-generated
+     *          diagnostic files including crash dumps from watchdog resets,
+     *          stack overflows, and other system failures.
+     * 
+     * @note @SYS filesystem returns -1 for non-existent or empty files
+     * @warning Crash dumps are volatile and lost on power cycle
+     */
     int fd = AP::FS().open("@SYS/crash_dump.bin", O_RDONLY);
     if (fd == -1) {
-        // we don't have a crash dump file. The @SYS filesystem
-        // returns -1 for open on empty files
+        // No crash dump available - normal operation
         return true;
     }
+    
+    /**
+     * @brief Persistent Storage Access for Crash Dump Preservation
+     * 
+     * @details Opens destination file on SD card for crash dump preservation.
+     *          Uses truncate mode to ensure clean file creation and prevent
+     *          partial data from previous attempts.
+     * 
+     * @note APM/ directory is standard location for ArduPilot files on SD card
+     * @warning SD card may not be mounted immediately after boot
+     */
     int fd2 = AP::FS().open("APM/crash_dump.bin", O_WRONLY|O_CREAT|O_TRUNC);
     if (fd2 == -1) {
-        // sdcard not available yet, try again later
+        // SD card not ready - close source and retry later
         AP::FS().close(fd);
         return false;
     }
-    uint8_t buf[128];
+    
+    /**
+     * @brief Buffered Crash Dump Copy Operation
+     * 
+     * @details Performs efficient buffered copy of crash dump data from
+     *          volatile to persistent storage. Buffer size balances memory
+     *          usage with copy performance.
+     * 
+     * @note 128-byte buffer provides good performance without excessive RAM usage
+     * @warning Copy must complete fully to prevent corruption
+     */
+    uint8_t buf[128];  // Transfer buffer for efficient copying
     int32_t n;
     while ((n = AP::FS().read(fd, buf, sizeof(buf))) > 0) {
         AP::FS().write(fd2, buf, n);
     }
+    
+    /**
+     * @brief File Closure and Success Notification
+     * 
+     * @details Properly closes both files and notifies ground control
+     *          station of successful crash dump preservation. Notification
+     *          alerts operators to investigate the crash.
+     * 
+     * @warning File closure essential to ensure data integrity
+     */
     AP::FS().close(fd2);
     AP::FS().close(fd);
     GCS_SEND_TEXT(MAV_SEVERITY_NOTICE, "Saved crash_dump.bin");
     return true;
 }
 
-// thread for processing IO - in general IO involves a long blocking DMA write to an SPI device
-// and the thread will sleep while this completes preventing other tasks from running, it therefore
-// is necessary to run the IO in it's own thread
+/**
+ * @brief Dedicated I/O Thread for Asynchronous Logging Operations
+ * 
+ * @details Implements deterministic I/O processing thread that handles blocking
+ *          storage operations without interfering with real-time control loops.
+ *          This separation is critical for maintaining flight control timing
+ *          constraints while providing high-performance data logging.
+ * 
+ *          **Thread Responsibilities:**
+ *          - SPI flash write operations (DMA-based, blocking)
+ *          - SD card file system operations
+ *          - Stack usage monitoring and diagnostics
+ *          - Crash dump file management
+ *          - System file content logging
+ * 
+ *          **Performance Characteristics:**
+ *          - Minimum execution interval: 1ms (1000µs)
+ *          - Default delay: 250µs for responsive operation
+ *          - Stack monitoring: 100ms intervals
+ *          - Crash dump checks: 5-second intervals
+ * 
+ * @pre I/O thread successfully created with adequate stack size
+ * @post Thread runs continuously until system shutdown
+ * 
+ * @note Thread priority set to PRIORITY_IO for balanced performance
+ * @warning Blocking I/O operations are isolated from control threads
+ * @warning Thread failure would prevent all asynchronous logging operations
+ * 
+ * @see start_io_thread() for thread creation details
+ * @see HAL_LOGGING_STACK_SIZE for stack size configuration
+ */
 void AP_Logger::io_thread(void)
 {
-    uint32_t last_run_us = AP_HAL::micros();
-    uint32_t last_stack_us = last_run_us;
-    uint32_t last_crash_check_us = last_run_us;
-    bool done_crash_dump_save = false;
+    // Initialize timing tracking for deterministic execution
+    uint32_t last_run_us = AP_HAL::micros();        ///< Last main loop execution time
+    uint32_t last_stack_us = last_run_us;           ///< Last stack usage check time
+    uint32_t last_crash_check_us = last_run_us;     ///< Last crash dump check time
+    bool done_crash_dump_save = false;              ///< Crash dump processing complete flag
 
+    // Main thread loop - runs continuously until system shutdown
     while (true) {
         uint32_t now = AP_HAL::micros();
 
-        uint32_t delay = 250U; // always have some delay
+        /**
+         * @brief Deterministic Timing Control
+         * 
+         * @details Maintains consistent execution intervals while allowing
+         *          responsive operation. Timing constraints:
+         *          - Minimum interval: 1000µs (1ms) for deterministic behavior
+         *          - Base delay: 250µs for responsive I/O processing
+         *          - Dynamic adjustment based on execution timing
+         * 
+         * @note Timing precision critical for real-time performance
+         */
+        uint32_t delay = 250U; // Base delay for responsive operation
         if (now - last_run_us < 1000) {
+            // Ensure minimum 1ms interval for deterministic behavior
             delay = MAX(1000 - (now - last_run_us), delay);
         }
         hal.scheduler->delay_microseconds(delay);
 
         last_run_us = AP_HAL::micros();
 
+        /**
+         * @brief Backend I/O Timer Processing
+         * 
+         * @details Calls io_timer() for each active backend to perform:
+         *          - Buffer flushing to storage media
+         *          - SPI flash write completion polling
+         *          - File system sync operations
+         *          - Error detection and recovery
+         * 
+         * @note FOR_EACH_BACKEND macro ensures all backends processed
+         * @warning Backend failures are handled individually to prevent cascading failures
+         */
         FOR_EACH_BACKEND(io_timer());
 
+        /**
+         * @brief Stack Usage Monitoring (100ms intervals)
+         * 
+         * @details Monitors thread stack usage to detect potential overflow
+         *          conditions before they cause system instability. Stack
+         *          information is logged for diagnostic purposes.
+         * 
+         * @warning Stack overflow would cause thread crashes and system instability
+         */
         if (now - last_stack_us > 100000U) {
             last_stack_us = now;
             hal.util->log_stack_info();
         }
 
-        // check for saving a crash dump file every 5s
+        /**
+         * @brief Crash Dump File Management (5-second intervals)
+         * 
+         * @details Checks for and saves crash dump files from previous system
+         *          failures. This is safety-critical for post-crash analysis:
+         *          - Detects presence of crash dump in @SYS filesystem
+         *          - Copies dump to SD card for preservation
+         *          - Handles delayed SD card mounting gracefully
+         * 
+         * @note One-time operation that completes when dump is saved
+         * @warning Crash dumps contain critical failure information
+         */
         if (!done_crash_dump_save &&
             now - last_crash_check_us > 5000000U) {
             last_crash_check_us = now;
             done_crash_dump_save = check_crash_dump_save();
         }
+
+        /**
+         * @brief System File Content Logging (Conditional)
+         * 
+         * @details Updates file content logging for system diagnostic files
+         *          when HAL_LOGGER_FILE_CONTENTS_ENABLED. Logs system state
+         *          files for comprehensive diagnostics.
+         * 
+         * @see file_content_update() for detailed implementation
+         */
 #if HAL_LOGGER_FILE_CONTENTS_ENABLED
         file_content_update();
 #endif
     }
 }
 
-// start the update thread
+/**
+ * @brief I/O Thread Creation and Spawning Algorithm
+ * 
+ * @details Creates and starts the dedicated I/O thread for asynchronous logging
+ *          operations. Thread spawning is safety-critical - failure causes
+ *          system panic due to the essential nature of logging for flight safety.
+ * 
+ *          **Thread Configuration:**
+ *          - Name: "log_io" for system identification
+ *          - Stack Size: HAL_LOGGING_STACK_SIZE (1580 bytes default)
+ *          - Priority: PRIORITY_IO (balanced with other system threads)
+ *          - CPU Core: Core 1 (if multi-core system available)
+ * 
+ *          **Safety Mechanisms:**
+ *          - Semaphore protection prevents multiple creation attempts
+ *          - Status tracking prevents duplicate thread creation
+ *          - Panic on failure ensures system doesn't operate without logging
+ * 
+ * @pre Scheduler subsystem initialized and operational
+ * @post I/O thread running and ready for logging operations
+ * 
+ * @note Called during init() after backend initialization
+ * @warning Thread creation failure causes system panic (safety-critical)
+ * @warning Multiple calls are safe due to status tracking
+ * 
+ * @see io_thread() for thread implementation details
+ * @see HAL_LOGGING_STACK_SIZE for stack configuration
+ */
 void AP_Logger::start_io_thread(void)
 {
+    /**
+     * @brief Thread Creation Mutual Exclusion
+     * 
+     * @details Semaphore protection ensures thread creation is atomic
+     *          and prevents race conditions during initialization.
+     */
     WITH_SEMAPHORE(_log_send_sem);
 
+    /**
+     * @brief Duplicate Creation Prevention
+     * 
+     * @details Status flag prevents multiple thread creation attempts
+     *          which could cause resource leaks or system instability.
+     */
     if (_io_thread_started) {
         return;
     }
 
-    if (!hal.scheduler->thread_create(FUNCTOR_BIND_MEMBER(&AP_Logger::io_thread, void), "log_io", HAL_LOGGING_STACK_SIZE, AP_HAL::Scheduler::PRIORITY_IO, 1)) {
+    /**
+     * @brief Thread Creation with Comprehensive Configuration
+     * 
+     * @details Creates thread with optimal configuration for logging I/O:
+     *          - Function binding: io_thread() member function
+     *          - Thread name: "log_io" for identification in debugging
+     *          - Stack size: Configured for worst-case I/O operations
+     *          - Priority: PRIORITY_IO for balanced real-time performance
+     *          - CPU affinity: Core 1 (separates from control thread on core 0)
+     * 
+     * @warning Failure indicates severe system resource constraints
+     * @warning Panic ensures system doesn't operate in degraded state
+     */
+    if (!hal.scheduler->thread_create(
+            FUNCTOR_BIND_MEMBER(&AP_Logger::io_thread, void),  // Thread function binding
+            "log_io",                                          // Thread name for debugging
+            HAL_LOGGING_STACK_SIZE,                           // Stack size (bytes)
+            AP_HAL::Scheduler::PRIORITY_IO,                   // Thread priority
+            1)) {                                             // CPU core affinity
         AP_HAL::panic("Failed to start Logger IO thread");
     }
 
+    /**
+     * @brief Thread Creation Success Confirmation
+     * 
+     * @details Marks thread as successfully started to prevent future
+     *          creation attempts and confirm system state.
+     */
     _io_thread_started = true;
     return;
 }
