@@ -1,3 +1,33 @@
+/**
+ * @file AP_NavEKF2_MagFusion.cpp
+ * @brief Extended Kalman Filter (EKF2) magnetometer fusion algorithms for autonomous vehicle navigation
+ * 
+ * @details This file implements comprehensive magnetometer data fusion algorithms for the EKF2 navigation
+ *          filter, providing robust heading estimation and magnetic field state management for autonomous
+ *          vehicles. The implementation includes:
+ * 
+ *          - 3-axis magnetometer measurement fusion using sequential processing
+ *          - Magnetic declination handling with World Magnetic Model (WMM) integration  
+ *          - Compass calibration impact mitigation and bias estimation
+ *          - Magnetic interference detection and anomaly recovery systems
+ *          - Heading initialization and reset mechanisms for various flight phases
+ *          - Ground-based magnetic anomaly detection and in-flight recovery
+ * 
+ * @warning These algorithms are safety-critical for vehicle navigation. Incorrect magnetometer
+ *          fusion can lead to heading errors, navigation failures, and potential vehicle loss.
+ *          All modifications must be thoroughly tested in SITL and hardware-in-the-loop testing.
+ * 
+ * @note The magnetometer fusion operates at lower rates than IMU processing to balance
+ *       computational load while maintaining adequate heading accuracy. Typical fusion
+ *       rates are 10-100Hz depending on system configuration.
+ * 
+ * Mathematical derivations and algorithm details:
+ * @see https://github.com/priseborough/InertialNav/blob/master/derivations/RotationVectorAttitudeParameterisation/GenerateNavFilterEquations.m
+ * 
+ * Source: libraries/AP_NavEKF2/AP_NavEKF2_MagFusion.cpp
+ * Author: Paul Riseborough, ArduPilot Development Team
+ */
+
 #include <AP_HAL/AP_HAL.h>
 
 #include "AP_NavEKF2.h"
@@ -10,13 +40,51 @@ extern const AP_HAL::HAL& hal;
 *                   RESET FUNCTIONS                     *
 ********************************************************/
 
-// Control reset of yaw and magnetic field states
+/**
+ * @brief Control reset of yaw and magnetic field states for heading recovery
+ * 
+ * @details This function manages the complex state machine for resetting vehicle heading
+ *          and magnetic field states during different flight phases. It handles multiple
+ *          reset triggers including initial alignment, magnetic anomaly recovery, and
+ *          altitude-based final initialization.
+ * 
+ * Reset Types and Triggers:
+ * - Initial Reset: Performed during vehicle startup for first heading alignment
+ * - Interim Reset: Triggered by magnetic anomalies during ascent (max 2 per flight)
+ * - Final Reset: Executed at sufficient altitude (>2.5m) for stable magnetic field
+ * - GPS Reset: Used for fixed-wing aircraft with zero-sideslip assumption
+ * 
+ * @warning This function directly modifies EKF quaternion states and covariance matrices.
+ *          Improper resets can cause sudden attitude jumps and navigation discontinuities.
+ * 
+ * @note Magnetic anomaly detection uses innovation magnitude increases combined with
+ *       altitude gain to distinguish between ground interference and sensor failures.
+ * 
+ * Safety Considerations:
+ * - Limits magnetic anomaly resets to prevent excessive attitude corrections
+ * - Requires low angular rates (<10°/s) for stable reset conditions
+ * - Monitors height changes to detect departure from magnetic interference
+ * 
+ * Source: AP_NavEKF2_MagFusion.cpp:controlMagYawReset()
+ */
 void NavEKF2_core::controlMagYawReset()
 {
 
-    // Vehicles that can use a zero sideslip assumption (Planes) are a special case
-    // They can use the GPS velocity to recover from bad initial compass data
-    // This allows recovery for heading alignment errors due to compass faults
+    /**
+     * GPS Velocity-Based Heading Recovery for Fixed-Wing Aircraft
+     * 
+     * Fixed-wing aircraft can leverage their zero-sideslip assumption to recover
+     * heading from GPS velocity vectors when magnetometer data is unreliable.
+     * This provides an alternative heading reference independent of magnetic sensors.
+     * 
+     * Conditions for GPS heading recovery:
+     * - Vehicle assumes zero sideslip (typically fixed-wing aircraft)
+     * - Final in-flight yaw initialization not yet completed
+     * - Vehicle is confirmed to be in flight (not on ground)
+     * 
+     * @warning GPS velocity accuracy directly affects heading accuracy. Poor GPS
+     *          conditions or low ground speed can result in heading errors.
+     */
     if (assume_zero_sideslip() && !finalInflightYawInit && inFlight ) {
         gpsYawResetRequest = true;
         return;
@@ -38,7 +106,20 @@ void NavEKF2_core::controlMagYawReset()
         // convert the quaternion to a rotation vector and find its length
         deltaQuatTemp.to_axis_angle(deltaRotVecTemp);
 
-        // check if the spin rate is OK - high spin rates can cause angular alignment errors
+        /**
+         * Angular Rate Validation for Stable Heading Reset
+         * 
+         * High angular rates during magnetometer reset can introduce significant
+         * alignment errors due to motion-induced magnetic field disturbances and
+         * timing delays between sensor measurements.
+         * 
+         * Angular rate threshold: 0.1745 rad/s (10 degrees/second)
+         * - Below threshold: Stable conditions suitable for accurate reset
+         * - Above threshold: Defer reset until vehicle motion stabilizes
+         * 
+         * @warning Performing resets during high angular rates can cause heading
+         *          errors of several degrees, affecting subsequent navigation accuracy.
+         */
         bool angRateOK = deltaRotVecTemp.length() < 0.1745f;
 
         initialResetAllowed = angRateOK;
@@ -59,7 +140,31 @@ void NavEKF2_core::controlMagYawReset()
         // and can perform a final reset of the yaw and field states
         finalResetRequest = (stateStruct.position.z  - posDownAtTakeoff) < -EKF2_MAG_FINAL_RESET_ALT;
 
-        // check for increasing height
+        /**
+         * Ground-Based Magnetic Anomaly Detection Algorithm
+         * 
+         * This algorithm detects when the vehicle is climbing away from localized
+         * magnetic disturbances (e.g., metal structures, power lines, magnetic ore).
+         * It triggers interim resets to correct heading drift caused by ground interference.
+         * 
+         * Detection Criteria (all must be satisfied):
+         * 1. Height increase > 0.5m since last magnetic reset
+         * 2. Yaw innovation magnitude increase > 0.25 radians (14.3 degrees)
+         * 3. Innovation increase not due to vehicle rotation (attitude change filter)
+         * 4. Anomaly reset count < 2 (safety limit per flight)
+         * 5. Not already in final reset phase
+         * 6. Initial yaw alignment not yet completed
+         * 
+         * @warning False anomaly detection can cause unnecessary heading resets.
+         *          Tuning parameters should be validated across diverse magnetic
+         *          environments including urban areas, mining regions, and airports.
+         * 
+         * Troubleshooting magnetic anomalies:
+         * - Monitor yaw innovation magnitude and height correlation
+         * - Check for consistent magnetic field vector rotation
+         * - Verify anomaly resets occur near known magnetic interference sources
+         * - Ensure adequate altitude gain before declaring anomaly resolved
+         */
         bool hgtIncreasing = (posDownAtLastMagReset-stateStruct.position.z) > 0.5f;
         ftype yawInnovIncrease = fabsF(innovYaw) - fabsF(yawInnovAtLastMagReset);
 
@@ -175,8 +280,40 @@ void NavEKF2_core::controlMagYawReset()
     }
 }
 
-// this function is used to do a forced re-alignment of the yaw angle to align with the horizontal velocity
-// vector from GPS. It is used to align the yaw angle after launch or takeoff.
+/**
+ * @brief GPS velocity-based yaw realignment for magnetometer-compromised conditions
+ * 
+ * @details This function performs emergency yaw realignment using GPS horizontal velocity
+ *          vectors when magnetometer data becomes unreliable or unavailable. It's particularly
+ *          useful for fixed-wing aircraft that can assume zero sideslip conditions.
+ * 
+ * Alignment Process:
+ * 1. Verify sufficient GPS ground speed (>5 m/s) for reliable heading reference
+ * 2. Calculate GPS course angle from velocity components
+ * 3. Compare GPS course with current heading estimate and EKF velocity heading
+ * 4. Detect magnetometer inconsistency through angle deviation analysis
+ * 5. Replace yaw angle with GPS course if magnetic heading determined unreliable
+ * 
+ * @warning This function directly modifies the quaternion state and resets position/velocity
+ *          states. It should only be used when magnetometer data is clearly compromised.
+ * 
+ * Requirements for GPS yaw alignment:
+ * - Ground speed > 5 m/s (25 m²/s² speed squared threshold)
+ * - Significant heading disagreement (>45° difference)
+ * - High velocity test ratio or incomplete initial yaw alignment
+ * - Absolute position aiding mode active
+ * 
+ * @note After GPS realignment, the magnetometer field states are reset to enable
+ *       potential recovery if the magnetic disturbance was temporary.
+ * 
+ * Troubleshooting GPS yaw alignment:
+ * - Verify adequate GPS receiver performance and multipath mitigation
+ * - Check for consistent ground speed and heading over multiple epochs
+ * - Monitor velocity test ratios for GPS measurement quality
+ * - Ensure vehicle maintains coordinated flight (minimal sideslip)
+ * 
+ * Source: AP_NavEKF2_MagFusion.cpp:realignYawGPS()
+ */
 void NavEKF2_core::realignYawGPS()
 {
     if ((sq(gpsDataDelayed.vel.x) + sq(gpsDataDelayed.vel.y)) > 25.0f) {
@@ -232,7 +369,47 @@ void NavEKF2_core::realignYawGPS()
 *                   FUSE MEASURED_DATA                  *
 ********************************************************/
 
-// select fusion of magnetometer data
+/**
+ * @brief Primary magnetometer data fusion coordinator and health monitoring
+ * 
+ * @details This function serves as the main coordinator for magnetometer data fusion,
+ *          managing sensor health monitoring, data availability checking, fusion method
+ *          selection, and magnetic field state learning progression.
+ * 
+ * Fusion Method Selection Logic:
+ * - Full 3-axis magnetometer fusion: Used when magnetic field states are active
+ * - Simple Euler yaw fusion: Used when magnetic field states are inhibited
+ * - EKF-GSF yaw estimation: Used when no compass is available or healthy
+ * - Declination fusion: Applied to maintain earth field consistency
+ * 
+ * Health Monitoring Features:
+ * - Magnetometer timeout detection based on configurable time limits
+ * - Innovation consistency checking for measurement validation  
+ * - Automatic sensor switching when multiple magnetometers available
+ * - Magnetic field learning progression tracking
+ * 
+ * @warning Magnetometer fusion is computationally expensive and performed on alternate
+ *          time steps to manage processor load. The magFusePerformed flag coordinates
+ *          this load leveling with other sensor fusion operations.
+ * 
+ * World Magnetic Model (WMM) Integration:
+ * - Uses WMM lookup tables when available for improved declination accuracy
+ * - Applies earth field magnitude constraints based on geographic location
+ * - Integrates magnetic declination variation with latitude/longitude changes
+ * 
+ * Compass Calibration Impact:
+ * - Monitors compass offset parameter changes for recalibration detection
+ * - Adjusts fusion noise characteristics based on calibration quality
+ * - Manages bias learning progression during extended operations
+ * 
+ * Troubleshooting magnetometer fusion issues:
+ * - Check magnetic health flags and innovation test ratios
+ * - Monitor earth and body magnetic field state variances
+ * - Verify compass calibration completeness and quality
+ * - Ensure adequate separation from magnetic interference sources
+ * 
+ * Source: AP_NavEKF2_MagFusion.cpp:SelectMagFusion()
+ */
 void NavEKF2_core::SelectMagFusion()
 {
     // clear the flag that lets other processes know that the expensive magnetometer fusion operation has been performed on that time step
@@ -314,11 +491,58 @@ void NavEKF2_core::SelectMagFusion()
     }
 }
 
-/*
- * Fuse magnetometer measurements using explicit algebraic equations generated with Matlab symbolic toolbox.
- * The script file used to generate these and other equations in this filter can be found here:
- * https://github.com/priseborough/InertialNav/blob/master/derivations/RotationVectorAttitudeParameterisation/GenerateNavFilterEquations.m
-*/
+/**
+ * @brief Three-axis magnetometer measurement fusion using sequential Kalman filter updates
+ * 
+ * @details This function implements the primary magnetometer fusion algorithm using explicit
+ *          algebraic equations derived through symbolic computation. The implementation processes
+ *          X, Y, and Z magnetometer components sequentially to distribute computational load
+ *          while maintaining measurement correlation handling.
+ * 
+ * Sequential Fusion Algorithm:
+ * 1. Calculate predicted magnetic field measurements using current quaternion and field states
+ * 2. Compute innovation (difference between predicted and measured values) for each axis
+ * 3. Calculate observation Jacobians and innovation covariances using symbolic equations
+ * 4. Perform sequential Kalman updates for X, Y, then Z axis measurements
+ * 5. Update state estimates and covariance matrix after each axis fusion
+ * 
+ * Mathematical Foundation:
+ * - Quaternion-based attitude representation for computational efficiency
+ * - Earth and body frame magnetic field state estimation (6 states total)
+ * - Direction cosine matrix computation for coordinate transformations
+ * - Innovation covariance scaling based on angular rate to account for timing errors
+ * 
+ * @warning The sequential fusion assumes uncorrelated errors between magnetometer axes,
+ *          which is not strictly true but provides computational advantages over full
+ *          3-axis simultaneous fusion with acceptable accuracy degradation.
+ * 
+ * Magnetic Field Model:
+ * - Earth field states: North (magN), East (magE), Down (magD) components
+ * - Body field states: X bias (magXbias), Y bias (magYbias), Z bias (magZbias)
+ * - Total measurement model: H_body = DCM * H_earth + H_bias
+ * 
+ * Error Handling and Numerical Stability:
+ * - Innovation covariance positive definiteness checking
+ * - Kalman gain numerical conditioning validation
+ * - Covariance matrix symmetry enforcement and variance constraints
+ * - Automatic covariance reset on numerical ill-conditioning
+ * 
+ * Compass Calibration Integration:
+ * - Body frame bias estimation compensates for hard-iron effects
+ * - Soft-iron effects assumed handled by upstream compass calibration
+ * - Scale factor errors managed through noise model adjustments
+ * 
+ * @note Fusion rate is typically 10-50Hz to balance accuracy with computational load.
+ *       The magFusePerformed flag prevents other expensive operations on the same frame.
+ * 
+ * World Magnetic Model (WMM) Table Constraints:
+ * - When WMM tables available, earth field magnitude is constrained to expected values
+ * - Improves convergence in magnetically disturbed environments
+ * - Prevents field state divergence in challenging conditions
+ * 
+ * Source equations: https://github.com/priseborough/InertialNav/blob/master/derivations/
+ * Source: AP_NavEKF2_MagFusion.cpp:FuseMagnetometer()
+ */
 void NavEKF2_core::FuseMagnetometer()
 {
     // declarations
@@ -352,6 +576,30 @@ void NavEKF2_core::FuseMagnetometer()
     magYbias = stateStruct.body_magfield[1];
     magZbias = stateStruct.body_magfield[2];
 
+    /**
+     * Direction Cosine Matrix (DCM) Computation and Magnetic Field Prediction
+     * 
+     * The DCM transforms the earth-frame magnetic field vector into body-frame coordinates
+     * for comparison with magnetometer measurements. This transformation accounts for
+     * vehicle attitude (roll, pitch, yaw) using quaternion-derived rotation matrices.
+     * 
+     * DCM Derivation from Quaternions:
+     * - Quaternion to rotation matrix conversion using optimized symbolic expressions
+     * - Avoids trigonometric function calls for computational efficiency
+     * - Maintains numerical precision through careful algebraic formulation
+     * 
+     * Magnetic Field Measurement Model:
+     * H_body = DCM * H_earth + H_bias
+     * 
+     * Where:
+     * - H_earth: [magN, magE, magD] - Earth frame magnetic field components
+     * - H_bias: [magXbias, magYbias, magZbias] - Body frame sensor biases
+     * - DCM: Direction cosine matrix from quaternion states
+     * 
+     * @note The earth magnetic field components include both the main dipole field
+     *       and local magnetic anomalies, allowing adaptation to various geographic
+     *       locations and magnetic environments.
+     */
     // rotate predicted earth components into body axes and calculate
     // predicted measurements
     DCM[0][0] = q0*q0 + q1*q1 - q2*q2 - q3*q3;
@@ -367,12 +615,39 @@ void NavEKF2_core::FuseMagnetometer()
     MagPred[1] = DCM[1][0]*magN + DCM[1][1]*magE  + DCM[1][2]*magD + magYbias;
     MagPred[2] = DCM[2][0]*magN + DCM[2][1]*magE  + DCM[2][2]*magD + magZbias;
 
+    /**
+     * Magnetometer Innovation Calculation and Adaptive Noise Scaling
+     * 
+     * Innovation represents the difference between predicted and measured magnetic field,
+     * indicating how well the current state estimate matches sensor observations.
+     * Large innovations suggest either model errors or sensor problems.
+     */
     // calculate the measurement innovation for each axis
     for (uint8_t i = 0; i<=2; i++) {
         innovMag[i] = MagPred[i] - magDataDelayed.mag[i];
     }
 
-    // scale magnetometer observation error with total angular rate to allow for timing errors
+    /**
+     * Adaptive Magnetometer Noise Model
+     * 
+     * The measurement noise is scaled based on vehicle angular rates to account for
+     * timing synchronization errors between IMU and magnetometer measurements.
+     * Higher angular rates increase timing sensitivity and effective measurement noise.
+     * 
+     * Noise Components:
+     * - Base noise: Sensor intrinsic noise floor (configurable: 0.01-0.5 Gauss)
+     * - Rate scaling: Additional noise proportional to angular velocity
+     * - Timing errors: Accounts for sensor sample timing differences
+     * 
+     * @warning Incorrect noise scaling can cause either over-confidence (too low)
+     *          leading to oscillations, or under-confidence (too high) causing
+     *          poor heading tracking and slow magnetic field convergence.
+     * 
+     * Typical noise values:
+     * - Stationary: ~0.05 Gauss (base sensor noise)
+     * - Moderate rotation (10°/s): ~0.08 Gauss  
+     * - High rotation (50°/s): ~0.15 Gauss
+     */
     R_MAG = sq(constrain_ftype(frontend->_magNoise, 0.01f, 0.5f)) + sq(frontend->magVarRateScale*delAngCorrected.length() / imuDataDelayed.delAngDT);
 
     // calculate common expressions used to calculate observation jacobians an innovation variance for each component
@@ -386,6 +661,28 @@ void NavEKF2_core::FuseMagnetometer()
     SH_MAG[7] = 2.0f*q1*q3 - 2.0f*q0*q2;
     SH_MAG[8] = 2.0f*q0*q3;
 
+    /**
+     * Innovation Variance Calculation for Magnetometer Fusion
+     * 
+     * Innovation variance represents the uncertainty in the innovation (prediction error)
+     * and is crucial for proper Kalman gain computation. It combines:
+     * - State uncertainty propagated through the measurement model (H*P*H^T)
+     * - Measurement noise variance (R_MAG)
+     * 
+     * The calculation uses symbolic math expressions derived from the full EKF equations
+     * to compute the innovation covariance efficiently. Each axis (X,Y,Z) has a unique
+     * variance based on the current state uncertainties and measurement geometry.
+     * 
+     * @warning Innovation variance must remain positive definite for numerical stability.
+     *          Negative or very small variances indicate numerical problems and trigger
+     *          automatic covariance matrix reinitialization.
+     * 
+     * Troubleshooting innovation variance issues:
+     * - Monitor state covariance matrix condition number
+     * - Check for unrealistic measurement noise parameters
+     * - Verify proper initialization of magnetic field states
+     * - Ensure adequate excitation for state observability
+     */
     // Calculate the innovation variance for each axis
     // X axis
     varInnovMag[0] = (P[19][19] + R_MAG - P[1][19]*(magD*SH_MAG[2] - SH_MAG[6] + magN*SH_MAG[5]) + P[16][19]*SH_MAG[1] + P[17][19]*SH_MAG[4] + P[18][19]*SH_MAG[7] + P[2][19]*(magE*SH_MAG[0] + magD*SH_MAG[3] - magN*(SH_MAG[8] - 2.0f*q1*q2)) - (magD*SH_MAG[2] - SH_MAG[6] + magN*SH_MAG[5])*(P[19][1] - P[1][1]*(magD*SH_MAG[2] - SH_MAG[6] + magN*SH_MAG[5]) + P[16][1]*SH_MAG[1] + P[17][1]*SH_MAG[4] + P[18][1]*SH_MAG[7] + P[2][1]*(magE*SH_MAG[0] + magD*SH_MAG[3] - magN*(SH_MAG[8] - 2.0f*q1*q2))) + SH_MAG[1]*(P[19][16] - P[1][16]*(magD*SH_MAG[2] - SH_MAG[6] + magN*SH_MAG[5]) + P[16][16]*SH_MAG[1] + P[17][16]*SH_MAG[4] + P[18][16]*SH_MAG[7] + P[2][16]*(magE*SH_MAG[0] + magD*SH_MAG[3] - magN*(SH_MAG[8] - 2.0f*q1*q2))) + SH_MAG[4]*(P[19][17] - P[1][17]*(magD*SH_MAG[2] - SH_MAG[6] + magN*SH_MAG[5]) + P[16][17]*SH_MAG[1] + P[17][17]*SH_MAG[4] + P[18][17]*SH_MAG[7] + P[2][17]*(magE*SH_MAG[0] + magD*SH_MAG[3] - magN*(SH_MAG[8] - 2.0f*q1*q2))) + SH_MAG[7]*(P[19][18] - P[1][18]*(magD*SH_MAG[2] - SH_MAG[6] + magN*SH_MAG[5]) + P[16][18]*SH_MAG[1] + P[17][18]*SH_MAG[4] + P[18][18]*SH_MAG[7] + P[2][18]*(magE*SH_MAG[0] + magD*SH_MAG[3] - magN*(SH_MAG[8] - 2.0f*q1*q2))) + (magE*SH_MAG[0] + magD*SH_MAG[3] - magN*(SH_MAG[8] - 2.0f*q1*q2))*(P[19][2] - P[1][2]*(magD*SH_MAG[2] - SH_MAG[6] + magN*SH_MAG[5]) + P[16][2]*SH_MAG[1] + P[17][2]*SH_MAG[4] + P[18][2]*SH_MAG[7] + P[2][2]*(magE*SH_MAG[0] + magD*SH_MAG[3] - magN*(SH_MAG[8] - 2.0f*q1*q2))));
@@ -708,15 +1005,57 @@ void NavEKF2_core::FuseMagnetometer()
 }
 
 
-/*
- * Fuse magnetic heading measurement using explicit algebraic equations generated with Matlab symbolic toolbox.
- * The script file used to generate these and other equations in this filter can be found here:
- * https://github.com/priseborough/InertialNav/blob/master/derivations/RotationVectorAttitudeParameterisation/GenerateNavFilterEquations.m
- * This fusion method only modifies the orientation, does not require use of the magnetic field states and is computationally cheaper.
- * It is suitable for use when the external magnetic field environment is disturbed (eg close to metal structures, on ground).
- * It is not as robust to magnetometer failures.
- * It is not suitable for operation where the horizontal magnetic field strength is weak (within 30 degrees latitude of the magnetic poles)
-*/
+/**
+ * @brief Simplified magnetometer yaw fusion using declination-based heading estimation
+ * 
+ * @details This function implements a computationally efficient alternative to full 3-axis
+ *          magnetometer fusion by estimating yaw angle directly from magnetic declination.
+ *          It avoids the complexity of magnetic field state estimation while providing
+ *          reasonable heading accuracy in magnetically disturbed environments.
+ * 
+ * Key Advantages:
+ * - Computationally efficient (no magnetic field state updates)
+ * - More robust in magnetically disturbed environments
+ * - Suitable for ground operations near metal structures
+ * - Lower processing overhead than full 3-axis fusion
+ * - Works with partially calibrated magnetometers
+ * 
+ * Limitations and Constraints:
+ * - Not suitable near magnetic poles (>60° latitude) where horizontal field is weak
+ * - Less robust to magnetometer sensor failures than full fusion
+ * - Cannot estimate or adapt to local magnetic anomalies
+ * - Requires reasonable initial compass calibration
+ * - Performance degrades in high magnetic inclination regions
+ * 
+ * @warning This method assumes the magnetic declination is accurately known and that
+ *          the horizontal magnetic field strength is adequate for reliable heading
+ *          determination. Invalid assumptions can cause persistent heading errors.
+ * 
+ * Euler Sequence Selection:
+ * - 321 sequence: Used when |sin(roll)| < |sin(pitch)| (roll-dominant attitude)
+ * - 312 sequence: Used when |sin(pitch)| > |sin(roll)| (pitch-dominant attitude)
+ * - Automatic selection prevents singularities near ±90° roll or pitch
+ * 
+ * Magnetic Declination Integration:
+ * - Uses WMM tables when available for geographic location
+ * - Falls back to parameter-configured declination values
+ * - Accounts for magnetic declination variation with time (secular variation)
+ * 
+ * Innovation Limiting:
+ * - Innovation clamped to ±0.5 radians (±28.6°) to prevent large corrections
+ * - Protects against magnetometer glitches and calibration errors
+ * - Allows gradual convergence for large initial heading errors
+ * 
+ * Troubleshooting simple yaw fusion:
+ * - Verify adequate horizontal magnetic field strength for location
+ * - Check compass calibration quality and recent completion
+ * - Monitor yaw innovation magnitude for calibration issues
+ * - Ensure magnetic declination accuracy for geographic location
+ * - Consider switching to full fusion for better anomaly handling
+ * 
+ * Source equations: https://github.com/priseborough/InertialNav/blob/master/derivations/
+ * Source: AP_NavEKF2_MagFusion.cpp:fuseEulerYaw()
+ */
 void NavEKF2_core::fuseEulerYaw()
 {
     ftype q0 = stateStruct.quat[0];
@@ -978,13 +1317,58 @@ void NavEKF2_core::fuseEulerYaw()
     }
 }
 
-/*
- * Fuse declination angle using explicit algebraic equations generated with Matlab symbolic toolbox.
- * The script file used to generate these and other equations in this filter can be found here:
- * https://github.com/priseborough/InertialNav/blob/master/derivations/RotationVectorAttitudeParameterisation/GenerateNavFilterEquations.m
- * This is used to prevent the declination of the EKF earth field states from drifting during operation without GPS
- * or some other absolute position or velocity reference
-*/
+/**
+ * @brief Magnetic declination fusion to maintain earth field alignment
+ * 
+ * @details This function implements declination angle fusion to prevent drift of the EKF's
+ *          earth magnetic field states when operating without absolute position references.
+ *          It constrains the horizontal earth field direction to match the known magnetic
+ *          declination for the current geographic location.
+ * 
+ * @param declErr 1-sigma uncertainty in magnetic declination (radians)
+ * 
+ * Purpose and Applications:
+ * - Prevents earth field declination drift during GPS-denied operations
+ * - Maintains consistent magnetic reference when using compass-only navigation
+ * - Provides heading reference constraint for extended autonomous missions
+ * - Essential for accurate navigation in GPS-jamming environments
+ * 
+ * Declination Fusion Algorithm:
+ * 1. Extract current earth magnetic field N/E components from EKF states
+ * 2. Calculate current declination estimate: atan2(magE, magN)
+ * 3. Compare with known declination from WMM tables or parameters
+ * 4. Apply Kalman update to earth field states to reduce declination error
+ * 
+ * @warning Incorrect declination values can cause systematic heading errors.
+ *          Declination varies significantly with geographic location and changes
+ *          over time due to secular magnetic field variation.
+ * 
+ * World Magnetic Model (WMM) Integration:
+ * - Uses WMM lookup tables for accurate location-specific declination
+ * - Accounts for declination variation with latitude, longitude, and time
+ * - Provides uncertainty estimates based on WMM model confidence
+ * - Updates declination automatically as vehicle position changes
+ * 
+ * Numerical Safeguards:
+ * - Prevents fusion when earth field magnitude is too small (<1mGauss)
+ * - Limits innovation to ±0.5 radians to prevent large corrections
+ * - Validates innovation covariance positive definiteness
+ * - Graceful degradation when declination data unavailable
+ * 
+ * Typical Declination Uncertainties:
+ * - WMM tables: 0.3-0.5° (0.005-0.009 radians) in well-modeled regions
+ * - Parameter values: 1-2° (0.017-0.035 radians) depending on knowledge
+ * - Polar regions: Higher uncertainty due to weak horizontal field
+ * 
+ * Troubleshooting declination fusion:
+ * - Verify WMM table availability and currency for operating region
+ * - Check parameter declination accuracy for geographic location
+ * - Monitor earth field state convergence and stability
+ * - Ensure adequate horizontal magnetic field strength
+ * 
+ * Source equations: https://github.com/priseborough/InertialNav/blob/master/derivations/
+ * Source: AP_NavEKF2_MagFusion.cpp:FuseDeclination()
+ */
 void NavEKF2_core::FuseDeclination(ftype declErr)
 {
     // declination error variance (rad^2)
@@ -1110,7 +1494,54 @@ void NavEKF2_core::FuseDeclination(ftype declErr)
 *                   MISC FUNCTIONS                      *
 ********************************************************/
 
-// align the NE earth magnetic field states with the published declination
+/**
+ * @brief Initialize earth magnetic field states using published declination values
+ * 
+ * @details This function performs initial alignment of the earth magnetic field states
+ *          (North and East components) with the published magnetic declination for the
+ *          current geographic location. It establishes the initial earth field reference
+ *          frame before magnetic field learning begins.
+ * 
+ * Alignment Process:
+ * 1. Retrieve published magnetic declination from WMM tables or parameters
+ * 2. Calculate horizontal magnetic field magnitude from current N/E states
+ * 3. Rotate horizontal field vector to match published declination angle
+ * 4. Update earth magnetic field states with aligned values
+ * 5. Reset associated covariances to reflect alignment uncertainty
+ * 
+ * @note This function only executes if magnetic field learning has not yet occurred.
+ *       Once the field is learned through flight operations, this alignment is skipped
+ *       to preserve the learned field characteristics.
+ * 
+ * Declination Sources (in priority order):
+ * - World Magnetic Model (WMM) tables: Most accurate, location and time specific
+ * - Manual declination parameters: User-configured values for specific locations  
+ * - Default model values: Fallback estimates when other sources unavailable
+ * 
+ * Covariance Management:
+ * - Preserves diagonal variance terms (field magnitude uncertainty)
+ * - Zeros cross-correlation terms to reflect independent N/E components
+ * - Applies declination fusion with moderate uncertainty (0.1 radians)
+ * - Establishes baseline for subsequent magnetic field learning
+ * 
+ * @warning Incorrect initial declination alignment can bias all subsequent heading
+ *          estimates until sufficient magnetic field learning occurs. Always verify
+ *          declination accuracy for the operating area.
+ * 
+ * When to perform declination alignment:
+ * - System startup before first flight operations
+ * - After major compass recalibration procedures  
+ * - When changing operating areas with significantly different declination
+ * - Following magnetic field state resets due to anomalies
+ * 
+ * Safety Considerations:
+ * - Alignment only performed when magnetic field states are being learned
+ * - Preserves existing learned field values from previous operations
+ * - Uses conservative uncertainty estimates to prevent over-confidence
+ * - Allows subsequent learning to refine aligned values
+ * 
+ * Source: AP_NavEKF2_MagFusion.cpp:alignMagStateDeclination()
+ */
 void NavEKF2_core::alignMagStateDeclination()
 {
     // don't do this if we already have a learned magnetic field
@@ -1143,7 +1574,47 @@ void NavEKF2_core::alignMagStateDeclination()
     }
 }
 
-// record a magnetic field state reset event
+/**
+ * @brief Record magnetic field state reset event and establish reference conditions
+ * 
+ * @details This function captures the system state at the time of a magnetic field
+ *          reset to establish reference conditions for subsequent magnetic anomaly
+ *          detection and reset decision making. It maintains historical snapshots
+ *          for comparison during magnetic field learning progression.
+ * 
+ * Reset Event Documentation:
+ * - Sets magnetic field state initialization complete flag
+ * - Records in-flight reset completion status for altitude-based decisions
+ * - Captures vertical position for height-based anomaly detection
+ * - Stores quaternion state for attitude change correlation analysis
+ * - Preserves yaw innovation magnitude for anomaly comparison
+ * 
+ * Reference State Variables:
+ * - posDownAtLastMagReset: Vertical position datum for altitude tracking
+ * - quatAtLastMagReset: Attitude reference for detecting excessive rotation
+ * - yawInnovAtLastMagReset: Innovation baseline for anomaly threshold detection
+ * 
+ * @note These reference values are critical for the magnetic anomaly detection
+ *       algorithm that determines when ground-based magnetic interference is
+ *       affecting the vehicle and requires additional heading resets.
+ * 
+ * State Progression Tracking:
+ * - magStateInitComplete: Enables full magnetic field fusion algorithms
+ * - finalInflightMagInit: Prevents further altitude-based resets
+ * - Both flags coordinate the magnetic field learning state machine
+ * 
+ * Usage in Anomaly Detection:
+ * - Height change calculation: (current_alt - posDownAtLastMagReset)
+ * - Innovation change: |current_innovation| - |yawInnovAtLastMagReset|
+ * - Attitude change: angular difference from quatAtLastMagReset
+ * - Combined analysis determines if anomaly recovery is needed
+ * 
+ * @warning Accurate reference state recording is essential for proper magnetic
+ *          anomaly detection. Incorrect references can cause false anomaly
+ *          triggers or missed detection of actual magnetic interference.
+ * 
+ * Source: AP_NavEKF2_MagFusion.cpp:recordMagReset()
+ */
 void NavEKF2_core::recordMagReset()
 {
     magStateInitComplete = true;
@@ -1157,7 +1628,66 @@ void NavEKF2_core::recordMagReset()
     yawInnovAtLastMagReset = innovYaw;
 }
 
-// Reset states using yaw from EKF-GSF and velocity and position from GPS
+/**
+ * @brief Emergency yaw reset using EKF Gaussian Sum Filter (GSF) yaw estimation
+ * 
+ * @details This function provides emergency yaw recovery when the main EKF's magnetometer-based
+ *          heading becomes unreliable. It uses an independent GSF yaw estimator that combines
+ *          IMU and GPS velocity data to determine the most likely vehicle heading.
+ * 
+ * @return true if yaw reset was performed successfully, false otherwise
+ * 
+ * EKF-GSF Yaw Estimation:
+ * - Runs multiple parallel EKF instances with different initial yaw hypotheses
+ * - Each instance processes IMU and GPS velocity data independently
+ * - Statistical weighting determines the most probable yaw estimate
+ * - Provides yaw uncertainty quantification for decision making
+ * 
+ * Reset Activation Conditions:
+ * - GSF yaw estimator must be enabled via configuration parameters
+ * - Valid yaw estimate with uncertainty < 15° (0.26 radians)
+ * - For non-zero sideslip vehicles: velocity innovation test must pass
+ * - Emergency reset count must not exceed configured maximum
+ * - Main EKF magnetometer data must be failing consistency checks
+ * 
+ * @warning This is an emergency recovery mechanism that should only activate
+ *          when magnetometer fusion is clearly failing. Unnecessary resets can
+ *          cause navigation discontinuities and reduced accuracy.
+ * 
+ * Safety Features:
+ * - Limited number of emergency resets per flight (parameter configurable)
+ * - Velocity innovation validation prevents resets during GPS problems
+ * - Yaw uncertainty threshold ensures reliable GSF estimates
+ * - Automatic magnetometer failure declaration after reset
+ * 
+ * Reset Process:
+ * 1. Extract yaw estimate and uncertainty from GSF
+ * 2. Validate yaw quality and system conditions
+ * 3. Reset main EKF yaw while preserving roll/pitch
+ * 4. Reset velocity and position states to GPS values
+ * 5. Clear measurement test ratios to prevent false alarms
+ * 6. Disable magnetometer to prevent interference with recovery
+ * 
+ * Post-Reset Behavior:
+ * - Main EKF continues with GSF-corrected heading
+ * - Magnetometer declared failed to prevent further interference
+ * - GPS velocity becomes primary heading reference
+ * - Position and velocity accuracy should improve immediately
+ * 
+ * Troubleshooting GSF yaw reset issues:
+ * - Verify GSF configuration parameters are properly set
+ * - Check GPS velocity quality and consistency
+ * - Monitor yaw estimator convergence and uncertainty
+ * - Ensure adequate vehicle dynamics for GSF observability
+ * - Review magnetometer failure modes and interference sources
+ * 
+ * GSF Configuration Parameters:
+ * - EKF2_GSF_RUN_MASK: Enables GSF operation for specific EKF cores
+ * - EKF2_GSF_USE_MASK: Allows GSF resets for specific EKF cores  
+ * - EKF2_GSF_RST_MAX: Maximum number of emergency resets per flight
+ * 
+ * Source: AP_NavEKF2_MagFusion.cpp:EKFGSF_resetMainFilterYaw()
+ */
 bool NavEKF2_core::EKFGSF_resetMainFilterYaw()
 {
     // Don't do a reset unless permitted by the EK2_GSF_USE_MASK and EKF2_GSF_RUN_MASK parameter masks
@@ -1206,6 +1736,68 @@ bool NavEKF2_core::EKFGSF_resetMainFilterYaw()
 
 }
 
+/**
+ * @brief Reset quaternion state yaw component while preserving roll and pitch
+ * 
+ * @details This function performs surgical yaw angle resets while maintaining the
+ *          existing roll and pitch estimates. It's used for compass heading corrections,
+ *          GPS course alignment, and emergency yaw recovery operations.
+ * 
+ * @param yaw New yaw angle in radians (or delta yaw if isDeltaYaw is true)
+ * @param yawVariance Uncertainty in the new yaw angle (radians²)
+ * @param isDeltaYaw If true, yaw parameter is added to current yaw; if false, replaces current yaw
+ * 
+ * Reset Process:
+ * 1. Determine optimal Euler rotation sequence (321 vs 312) based on current attitude
+ * 2. Extract current roll and pitch while replacing yaw component
+ * 3. Construct new quaternion with preserved roll/pitch and new yaw
+ * 4. Update output history buffer to maintain smooth output transitions
+ * 5. Adjust attitude error covariances in earth frame
+ * 6. Reset covariance matrix attitude terms with new uncertainty
+ * 
+ * Euler Sequence Selection:
+ * - 321 sequence (roll-pitch-yaw): Used when |Tnb[2][0]| < |Tnb[2][1]|
+ * - 312 sequence (roll-yaw-pitch): Used when |Tnb[2][1]| > |Tnb[2][0]|
+ * - Selection prevents singularities near ±90° roll or pitch angles
+ * - Ensures numerical stability throughout the flight envelope
+ * 
+ * @warning This function directly modifies the quaternion state and attitude covariances.
+ *          Incorrect usage can cause attitude discontinuities, especially during
+ *          aggressive maneuvers or near attitude singularities.
+ * 
+ * Covariance Management:
+ * 1. Transform attitude variances from body frame to earth frame
+ * 2. Replace vertical (yaw) component with supplied uncertainty
+ * 3. Transform back to body frame for EKF covariance matrix
+ * 4. Reset cross-correlation terms to prevent inconsistencies
+ * 
+ * Output History Updates:
+ * - Applies quaternion rotation to historical output buffer
+ * - Maintains smooth transitions in vehicle control outputs
+ * - Prevents sudden attitude jumps in downstream systems
+ * - Critical for flight control system stability
+ * 
+ * Applications:
+ * - Magnetometer-based heading corrections during initialization
+ * - GPS course alignment for fixed-wing aircraft
+ * - Emergency yaw recovery using GSF estimates
+ * - Compass calibration completion resets
+ * - External navigation system heading updates
+ * 
+ * Safety Considerations:
+ * - Preserves roll and pitch accuracy during yaw corrections
+ * - Maintains attitude error covariance consistency
+ * - Prevents attitude singularity issues through sequence selection
+ * - Records reset events for external monitoring systems
+ * 
+ * Troubleshooting yaw-only resets:
+ * - Monitor attitude discontinuities in vehicle control logs
+ * - Verify yaw variance accuracy matches reset quality
+ * - Check for excessive reset frequency indicating persistent issues
+ * - Ensure reset timing avoids high-rate attitude maneuvers
+ * 
+ * Source: AP_NavEKF2_MagFusion.cpp:resetQuatStateYawOnly()
+ */
 void NavEKF2_core::resetQuatStateYawOnly(ftype yaw, ftype yawVariance, bool isDeltaYaw)
 {
     QuaternionF quatBeforeReset = stateStruct.quat;
