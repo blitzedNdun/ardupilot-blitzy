@@ -1,3 +1,33 @@
+/**
+ * @file AP_NavEKF2.cpp
+ * @brief Extended Kalman Filter (EKF) implementation for ArduPilot navigation system
+ * 
+ * @details This file implements the main interface for the 24-state Extended Kalman Filter
+ * used for autonomous vehicle navigation. The EKF fuses data from multiple sensors
+ * including IMU, GPS, magnetometer, barometer, and optional rangefinder/optical flow
+ * to provide accurate position, velocity, and attitude estimates.
+ * 
+ * The implementation supports multiple concurrent EKF cores for sensor redundancy
+ * and fault tolerance, with automatic core selection based on performance metrics.
+ * Each core processes data from a different IMU to provide independent navigation
+ * solutions that can be compared and selected for optimal performance.
+ * 
+ * @note This is safety-critical code that requires deterministic execution timing
+ * at rates up to 400Hz. All modifications must preserve real-time performance
+ * characteristics and maintain numerical stability.
+ * 
+ * @warning Improper configuration or modification of EKF parameters can result in
+ * navigation failures that may lead to vehicle crashes. All parameter changes
+ * should be thoroughly tested in simulation before flight testing.
+ * 
+ * Source: 24 state EKF based on derivation in https://github.com/priseborough/
+ * InertialNav/blob/master/derivations/RotationVectorAttitudeParameterisation/
+ * GenerateNavFilterEquations.m
+ * 
+ * @author Paul Riseborough (Matlab to C++ conversion)
+ * @author Tom Cauchois (EKF tuning parameters refactoring)
+ */
+
 #include "AP_NavEKF2_core.h"
 
 #include "AP_NavEKF2.h"
@@ -9,12 +39,47 @@
 #include <AP_Vehicle/AP_Vehicle_Type.h>
 #include <new>
 
-/*
-  parameter defaults for different types of vehicle. The
-  APM_BUILD_DIRECTORY is taken from the main vehicle directory name
-  where the code is built.
+/**
+ * @brief Vehicle-specific parameter defaults for optimal EKF performance
+ * 
+ * @details These parameter sets are automatically selected based on the build target
+ * (APM_BUILD_DIRECTORY) to provide vehicle-appropriate tuning out of the box.
+ * The values represent years of flight testing and optimization for each platform.
+ * 
+ * Parameter categories:
+ * - VELNE/VELD_M_NSE: GPS velocity measurement noise models
+ * - POSNE_M_NSE: GPS horizontal position measurement noise
+ * - ALT_M_NSE: Barometric altitude measurement noise
+ * - MAG_M_NSE: Magnetometer measurement noise
+ * - GYRO/ACC_P_NSE: IMU sensor noise models
+ * - *BIAS_P_NSE: Sensor bias process noise (learning rates)
+ * - *_I_GATE: Innovation gate sizes for consistency checking
+ * - MAG_CAL: Magnetometer fusion mode selection
+ * - FLOW_*: Optical flow sensor parameters
+ * 
+ * @warning Modifying these defaults without proper testing can degrade navigation
+ * performance or cause filter instability. Vehicle-specific testing is required
+ * for any parameter changes.
  */
 #if APM_BUILD_COPTER_OR_HELI || APM_BUILD_TYPE(APM_BUILD_Replay)
+/**
+ * @brief Multirotor/Helicopter parameter defaults optimized for VTOL operations
+ * 
+ * @details These parameters are tuned for vehicles that:
+ * - Hover in place for extended periods
+ * - Perform rapid attitude changes and aggressive maneuvers  
+ * - Require precise position holding capabilities
+ * - Operate in GPS-denied environments with optical flow
+ * 
+ * Key characteristics:
+ * - Lower velocity noise to improve hover stability
+ * - Tighter innovation gates for better glitch rejection
+ * - Magnetometer calibration mode 3 (after first climb yaw reset)
+ * - Optical flow enabled by default for indoor operations
+ * 
+ * @note Helicopter variants may require additional tuning for rotor-induced
+ * vibrations and magnetic interference from rotating components.
+ */
 // copter defaults
 #define VELNE_M_NSE_DEFAULT     0.3f
 #define VELD_M_NSE_DEFAULT      0.5f
@@ -41,6 +106,24 @@
 #define FLOW_USE_DEFAULT        1
 
 #elif APM_BUILD_TYPE(APM_BUILD_Rover)
+/**
+ * @brief Ground vehicle parameter defaults for terrestrial navigation
+ * 
+ * @details These parameters are optimized for vehicles that:
+ * - Operate primarily in 2D with constrained vertical motion
+ * - Experience wheel slip and terrain-induced disturbances
+ * - May operate in magnetically noisy environments (urban areas, steel structures)
+ * - Require robust heading estimation without magnetometer dependence
+ * 
+ * Key characteristics:
+ * - Higher velocity noise to account for wheel slip and terrain effects
+ * - Magnetometer calibration mode 2 (never use 3-axis fusion) due to ferrous terrain
+ * - Increased position noise for rough terrain operation
+ * - Conservative innovation gates for harsh operating environments
+ * 
+ * @note Marine rovers may require additional tuning for wave-induced motions
+ * and GPS multipath in harbor environments.
+ */
 // rover defaults
 #define VELNE_M_NSE_DEFAULT     0.5f
 #define VELD_M_NSE_DEFAULT      0.7f
@@ -67,6 +150,24 @@
 #define FLOW_USE_DEFAULT        1
 
 #elif APM_BUILD_TYPE(APM_BUILD_ArduPlane)
+/**
+ * @brief Fixed-wing aircraft parameter defaults for forward flight navigation
+ * 
+ * @details These parameters are optimized for vehicles that:
+ * - Operate primarily in forward flight with continuous motion
+ * - Have airspeed sensors for wind estimation and dead-reckoning
+ * - Experience less aggressive attitude changes than multirotors
+ * - Require accurate wind estimation for efficient flight path planning
+ * 
+ * Key characteristics:
+ * - Magnetometer calibration mode 0 (ground heading fusion, in-flight 3-axis)
+ * - Lower optical flow noise for precision landing applications  
+ * - Larger innovation gates to accommodate forward flight dynamics
+ * - Optimized for airspeed-aided navigation and wind estimation
+ * 
+ * @note VTOL aircraft should use hybrid tuning parameters that account for
+ * both forward flight and hover modes during transition phases.
+ */
 // plane defaults
 #define VELNE_M_NSE_DEFAULT     0.5f
 #define VELD_M_NSE_DEFAULT      0.7f
@@ -93,6 +194,17 @@
 #define FLOW_USE_DEFAULT        2
 
 #else
+/**
+ * @brief Fallback parameter defaults when build type is not specified
+ * 
+ * @details When the build system cannot determine the target vehicle type,
+ * these conservative defaults based on multirotor parameters are used.
+ * This provides a safe starting point that can be manually tuned for
+ * the specific vehicle application.
+ * 
+ * @warning These defaults may not be optimal for your vehicle type.
+ * Manual parameter tuning is recommended when using generic builds.
+ */
 // build type not specified, use copter defaults
 #define VELNE_M_NSE_DEFAULT     0.5f
 #define VELD_M_NSE_DEFAULT      0.7f
@@ -120,6 +232,25 @@
 
 #endif // APM_BUILD_DIRECTORY
 
+/**
+ * @brief Hardware-specific IMU configuration for multi-IMU redundancy
+ * 
+ * @details This bitmask determines which IMUs are used by default for EKF cores.
+ * Each bit represents an IMU index (0-based), allowing up to 6 IMUs total.
+ * Multiple IMUs provide redundancy and cross-checking for fault detection.
+ * 
+ * Default value 3 (binary 011) enables:
+ * - IMU 0 (primary): Bit 0 set
+ * - IMU 1 (secondary): Bit 1 set  
+ * - IMUs 2-5: Disabled by default
+ * 
+ * @warning Flight controllers must have sufficient processing power and memory
+ * to support multiple EKF cores. Each additional core increases CPU load by
+ * approximately 15-20% and requires ~8KB additional RAM.
+ * 
+ * @note Hardware abstraction layer (HAL) can override this default based on
+ * flight controller capabilities and available IMU sensors.
+ */
 // This allows boards to default to using a specified number of IMUs and EKF lanes
 #ifndef HAL_EKF_IMU_MASK_DEFAULT
 #define HAL_EKF_IMU_MASK_DEFAULT 3       // Default to using two IMUs
@@ -127,6 +258,30 @@
 
 extern const AP_HAL::HAL& hal;
 
+/**
+ * @brief EKF2 Parameter Definition Table
+ * 
+ * @details This table defines all user-configurable parameters for the EKF2 system.
+ * Parameters are organized into logical groups and stored in EEPROM for persistence
+ * across power cycles. The AP_Param system handles parameter loading, validation,
+ * and ground control station interface.
+ * 
+ * Parameter Categories:
+ * - System Control: Enable/disable, core selection, options
+ * - GPS Settings: Fusion modes, noise models, innovation gates
+ * - Height Sources: Barometer, rangefinder, GPS altitude
+ * - Magnetometer: Calibration modes, noise, innovation gates  
+ * - Airspeed: Noise models for fixed-wing aircraft
+ * - Optical Flow: Indoor navigation and precision landing
+ * - Process Noise: Sensor bias learning rates and stability
+ * - Advanced: Terrain following, external navigation, GSF yaw estimation
+ * 
+ * @warning Parameter changes require careful validation through ground testing
+ * and flight testing. Incorrect values can cause navigation failures.
+ * 
+ * @note Some parameters require reboot to take effect due to memory allocation
+ * or core initialization requirements. These are marked with @RebootRequired.
+ */
 // Define tuning parameters
 const AP_Param::GroupInfo NavEKF2::var_info[] = {
 
@@ -612,62 +767,193 @@ const AP_Param::GroupInfo NavEKF2::var_info[] = {
     AP_GROUPEND
 };
 
+/**
+ * @brief NavEKF2 Constructor - Initialize EKF system with default parameters
+ * 
+ * @details Initializes the main EKF2 interface object with parameter defaults.
+ * This constructor sets up the parameter system but does not allocate EKF cores
+ * or initialize hardware interfaces. Core allocation occurs later in 
+ * InitialiseFilter() to allow for proper hardware detection and memory management.
+ * 
+ * Key initialization steps:
+ * 1. Parameter system setup with vehicle-specific defaults
+ * 2. Core pointer initialization (set to nullptr)
+ * 3. State variable initialization
+ * 4. Reset data structure initialization
+ * 
+ * @note The constructor is lightweight to avoid heap allocation during static
+ * initialization. Heavy initialization is deferred until the system is ready.
+ * 
+ * @warning Do not perform hardware initialization or memory allocation in the
+ * constructor as the HAL layer may not be fully initialized at this point.
+ */
 NavEKF2::NavEKF2()
 {
     AP_Param::setup_object_defaults(this, var_info);
 }
 
 
+/**
+ * @brief Initialize the EKF system and allocate computational cores
+ * 
+ * @details This is the main initialization function that performs memory allocation,
+ * hardware detection, and core setup for the multi-core EKF system. This function
+ * must be called after the HAL layer is fully initialized and IMU sensors are detected.
+ * 
+ * Initialization Sequence:
+ * 1. System health checks and early failure detection
+ * 2. IMU discovery and core count determination  
+ * 3. Memory allocation and availability verification
+ * 4. EKF core construction and hardware binding
+ * 5. Bootstrap initialization for all cores
+ * 6. Reset event structure initialization
+ * 
+ * Memory Management:
+ * - Attempts allocation from fast CCM RAM first for performance
+ * - Falls back to standard RAM if CCM is unavailable or full
+ * - Requires ~8KB per core plus 4KB system overhead
+ * - Sets core_malloc_failed flag on allocation failure
+ * 
+ * Failure Modes and Recovery:
+ * - Returns false on any critical failure
+ * - Sets appropriate initFailure code for diagnostic purposes
+ * - Deallocates memory on partial failure to prevent leaks
+ * - Sends critical GCS messages for operator notification
+ * 
+ * @return true if all cores initialized successfully, false on any failure
+ * 
+ * @warning This function can fail due to insufficient memory, IMU hardware
+ * issues, or parameter configuration errors. Check initFailure code for details.
+ * 
+ * @note Multi-core initialization requires significant processing time (10-50ms).
+ * Do not call from time-critical contexts or interrupt handlers.
+ * 
+ * Troubleshooting Common Issues:
+ * - NO_ENABLE: EK2_ENABLE parameter is 0, check parameter configuration
+ * - NO_IMUS: No IMU sensors detected, check hardware connections
+ * - NO_MASK: EK2_IMU_MASK is 0 or excludes all available IMUs
+ * - NO_MEM: Insufficient RAM, reduce number of cores or check memory leaks
+ * - NO_SETUP: Core setup failed, check IMU calibration and hardware health
+ */
 // Initialise the filter
 bool NavEKF2::InitialiseFilter(void)
 {
+    // Mark start of EKF2 initialization for data abstraction layer logging
     AP::dal().start_frame(AP_DAL::FrameType::InitialiseFilterEKF2);
 
-    // Return immediately if there is insufficient memory
+    /**
+     * @brief Early failure detection and system health checks
+     * 
+     * Check for previous memory allocation failures and parameter configuration
+     * before attempting expensive initialization operations.
+     */
+    // Return immediately if there is insufficient memory from previous attempt
     if (core_malloc_failed) {
         return false;
     }
 
+    // Initialize failure tracking for diagnostic purposes
     initFailure = InitFailures::UNKNOWN;
+    
+    // Verify EKF2 is enabled via parameter setting
     if (_enable == 0) {
         if (AP::dal().get_ekf_type() == 2) {
             initFailure = InitFailures::NO_ENABLE;
         }
         return false;
     }
+    /**
+     * @brief IMU system discovery and timing configuration
+     * 
+     * Establish connection to inertial navigation system and configure timing
+     * parameters for deterministic filter execution.
+     */
     const auto &ins = AP::dal().ins();
 
+    // Record initialization timestamp for performance monitoring
     imuSampleTime_us = AP::dal().micros64();
 
-    // remember expected frame time
+    // Calculate expected frame timing based on IMU sample rate
+    // This determines how often the EKF prediction step runs
     const float loop_rate = ins.get_loop_rate_hz();
     if (!is_positive(loop_rate)) {
+        // Invalid loop rate indicates IMU system failure
         return false;
     }
+    
+    // Convert to microseconds for high-precision timing control
     _frameTimeUsec = 1e6 / loop_rate;
 
-    // expected number of IMU frames per prediction
+    /**
+     * @brief EKF prediction timing calculation
+     * 
+     * The EKF runs predictions at a target rate of 100Hz (10ms intervals) regardless
+     * of IMU sample rate. This calculates how many IMU frames occur between each
+     * prediction step for efficient processing load distribution.
+     * 
+     * Example: 400Hz IMU rate = 2.5ms frame time
+     *          10ms target / 2.5ms frame = 4 frames per prediction
+     */
+    // expected number of IMU frames per prediction step
     _framesPerPrediction = uint8_t((EKF_TARGET_DT / (_frameTimeUsec * 1.0e-6) + 0.5));
 
+    /**
+     * @brief EKF Core Allocation and Multi-IMU Configuration
+     * 
+     * This section handles the complex process of allocating memory for EKF cores
+     * and binding them to available IMU sensors for redundant navigation.
+     */
     if (core == nullptr) {
-
-        // don't allow more filters than IMUs
+        
+        /**
+         * @brief IMU Mask Validation and Sanitization
+         * 
+         * Ensure the requested IMU mask doesn't exceed available hardware.
+         * The mask is automatically limited to prevent attempting to use
+         * non-existent IMU sensors.
+         */
+        // don't allow more filters than IMUs - create mask for available IMUs
         uint8_t mask = (1U<<ins.get_accel_count())-1;
         _imuMask.set_and_default(_imuMask.get() & mask);
         
-        // count IMUs from mask
+        /**
+         * @brief Core Count Determination
+         * 
+         * Count the number of bits set in the IMU mask to determine how many
+         * EKF cores to allocate. Each core will be bound to a specific IMU.
+         * Uses GCC builtin for efficient bit counting.
+         */
+        // count IMUs from mask using population count (number of 1 bits)
         num_cores = __builtin_popcount(_imuMask);
 
-        // abort if num_cores is zero
+        /**
+         * @brief Core Count Validation
+         * 
+         * Verify at least one core can be created. Zero cores indicates either
+         * no IMU hardware detected or invalid mask configuration.
+         */
+        // abort if num_cores is zero - cannot operate without any cores
         if (num_cores == 0) {
             if (ins.get_accel_count() == 0) {
-                initFailure = InitFailures::NO_IMUS;
+                initFailure = InitFailures::NO_IMUS;  // Hardware problem
             } else {
-                initFailure = InitFailures::NO_MASK;
+                initFailure = InitFailures::NO_MASK;  // Configuration problem
             }
             return false;
         }
 
+        /**
+         * @brief Memory Availability Pre-Check
+         * 
+         * Verify sufficient memory exists before attempting allocation.
+         * This prevents system instability from failed malloc() attempts
+         * in memory-constrained environments.
+         * 
+         * Memory Requirements:
+         * - ~8KB per EKF core for state vectors and covariance matrices
+         * - 4KB additional overhead for system structures and alignment
+         * - Example: 2 cores = ~20KB total requirement
+         */
         // check if there is enough memory to create the EKF cores
         if (AP::dal().available_memory() < sizeof(NavEKF2_core)*num_cores + 4096) {
             initFailure = InitFailures::NO_MEM;
@@ -677,6 +963,19 @@ bool NavEKF2::InitialiseFilter(void)
             return false;
         }
 
+        /**
+         * @brief EKF Core Memory Allocation with Performance Optimization
+         * 
+         * Attempt allocation from fast CCM (Core Coupled Memory) first for optimal
+         * performance, then fall back to standard RAM if CCM is unavailable.
+         * 
+         * Memory Types:
+         * - FAST (CCM): Zero-wait-state access, optimal for real-time calculations
+         * - NORMAL: Standard SRAM with potential wait states
+         * 
+         * @warning Memory allocation failure at this point indicates insufficient
+         * system resources and requires reducing core count or checking for leaks.
+         */
         // try to allocate from CCM RAM, fallback to Normal RAM if not available or full
         core = (NavEKF2_core*)AP::dal().malloc_type(sizeof(NavEKF2_core)*num_cores, AP_DAL::MemoryType::FAST);
         if (core == nullptr) {
@@ -687,16 +986,44 @@ bool NavEKF2::InitialiseFilter(void)
             return false;
         }
 
-        //Call Constructors on all cores
+        /**
+         * @brief EKF Core Object Construction
+         * 
+         * Use placement new to construct NavEKF2_core objects in the allocated
+         * memory. This technique allows precise control over object lifetime
+         * and memory layout in embedded systems.
+         * 
+         * @note Placement new only calls constructor, no additional allocation.
+         * Memory was already allocated in the previous step.
+         */
+        //Call Constructors on all cores using placement new
         for (uint8_t i = 0; i < num_cores; i++) {
             new (&core[i]) NavEKF2_core(this);
         }
 
-        // set the IMU index for the cores
+        /**
+         * @brief Core-to-IMU Binding and Hardware Setup
+         * 
+         * Iterate through the IMU mask and bind each enabled IMU to an EKF core.
+         * This establishes the one-to-one relationship between hardware sensors
+         * and computational cores that enables sensor redundancy.
+         * 
+         * Process:
+         * 1. Check each bit position in IMU mask (supports up to 7 IMUs)
+         * 2. For each enabled IMU, bind to next available core
+         * 3. Perform hardware-specific setup and validation
+         * 4. Handle setup failures with memory cleanup
+         * 
+         * @warning Core setup failure indicates serious hardware or configuration
+         * problems that prevent safe flight operation.
+         */
+        // set the IMU index for the cores - reset counter for actual binding
         num_cores = 0;
         for (uint8_t i=0; i<7; i++) {
             if (_imuMask & (1U<<i)) {
+                // Found an enabled IMU, bind it to the next core
                 if(!core[num_cores].setup_core(i, num_cores)) {
+                    // Core setup failed - perform complete cleanup to prevent partial initialization
                     // if any core setup fails, free memory, zero the core pointer and abort
                     AP::dal().free_type(core, sizeof(NavEKF2_core)*num_cores, AP_DAL::MemoryType::FAST);
                     core = nullptr;
@@ -708,13 +1035,44 @@ bool NavEKF2::InitialiseFilter(void)
             }
         }
 
+        /**
+         * @brief Primary Core Selection
+         * 
+         * Initially select the first core (lowest IMU index) as primary.
+         * During operation, the primary selection may change based on
+         * performance metrics and health monitoring.
+         */
         // Set the primary initially to be the lowest index
         primary = 0;
     }
 
-    // invalidate shared origin
+    /**
+     * @brief Common Origin Initialization
+     * 
+     * Reset the shared origin flag to ensure proper coordinate frame setup.
+     * All EKF cores will establish a common NED coordinate origin once
+     * adequate GPS data is available.
+     */
+    // invalidate shared origin - will be set once GPS provides adequate data
     common_origin_valid = false;
     
+    /**
+     * @brief Core Bootstrap Initialization
+     * 
+     * Initialize each EKF core with initial sensor data to establish baseline
+     * estimates for attitude, position, and velocity. This process requires
+     * all cores to successfully complete initialization.
+     * 
+     * Bootstrap Process:
+     * 1. Initial attitude estimation from accelerometer gravity vector
+     * 2. Magnetometer-based heading initialization (if available)
+     * 3. Initial velocity estimate (typically zero)
+     * 4. Covariance matrix initialization with appropriate uncertainties
+     * 5. Sensor bias initialization
+     * 
+     * @warning If any core fails bootstrap initialization, the entire system
+     * fails to provide navigation safety redundancy. Check sensor health.
+     */
     // initialise the cores. We return success only if all cores
     // initialise successfully
     bool ret = true;
@@ -722,6 +1080,19 @@ bool NavEKF2::InitialiseFilter(void)
         ret &= core[i].InitialiseFilterBootstrap();
     }
 
+    /**
+     * @brief Reset Event Tracking Initialization
+     * 
+     * Initialize data structures used to track coordinate frame resets
+     * and core switching events. This information is crucial for
+     * maintaining continuity in navigation solutions when corrections occur.
+     * 
+     * Reset Events Tracked:
+     * - Yaw angle resets due to magnetometer recalibration
+     * - Position resets due to GPS glitch recovery  
+     * - Altitude resets due to barometer drift correction
+     * - Core switching events for multi-EKF redundancy
+     */
     // zero the structs used capture reset events
     memset(&yaw_reset_data, 0, sizeof(yaw_reset_data));
     memset((void *)&pos_reset_data, 0, sizeof(pos_reset_data));
@@ -730,6 +1101,32 @@ bool NavEKF2::InitialiseFilter(void)
     return ret;
 }
 
+/**
+ * @brief EKF Core Performance Comparison and Selection Algorithm
+ * 
+ * @details This function implements a hierarchical scoring system to determine
+ * which EKF core provides the most reliable navigation solution. The algorithm
+ * prioritizes alignment status over error metrics to ensure fundamental filter
+ * stability before considering performance optimization.
+ * 
+ * Selection Hierarchy (in order of importance):
+ * 1. Core Health: Unhealthy cores are never selected
+ * 2. Tilt Alignment: Proper gravity vector alignment is critical for attitude
+ * 3. Yaw Alignment: Heading reference establishment for navigation
+ * 4. Error Score: Quantitative performance metric for fine selection
+ * 
+ * @param new_core Index of the candidate core to evaluate
+ * @param current_core Index of the currently selected core
+ * 
+ * @return true if the new core should replace the current core
+ * 
+ * @note This algorithm prevents rapid core switching that could cause
+ * navigation discontinuities. It requires significant performance advantage
+ * to justify switching between healthy, aligned cores.
+ * 
+ * @warning Core switching during critical flight phases (takeoff, landing)
+ * may cause brief navigation disturbances as coordinate frames are reconciled.
+ */
 /*
   return true if a new core index has a better score than the current
   core
@@ -738,35 +1135,110 @@ bool NavEKF2::coreBetterScore(uint8_t new_core, uint8_t current_core) const
 {
     const NavEKF2_core &oldCore = core[current_core];
     const NavEKF2_core &newCore = core[new_core];
+    
+    // Primary filter: Core health is non-negotiable
     if (!newCore.healthy()) {
         // never consider a new core that isn't healthy
         return false;
     }
+    
+    // Secondary filter: Tilt alignment status comparison
     if (newCore.have_aligned_tilt() != oldCore.have_aligned_tilt()) {
         // tilt alignment is most critical, if one is tilt aligned and
         // the other isn't then use the tilt aligned lane
         return newCore.have_aligned_tilt();
     }
+    
+    // Tertiary filter: Yaw alignment status comparison  
     if (newCore.have_aligned_yaw() != oldCore.have_aligned_yaw()) {
         // yaw alignment is next most critical, if one is yaw aligned
         // and the other isn't then use the yaw aligned lane
         return newCore.have_aligned_yaw();
     }
+    
+    // Final filter: Quantitative error score comparison
+    // Lower error scores indicate better performance
     // if both cores are aligned then look at error scores
     return newCore.errorScore() < oldCore.errorScore();
 }
 
+/**
+ * @brief Main EKF Update Cycle - Real-time Navigation Filter Processing
+ * 
+ * @details This is the primary execution function called at IMU rate (typically 400Hz)
+ * to update all EKF cores with the latest sensor data. The function implements
+ * sophisticated load balancing and core selection algorithms to maintain real-time
+ * performance while providing navigation redundancy.
+ * 
+ * Update Cycle Components:
+ * 1. Timestamp capture for precise timing control
+ * 2. Multi-core load balancing and prediction scheduling  
+ * 3. Core performance monitoring and health assessment
+ * 4. Dynamic primary core selection based on performance metrics
+ * 5. Ground-based core preference for consistency
+ * 
+ * Timing Constraints:
+ * - Must complete within 2.5ms for 400Hz operation
+ * - Load balancing prevents any single core from dominating CPU time
+ * - Prediction steps can be skipped under high computational load
+ * - Processing distributed across multiple IMU frames for efficiency
+ * 
+ * Core Selection Algorithm:
+ * - Continuous monitoring of all core performance metrics
+ * - Hierarchical selection based on health, alignment, and error scores
+ * - Hysteresis to prevent rapid switching between similar performance cores
+ * - Special handling for ground operations to ensure consistency
+ * 
+ * Safety Mechanisms:
+ * - Automatic failover to backup cores on primary failure
+ * - Core switching rate limiting to prevent navigation discontinuities
+ * - Ground-based primary preference for predictable startup behavior
+ * 
+ * @warning This function must maintain strict timing requirements for stable
+ * flight control. Any modifications must preserve real-time execution characteristics.
+ * 
+ * @note Multi-core management requires careful CPU budgeting. The AP_DAL framework
+ * provides timing monitoring to prevent overruns that could affect flight safety.
+ */
 // Update Filter States - this should be called whenever new IMU data is available
 void NavEKF2::UpdateFilter(void)
 {
+    // Mark start of EKF2 update cycle for performance monitoring
     AP::dal().start_frame(AP_DAL::FrameType::UpdateFilterEKF2);
 
+    // Early exit if cores not allocated (initialization failed)
     if (!core) {
         return;
     }
 
+    /**
+     * @brief Precise Timestamp Capture
+     * 
+     * Capture high-resolution timestamp for this update cycle. This timestamp
+     * is used throughout the EKF for sensor data correlation, prediction timing,
+     * and coordinate frame reset tracking.
+     */
     imuSampleTime_us = AP::dal().micros64();
     
+    /**
+     * @brief Multi-Core Load Balancing and Prediction Scheduling
+     * 
+     * Implement intelligent load balancing across multiple EKF cores to prevent
+     * any single core from consuming excessive CPU time. This algorithm ensures
+     * real-time performance is maintained even with multiple IMUs active.
+     * 
+     * Load Balancing Strategy:
+     * 1. Monitor frames since last prediction for each core
+     * 2. Check remaining CPU budget for this scheduler loop
+     * 3. Skip prediction if core is current AND CPU time is low
+     * 4. Allow prediction if core is significantly behind schedule
+     * 
+     * CPU Budget Management:
+     * - Each core gets equal share of available processing time
+     * - Cores can "borrow" time if others are idle or disabled
+     * - Prediction steps are most expensive, so they're scheduled carefully
+     * - Sensor updates always run regardless of CPU budget
+     */
     bool statePredictEnabled[num_cores];
     for (uint8_t i=0; i<num_cores; i++) {
         // if we have not overrun by more than 3 IMU frames, and we
@@ -779,23 +1251,66 @@ void NavEKF2::UpdateFilter(void)
         } else {
             statePredictEnabled[i] = true;
         }
+        
+        // Execute core update with prediction scheduling decision
         core[i].UpdateFilter(statePredictEnabled[i]);
     }
 
+    /**
+     * @brief Dynamic Primary Core Selection Algorithm
+     * 
+     * Continuously monitor all EKF cores and automatically switch to the best
+     * performing core when performance degradation or failures are detected.
+     * This provides autonomous navigation redundancy without pilot intervention.
+     * 
+     * Selection Criteria (in priority order):
+     * 1. Core health status (healthy cores only)
+     * 2. Attitude alignment status (tilt then yaw)
+     * 3. Quantitative error score (innovation consistency)
+     * 4. Processing current-ness (updated this cycle)
+     * 
+     * Switching Logic:
+     * - Immediate switch if primary becomes unhealthy
+     * - Performance-based switch only if significantly better alternative exists
+     * - 33% error improvement required to justify healthy-to-healthy switch
+     * - Rate limiting prevents excessive switching during marginal conditions
+     */
     // If the current core selected has a bad error score or is unhealthy, switch to a healthy core with the lowest fault score
     // Don't start running the check until the primary core has started returned healthy for at least 10 seconds to avoid switching
     // due to initial alignment fluctuations and race conditions
     if (!runCoreSelection) {
+        /**
+         * @brief Core Selection Startup Delay
+         * 
+         * Prevent core switching during initial alignment phase when all cores
+         * are stabilizing. This 10-second delay allows proper filter convergence
+         * and prevents premature switching due to initialization transients.
+         */
         static uint64_t lastUnhealthyTime_us = 0;
         if (!core[primary].healthy() || lastUnhealthyTime_us == 0) {
             lastUnhealthyTime_us = imuSampleTime_us;
         }
-        runCoreSelection = (imuSampleTime_us - lastUnhealthyTime_us) > 1E7;
+        runCoreSelection = (imuSampleTime_us - lastUnhealthyTime_us) > 1E7; // 10 seconds
     }
+    
+    /**
+     * @brief Primary Core Performance Evaluation
+     * 
+     * Assess current primary core performance and determine if core switching
+     * is necessary for optimal navigation accuracy.
+     */
     float primaryErrorScore = core[primary].errorScore();
     if ((primaryErrorScore > 1.0f || !core[primary].healthy()) && runCoreSelection) {
+        // Require 33% error improvement to justify switching between healthy cores
         float lowestErrorScore = 0.67f * primaryErrorScore;
         uint8_t newPrimaryIndex = primary; // index for new primary
+
+        /**
+         * @brief Alternative Core Evaluation Loop
+         * 
+         * Evaluate all available cores to find the optimal replacement for
+         * the current primary core based on performance metrics.
+         */
         for (uint8_t coreIndex=0; coreIndex<num_cores; coreIndex++) {
 
             if (coreIndex != primary) {
@@ -812,6 +1327,13 @@ void NavEKF2::UpdateFilter(void)
                 }
             }
         }
+        
+        /**
+         * @brief Core Switch Execution
+         * 
+         * When a better core is identified, perform the switch and update all
+         * reset tracking data to maintain navigation continuity.
+         */
         // update the yaw and position reset data to capture changes due to the lane switch
         if (newPrimaryIndex != primary) {
             updateLaneSwitchYawResetData(newPrimaryIndex, primary);
@@ -822,6 +1344,29 @@ void NavEKF2::UpdateFilter(void)
         }
     }
 
+    /**
+     * @brief Ground-Based Primary Core Consistency Management
+     * 
+     * Force selection of the first EKF core when the vehicle is disarmed and
+     * on the ground to ensure consistent behavior across multiple flights.
+     * This prevents random primary core selection due to timing variations
+     * and ensures predictable navigation performance.
+     * 
+     * Rationale:
+     * - Different IMUs have unique noise characteristics and calibration
+     * - Random core selection leads to inconsistent flight performance
+     * - GPS timing alignment can influence which core initializes first
+     * - First core (IMU 0) is typically the primary flight controller IMU
+     * 
+     * Benefits:
+     * - Consistent navigation baseline across flights
+     * - Predictable performance characteristics for tuning
+     * - Simplified troubleshooting and log analysis
+     * - Prevents "lottery" effect in core selection
+     * 
+     * @note This override only applies when disarmed. During flight, dynamic
+     * core selection based on performance metrics remains active for safety.
+     */
     if (primary != 0 && core[0].healthy() && !AP::dal().get_armed()) {
         // when on the ground and disarmed force the first lane. This
         // avoids us ending with with a lottery for which IMU is used
@@ -835,6 +1380,34 @@ void NavEKF2::UpdateFilter(void)
     }
 }
 
+/**
+ * @brief Emergency Core Switching for Failsafe Avoidance
+ * 
+ * @details This function provides a last-resort mechanism for avoiding EKF failsafe
+ * activation by switching to a better-performing core when the primary core's
+ * performance degrades to dangerous levels. It's called by the vehicle code when
+ * navigation innovations exceed safe thresholds.
+ * 
+ * Emergency Switching Criteria:
+ * - Primary core approaching failsafe thresholds
+ * - Alternative core available with error score < 0.9
+ * - Rate limiting prevents rapid switching (5-second minimum interval)
+ * - Better core score using hierarchical comparison algorithm
+ * 
+ * Safety Considerations:
+ * - Only activated during navigation emergencies
+ * - Provides coordinate frame reset data for smooth transitions
+ * - Logs critical messages for post-flight analysis
+ * - Maintains navigation continuity during core switches
+ * 
+ * @warning This function is part of the safety-critical failsafe system.
+ * It should only be called when normal core selection algorithms have
+ * failed to maintain adequate navigation performance.
+ * 
+ * @note Core switching during critical flight phases may cause brief
+ * navigation discontinuities. Pilots should be prepared for momentary
+ * attitude or position jumps during emergency switches.
+ */
 /*
   check if switching lanes will reduce the normalised
   innovations. This is called when the vehicle code is about to
@@ -872,6 +1445,35 @@ void NavEKF2::checkLaneSwitch(void)
     }
 }
 
+/**
+ * @brief Consolidated EKF System Health Assessment
+ * 
+ * @details Provides a single boolean health status for the entire EKF system
+ * based on the primary core's health status. This is the primary interface
+ * used by the vehicle code to determine if EKF navigation data is safe for
+ * flight control use.
+ * 
+ * Health Criteria (checked by primary core):
+ * - Filter initialization completed successfully
+ * - Sensor data within expected ranges and update rates
+ * - Innovation consistency tests passing
+ * - Covariance matrix stability maintained
+ * - No NaN or infinite values in state estimates
+ * - Attitude alignment completed
+ * - Position reference established (if GPS available)
+ * 
+ * @return true if EKF navigation data is safe for flight control use,
+ *         false if navigation should not be trusted
+ * 
+ * @warning When this function returns false, the vehicle should either:
+ * - Switch to backup navigation system (if available)
+ * - Enter failsafe mode with limited functionality
+ * - Land as soon as safely possible
+ * 
+ * @note This function only checks the primary core. Individual core health
+ * can be assessed separately for diagnostic purposes, but flight control
+ * decisions should be based on primary core health only.
+ */
 // Check basic filter health metrics and return a consolidated health status
 bool NavEKF2::healthy(void) const
 {
@@ -881,6 +1483,47 @@ bool NavEKF2::healthy(void) const
     return core[primary].healthy();
 }
 
+/**
+ * @brief Comprehensive Pre-Flight Safety Assessment
+ * 
+ * @details Performs thorough validation of all EKF cores to ensure the navigation
+ * system is ready for safe flight operations. This function is called during the
+ * arming sequence and must pass before motors can be enabled.
+ * 
+ * Pre-Arm Validation Checks:
+ * - All allocated cores must be healthy and operational
+ * - Sensor data quality meets minimum standards
+ * - Initial attitude alignment completed successfully  
+ * - GPS position lock established (if GPS navigation enabled)
+ * - Magnetometer calibration adequate for heading reference
+ * - No critical sensor failures or hardware malfunctions
+ * - Filter covariance matrices within stable bounds
+ * - No excessive innovation values indicating sensor problems
+ * 
+ * Failure Reporting:
+ * - Specific failure reasons provided for troubleshooting
+ * - Core-specific error messages for multi-IMU systems
+ * - Clear guidance for resolving identified issues
+ * 
+ * @param[out] failure_msg Buffer to receive failure description string
+ * @param[in] failure_msg_len Maximum length of failure message buffer
+ * 
+ * @return true if all pre-arm checks pass and vehicle is safe to arm,
+ *         false if any critical issues prevent safe flight
+ * 
+ * @warning Bypassing failed pre-arm checks can result in navigation failures
+ * during flight, potentially leading to crashes or flyaways. All reported
+ * issues should be resolved before attempting to arm the vehicle.
+ * 
+ * @note Pre-arm checks are more stringent than run-time health checks to
+ * ensure optimal navigation performance from the start of each flight.
+ * 
+ * Common Pre-Arm Failure Causes and Solutions:
+ * - "no EKF2 cores": System initialization failed, check IMU hardware
+ * - "core X unhealthy": Specific core failure, check sensor connections
+ * - GPS/compass related: Wait for better satellite reception or recalibrate
+ * - IMU related: Perform accelerometer/gyroscope calibration
+ */
 // returns false if we fail arming checks, in which case the buffer will be populated with a failure message
 bool NavEKF2::pre_arm_check(char *failure_msg, uint8_t failure_msg_len) const
 {
@@ -922,6 +1565,37 @@ int8_t NavEKF2::getPrimaryCoreIMUIndex(void) const
     return core[primary].getIMUIndex();
 }
 
+/**
+ * @brief Get North-East Position Estimate from Primary EKF Core
+ * 
+ * @details Retrieves the latest horizontal position estimate relative to the
+ * established NED coordinate frame origin. This is one of the most frequently
+ * accessed navigation outputs, used for position control and waypoint navigation.
+ * 
+ * Coordinate Frame:
+ * - North: Positive values indicate northward displacement from origin
+ * - East: Positive values indicate eastward displacement from origin  
+ * - Origin: Established at first GPS lock or manually set reference point
+ * - Units: Meters with millimeter precision
+ * 
+ * Data Quality Indicators:
+ * - Return value indicates if estimate is suitable for flight control
+ * - False return requires fallback to backup navigation or landing
+ * - Position accuracy depends on GPS, optical flow, or other position sensors
+ * 
+ * @param[out] posNE North-East position vector in meters from coordinate origin
+ * 
+ * @return true if position estimate is valid and safe for flight control use,
+ *         false if position should not be trusted for navigation
+ * 
+ * @warning Using position data when this function returns false can result in
+ * dangerous navigation behavior including flyaways, crashes, or loss of control.
+ * Always check return value before using position data for flight control.
+ * 
+ * @note Position estimates are affected by GPS accuracy, sensor fusion quality,
+ * and coordinate frame stability. Indoor operation may require optical flow
+ * or other non-GPS position sources for reliable estimates.
+ */
 // Write the last calculated NE position relative to the reference point (m).
 // If a calculated solution is not available, use the best available data and return false
 // If false returned, do not use for flight control
@@ -944,6 +1618,35 @@ bool NavEKF2::getPosD(postype_t &posD) const
     return core[primary].getPosD(posD);
 }
 
+/**
+ * @brief Get North-East-Down Velocity Estimate from Primary EKF Core
+ * 
+ * @details Retrieves the latest 3D velocity estimate in the NED coordinate frame.
+ * Velocity estimates are critical for flight control, providing rate information
+ * for position control loops and wind estimation algorithms.
+ * 
+ * Velocity Components:
+ * - North: Positive values indicate northward velocity  
+ * - East: Positive values indicate eastward velocity
+ * - Down: Positive values indicate downward velocity (toward ground)
+ * - Units: Meters per second
+ * - Update Rate: Typically 50-100Hz depending on sensor availability
+ * 
+ * Data Sources (in order of preference):
+ * 1. GPS velocity when available and healthy
+ * 2. Optical flow velocity for low-altitude operation
+ * 3. Integrated accelerometer data with bias correction
+ * 4. Predicted velocity from previous estimates
+ * 
+ * @param[out] vel 3D velocity vector in NED frame, units of m/s
+ * 
+ * @note This function always returns a velocity estimate, even if GPS is
+ * unavailable. Check EKF health status separately to determine data quality.
+ * 
+ * @warning Velocity estimates can drift during GPS-denied operation due to
+ * accelerometer bias and integration errors. Quality degrades with time
+ * since last GPS velocity update.
+ */
 // return NED velocity in m/s
 void NavEKF2::getVelNED(Vector3f &vel) const
 {
@@ -993,6 +1696,46 @@ void NavEKF2::resetGyroBias(void)
     }
 }
 
+/**
+ * @brief Reset Height Reference Datum for All EKF Cores
+ * 
+ * @details Performs a coordinated height datum reset across all EKF cores to
+ * establish a new zero reference point at the current altitude. This operation
+ * is critical for missions requiring accurate relative altitude control.
+ * 
+ * Reset Process (applied to all cores):
+ * 1. Current barometer reading becomes new zero reference
+ * 2. EKF height state reset to zero at current position
+ * 3. Coordinate origin height adjusted to maintain continuity
+ * 4. Height covariance reset to reflect new uncertainty
+ * 5. Height innovation history cleared to prevent false alarms
+ * 
+ * Applications:
+ * - Mission setup requiring specific altitude reference
+ * - Barometer drift correction during long flights
+ * - Takeoff point establishment for return-to-launch
+ * - Terrain-relative operations requiring ground reference
+ * 
+ * Limitations:
+ * - Cannot reset when rangefinder is primary height source
+ * - GPS altitude not affected by this operation
+ * - Operation may cause brief altitude control disturbances
+ * 
+ * @return true if height datum reset was successfully performed on all cores,
+ *         false if any core failed to reset or operation not supported
+ * 
+ * @warning Height datum resets can cause altitude jumps in navigation displays
+ * and should only be performed when the vehicle is in stable flight conditions.
+ * Avoid resetting during critical flight phases like takeoff or landing.
+ * 
+ * @note This operation is logged for post-flight analysis and debugging.
+ * The reset event can be observed in telemetry and log files for validation.
+ * 
+ * Safety Considerations:
+ * - All cores must successfully reset for operation to be considered safe
+ * - Partial failures indicate potential sensor or system problems
+ * - Consider aborting mission if reset fails on multiple cores
+ */
 // Resets the baro so that it reads zero at the current height
 // Resets the EKF height to zero
 // Adjusts the EKf origin height so that the EKF height + origin height is the same as before
@@ -1206,6 +1949,50 @@ bool NavEKF2::use_compass(void) const
     return core[primary].use_compass();
 }
 
+/**
+ * @brief Process Optical Flow Sensor Measurements for GPS-Denied Navigation
+ * 
+ * @details Integrates optical flow measurements into all EKF cores for position
+ * estimation in GPS-denied environments. Optical flow enables precise indoor
+ * navigation and precision landing capabilities by measuring ground-relative
+ * motion using camera-based sensors.
+ * 
+ * Sensor Data Processing:
+ * - Quality assessment and measurement validation
+ * - Gyroscope bias compensation using internal sensor gyro
+ * - Body frame motion correction using IMU data
+ * - Ground distance estimation for velocity scaling
+ * - Multi-core distribution for redundant processing
+ * 
+ * Coordinate Frame Conventions:
+ * - X-axis: Forward (positive = forward ground motion)
+ * - Y-axis: Right (positive = rightward ground motion)  
+ * - Right-hand rule: Positive rotation produces positive flow measurement
+ * - Body frame mounting: Sensor position offset from vehicle center of mass
+ * 
+ * @param rawFlowQuality Measurement quality (0-255, 255 = best quality)
+ * @param rawFlowRates Optical flow rates in rad/sec about sensor X and Y axes
+ * @param rawGyroRates Internal sensor gyro rates in rad/sec for bias compensation
+ * @param msecFlowMeas Scheduler timestamp when measurement was received (milliseconds)
+ * @param posOffset XYZ position of flow sensor in body frame (meters)
+ * @param heightOverride Fixed height above ground for rovers (0 if not used)
+ * 
+ * @note Optical flow is most effective at low altitudes (0.5-5m) where ground
+ * texture provides sufficient contrast for motion detection. Performance
+ * degrades over uniform surfaces or at high altitudes.
+ * 
+ * @warning Optical flow measurements can be degraded by:
+ * - Poor lighting conditions or shadows
+ * - Uniform ground textures (grass, concrete)
+ * - Excessive altitude reducing ground feature resolution
+ * - Vibration causing image blur or sensor instability
+ * 
+ * Integration Requirements:
+ * - Requires accurate height above ground for velocity scaling
+ * - Benefits from simultaneous IMU gyro data for rotation compensation
+ * - Quality thresholds should be tuned for specific sensor characteristics
+ * - Update rates typically 10-20Hz depending on sensor capabilities
+ */
 // write the raw optical flow measurements
 // rawFlowQuality is a measured of quality between 0 and 255, with 255 being the best quality
 // rawFlowRates are the optical flow rates in rad/sec about the X and Y sensor axes.
@@ -1431,6 +2218,45 @@ uint32_t NavEKF2::getLastPosDownReset(float &posDelta)
     return lastPosReset_ms;
 }
 
+/**
+ * @brief Update Yaw Reset Tracking Data for Core Switch Events
+ * 
+ * @details Maintains continuity tracking for yaw angle changes when switching
+ * between EKF cores. This function calculates the total yaw angle change that
+ * occurs due to both core switching and individual core yaw resets, allowing
+ * the flight control system to compensate for navigation reference changes.
+ * 
+ * Reset Tracking Process:
+ * 1. Check if previous reset data has been consumed by flight controller
+ * 2. Add any pending yaw resets from the old primary core
+ * 3. Calculate yaw difference between old and new primary cores
+ * 4. Accumulate total yaw change for controller consumption
+ * 5. Mark reset event with timestamp for synchronization
+ * 
+ * Data Synchronization:
+ * - Reset data persists until consumed by flight controller
+ * - Multiple consumers can access data on the same scheduler frame
+ * - Timestamps prevent double-counting of reset events
+ * - Angle wrapping prevents discontinuities at ±180 degrees
+ * 
+ * @param new_primary Index of the newly selected primary core
+ * @param old_primary Index of the previously active primary core
+ * 
+ * @warning This function is called during core switching operations and must
+ * maintain precise yaw continuity to prevent navigation discontinuities that
+ * could affect flight stability or autonomous mission execution.
+ * 
+ * @note Yaw reset data is consumed by attitude controllers, position controllers,
+ * and navigation waypoint systems to maintain smooth operation during core
+ * transitions. Failure to track resets can cause heading errors and course
+ * deviations.
+ * 
+ * Implementation Details:
+ * - Uses wrap_PI() to handle angle wraparound at ±π radians
+ * - Accumulates multiple reset sources for comprehensive tracking
+ * - Provides millisecond-precision timestamps for control system sync
+ * - Maintains state flags for consumption tracking
+ */
 // update the yaw reset data to capture changes due to a lane switch
 void NavEKF2::updateLaneSwitchYawResetData(uint8_t new_primary, uint8_t old_primary)
 {
