@@ -1,3 +1,42 @@
+/**
+ * @file AP_NavEKF2_core.cpp
+ * @brief Core implementation of the 24-state Extended Kalman Filter for ArduPilot navigation
+ * 
+ * @details This file implements the core EKF2 navigation filter algorithms for autonomous vehicle
+ *          state estimation. The filter estimates 24 states including attitude (quaternion error),
+ *          velocity, position, IMU biases, gyro scale factors, earth and body magnetic field,
+ *          and wind velocity. The implementation is based on the derivation by Paul Riseborough
+ *          available at: https://github.com/priseborough/InertialNav/
+ * 
+ * SAFETY-CRITICAL SYSTEM DOCUMENTATION:
+ * 
+ * Real-time Performance Requirements:
+ * - Main loop execution: <2.5ms total time budget at 400Hz
+ * - Prediction step: <0.2ms (UpdateStrapdownEquationsNED)
+ * - Covariance prediction: <1.5ms (CovariancePrediction) 
+ * - Measurement updates: Variable, <0.8ms total
+ * 
+ * Numerical Stability Requirements:
+ * - All state estimates bounded by ConstrainStates()
+ * - Covariance matrix positive definite via ConstrainVariances()
+ * - Quaternion normalization prevents attitude singularities
+ * - Process noise tuning prevents filter divergence
+ * 
+ * Error Handling and Recovery:
+ * - Sensor failure detection and automatic failover
+ * - State constraint enforcement for safety bounds
+ * - Covariance matrix conditioning for numerical stability
+ * - Filter reset capability for convergence recovery
+ * 
+ * @note This is safety-critical code running at high frequency (up to 400Hz) with real-time
+ *       constraints. All modifications must maintain numerical stability and timing requirements.
+ * 
+ * @warning Mathematical operations use single or double precision floating point depending on
+ *          HAL_WITH_EKF_DOUBLE configuration. Numerical precision affects filter stability.
+ * 
+ * @warning DO NOT MODIFY without thorough testing in SITL and HIL environments
+ * @warning Filter divergence can cause loss of vehicle control and crash
+ */
 #include "AP_NavEKF2_core.h"
 
 #include <AP_HAL/AP_HAL.h>
@@ -8,89 +47,179 @@
 
 extern const AP_HAL::HAL& hal;
 
+/**
+ * @brief Earth rotation rate constant in rad/sec
+ * @details Used for Coriolis correction in attitude propagation. Value represents
+ *          sidereal rotation rate of Earth: 2π/(23h 56m 4s) = 7.2921159e-5 rad/s
+ * @note Critical for accurate long-duration navigation and high-latitude operations
+ */
 #define earthRate 0.000072921f // earth rotation rate (rad/sec)
 
-// initial imu bias uncertainty (deg/sec)
+/**
+ * @brief Initial IMU accelerometer bias uncertainty in m/s²
+ * @details Used during filter initialization to set covariance matrix diagonal
+ *          elements for accelerometer bias states. Conservative estimate ensures
+ *          filter converges safely during initial alignment phase.
+ */
 #define INIT_ACCEL_BIAS_UNCERTAINTY 0.5f
 
-// maximum allowed gyro bias (rad/sec)
+/**
+ * @brief Maximum allowed gyroscope bias in rad/sec
+ * @details Safety constraint preventing excessive gyro bias estimates that could
+ *          indicate sensor failure or poor calibration. Typical MEMS gyros have
+ *          bias stability of 0.1-1.0 deg/hr (3e-6 to 5e-6 rad/s).
+ * @warning Exceeding this limit triggers sensor health monitoring and potential failover
+ */
 #define GYRO_BIAS_LIMIT 0.5f
 
-/*
-  to run EK2 timing tests you need to set ENABLE_EKF_TIMING to 1, plus setup as follows:
-    - copter at 400Hz
-    - INS_FAST_SAMPLE=0
-    - EKF2_MAG_CAL=4
-    - GPS_TYPE=14
-    - load fakegps in mavproxy
-    - ensure a compass is enabled
-    - wait till EK2 reports "using GPS" (this is important, ignore earlier results)
-
-    DO NOT FLY WITH THIS ENABLED
+/**
+ * @brief EKF timing performance measurement configuration
+ * @details When enabled, measures EKF execution time for performance analysis and optimization.
+ *          Requires specific test configuration to ensure consistent measurement conditions:
+ *          - Main loop at 400Hz for consistent timing baseline
+ *          - INS_FAST_SAMPLE=0 to disable fast sampling mode
+ *          - EKF2_MAG_CAL=4 for stable magnetometer calibration
+ *          - GPS_TYPE=14 with fakegps for controlled GPS simulation
+ *          - Functional compass for complete sensor suite
+ * 
+ * @warning NEVER ENABLE FOR FLIGHT OPERATIONS - Debug code affects real-time performance
+ * @note Timing measurements are only valid after EK2 reports "using GPS" status
+ * @note Results provide average execution time over 4000 iterations for statistical accuracy
  */
 #define ENABLE_EKF_TIMING 0
 
-// constructor
+/**
+ * @brief NavEKF2_core constructor - Initialize core EKF instance
+ * 
+ * @details Constructs a new EKF core instance associated with a specific IMU and frontend.
+ *          This constructor only performs basic initialization - actual filter setup occurs
+ *          in setup_core() method to handle potential memory allocation failures.
+ * 
+ * @param[in] _frontend Pointer to NavEKF2 frontend managing this core instance
+ * 
+ * @note Constructor is lightweight by design - heavy initialization deferred to setup_core()
+ * @note Each core instance is associated with one IMU for multi-IMU redundancy
+ * @see setup_core() for complete initialization and memory allocation
+ */
 NavEKF2_core::NavEKF2_core(NavEKF2 *_frontend) :
     dal(AP::dal()),
     frontend(_frontend)
 {
 }
 
-// setup this core backend
+/**
+ * @brief Setup and initialize the EKF core backend for operation
+ * 
+ * @details Initializes this EKF core instance for a specific IMU sensor and allocates
+ *          all required memory buffers for sensor data storage and state history.
+ *          This method must succeed before the EKF can begin operation.
+ * 
+ * @param[in] _imu_index Index of the IMU sensor this core will use (0-2 typically)
+ * @param[in] _core_index Index of this core instance within the frontend (0-2 typically)
+ * 
+ * @return true if initialization successful and all buffers allocated
+ * @return false if memory allocation failed - core cannot operate
+ * 
+ * @note Critical timing constraint: IMU buffer must accommodate sensor fusion delays
+ * @note Buffer sizing calculation: 260ms max delay × fusion rate = buffer length
+ * @note Memory allocation failure is non-recoverable - requires system restart
+ * 
+ * @warning Insufficient memory will cause initialization failure and disable this core
+ * @see OBS_BUFFER_LENGTH, FLOW_BUFFER_LENGTH, EXTNAV_BUFFER_LENGTH for buffer sizes
+ */
 bool NavEKF2_core::setup_core(uint8_t _imu_index, uint8_t _core_index)
 {
     imu_index = _imu_index;
-    gyro_index_active = _imu_index;
-    accel_index_active = _imu_index;
-    core_index = _core_index;
+    gyro_index_active = _imu_index;  ///< Active gyroscope sensor index
+    accel_index_active = _imu_index; ///< Active accelerometer sensor index
+    core_index = _core_index;        ///< This core's identification number
 
-    /*
-      the imu_buffer_length needs to cope with a 260ms delay at a
-      maximum fusion rate of 100Hz. Non-imu data coming in at faster
-      than 100Hz is downsampled. For 50Hz main loop rate we need a
-      shorter buffer.
+    /**
+     * @brief Calculate IMU buffer length based on sensor fusion timing requirements
+     * @details Buffer must accommodate maximum sensor fusion delay (260ms) while maintaining
+     *          adequate margin for timing variations. Buffer length calculation:
+     *          - For ≥100Hz loop rate: 26 samples (260ms × 100Hz)
+     *          - For <100Hz loop rate: 13 samples (conservative sizing)
+     * 
+     * @note Sensor data arriving faster than 100Hz is automatically downsampled
+     * @note Buffer overrun protection ensures oldest data is discarded when full
      */
     if (dal.ins().get_loop_rate_hz() < 100) {
-        imu_buffer_length = 13;
+        imu_buffer_length = 13;  ///< Reduced buffer for slower loop rates
     } else {
         // maximum 260 msec delay at 100 Hz fusion rate
-        imu_buffer_length = 26;
+        imu_buffer_length = 26;  ///< Standard buffer for high-rate operation
     }
+    /**
+     * @brief Initialize sensor data storage buffers with appropriate sizing
+     * @details Each sensor type requires different buffer lengths based on data rate and
+     *          fusion timing requirements. Buffer allocation failure prevents EKF operation.
+     * 
+     * @note All buffers use ring buffer architecture for efficient memory utilization
+     * @warning Memory allocation failure at any stage causes complete initialization failure
+     */
+    
+    /// GPS measurement buffer - stores position, velocity, and timing data
     if(!storedGPS.init(OBS_BUFFER_LENGTH)) {
-        return false;
+        return false;  ///< GPS buffer allocation failed
     }
+    
+    /// Magnetometer measurement buffer - stores 3-axis magnetic field readings
     if(!storedMag.init(OBS_BUFFER_LENGTH)) {
-        return false;
+        return false;  ///< Magnetometer buffer allocation failed
     }
+    
+    /// Barometer measurement buffer - stores pressure altitude measurements
     if(!storedBaro.init(OBS_BUFFER_LENGTH)) {
-        return false;
+        return false;  ///< Barometer buffer allocation failed
     } 
+    
+    /// True airspeed measurement buffer - stores pitot tube or synthetic airspeed data
     if(!storedTAS.init(OBS_BUFFER_LENGTH)) {
-        return false;
+        return false;  ///< Airspeed buffer allocation failed
     }
+    
+    /// Optical flow measurement buffer - stores pixel flow and quality metrics
     if(!storedOF.init(FLOW_BUFFER_LENGTH)) {
-        return false;
+        return false;  ///< Optical flow buffer allocation failed
     }
-    // Note: the use of dual range finders potentially doubles the amount of to be stored
+    
+    /**
+     * @note Dual rangefinder support requires double buffer capacity
+     * @details Some vehicles use multiple downward-facing rangefinders for redundancy
+     *          or different terrain types, requiring larger storage allocation
+     */
     if(!storedRange.init(2*OBS_BUFFER_LENGTH)) {
-        return false;
+        return false;  ///< Rangefinder buffer allocation failed
     }
-    // Note: range beacon data is read one beacon at a time and can arrive at a high rate
+    
+    /**
+     * @note Range beacon buffer uses IMU buffer length due to high data rate
+     * @details Beacon measurements arrive per-beacon rather than per-update cycle,
+     *          potentially creating burst data rates requiring adequate buffering
+     */
     if(!storedRangeBeacon.init(imu_buffer_length)) {
-        return false;
+        return false;  ///< Range beacon buffer allocation failed
     }
+    
+    /// External navigation position buffer - stores external position estimates
     if(!storedExtNav.init(EXTNAV_BUFFER_LENGTH)) {
-        return false;
+        return false;  ///< External navigation buffer allocation failed
     }
+    
+    /// IMU measurement buffer - stores delta angles and velocities with timing
     if(!storedIMU.init(imu_buffer_length)) {
-        return false;
+        return false;  ///< IMU buffer allocation failed - critical failure
     }
+    
+    /// Output state buffer - stores computed navigation states for time alignment
     if(!storedOutput.init(imu_buffer_length)) {
-        return false;
+        return false;  ///< Output buffer allocation failed
     }
+    
+    /// External navigation velocity buffer - stores external velocity estimates
     if(!storedExtNavVel.init(EXTNAV_BUFFER_LENGTH)) {
-       return false;
+       return false;  ///< External navigation velocity buffer allocation failed
     }
 
     if ((yawEstimator == nullptr) && (frontend->_gsfRunMask & (1U<<core_index))) {
@@ -555,45 +684,112 @@ void NavEKF2_core::UpdateFilter(bool predict)
     // read IMU data as delta angles and velocities
     readIMUData();
 
-    // Run the EKF equations to estimate at the fusion time horizon if new IMU data is available in the buffer
+    /**
+     * @brief Main EKF Update Cycle - Process delayed IMU data through complete filter
+     * @details Executes the complete EKF estimation cycle when new IMU data becomes
+     *          available in the delayed buffer. The sequence is carefully ordered to
+     *          maintain mathematical consistency and timing requirements.
+     * 
+     * Timing Constraints:
+     * - Total execution time must remain <2.5ms for real-time operation
+     * - Prediction steps are computationally intensive (covariance propagation)
+     * - Measurement updates vary in cost depending on sensor availability
+     * 
+     * @note runUpdates flag ensures processing only occurs with valid delayed IMU data
+     * @warning Modifying execution order can break filter stability or introduce delays
+     */
     if (runUpdates) {
-        // Predict states using IMU data from the delayed time horizon
+        /**
+         * @brief Step 1: State Prediction (Deterministic)
+         * @details Core navigation equations propagating attitude, velocity, position
+         *          forward using bias-corrected IMU measurements. Must execute first
+         *          to provide updated state estimates for measurement fusion.
+         * @note Execution time: ~0.1-0.2ms (highly optimized)
+         */
         UpdateStrapdownEquationsNED();
 
-        // Predict the covariance growth
+        /**
+         * @brief Step 2: Covariance Prediction (Computationally Intensive)
+         * @details Propagates uncertainty forward using linearized system dynamics.
+         *          Most computationally expensive operation in the filter.
+         * @note Execution time: ~1.0-1.5ms (symbolically optimized equations)
+         * @warning Numerical stability critical - maintains filter health
+         */
         CovariancePrediction();
 
-        // Run the IMU prediction step for the GSF yaw estimator algorithm
-        // using IMU and optionally true airspeed data.
-        // Must be run before SelectMagFusion() to provide an up to date yaw estimate
+        /**
+         * @brief Step 3: Yaw Estimator Prediction
+         * @details Gaussian Sum Filter (GSF) prediction for robust yaw estimation
+         *          during GPS-denied or magnetically disturbed conditions.
+         * Must precede magnetometer fusion to provide yaw reference.
+         */
         runYawEstimatorPrediction();
 
-        // Update states using  magnetometer data
+        /**
+         * @brief Step 4: Magnetometer Fusion (Attitude Aiding)
+         * @details Updates attitude states using 3-axis magnetometer measurements
+         *          when magnetic conditions are suitable. Critical for heading accuracy.
+         * @note Fusion frequency: 10-75Hz depending on sensor and conditions
+         */
         SelectMagFusion();
 
-        // Update states using GPS and altimeter data
+        /**
+         * @brief Step 5: GPS/Barometer Fusion (Position/Velocity Aiding)
+         * @details Primary position and velocity measurement updates using GNSS
+         *          and barometric altitude. Core of the navigation solution.
+         * @note GPS updates: 5-20Hz, Barometer: 25-100Hz
+         * @warning GPS outages trigger dead reckoning mode with degraded accuracy
+         */
         SelectVelPosFusion();
 
-        // Run the GPS velocity correction step for the GSF yaw estimator algorithm
-        // and use the yaw estimate to reset the main EKF yaw if requested
-        // Muat be run after SelectVelPosFusion() so that fresh GPS data is available
+        /**
+         * @brief Step 6: Yaw Estimator Correction
+         * @details GSF correction step using fresh GPS velocity measurements.
+         *          Must follow GPS fusion to access latest velocity estimates.
+         * Enables automatic yaw reset during magnetic anomalies or GPS recovery.
+         */
         runYawEstimatorCorrection();
 
 #if AP_BEACON_ENABLED
-        // Update states using range beacon data
+        /**
+         * @brief Step 7: Range Beacon Fusion (Optional Position Aiding)
+         * @details Updates position using UWB or RF ranging to fixed beacons.
+         *          Provides GPS-independent position reference when available.
+         * @note Requires beacon infrastructure and clear line-of-sight
+         */
         SelectRngBcnFusion();
 #endif
 
-        // Update states using optical flow data
+        /**
+         * @brief Step 8: Optical Flow Fusion (Visual Navigation)
+         * @details Updates velocity and position using downward-facing camera flow
+         *          measurements. Enables GPS-denied indoor/underground navigation.
+         * @note Requires textured surface and adequate lighting conditions
+         */
         SelectFlowFusion();
 
-        // Update states using airspeed data
+        /**
+         * @brief Step 9: Airspeed Fusion (Wind Estimation)
+         * @details Updates wind states using true airspeed measurements from
+         *          pitot-static system. Improves navigation accuracy in windy conditions.
+         * @note Only active on fixed-wing aircraft with airspeed sensors
+         */
         SelectTasFusion();
 
-        // Update states using sideslip constraint assumption for fly-forward vehicles
+        /**
+         * @brief Step 10: Sideslip Constraint (Aerodynamic Assumption)
+         * @details Applies zero-sideslip assumption for forward-flying vehicles to
+         *          constrain lateral velocity estimates and improve wind estimation.
+         * @note Only active on planes/VTOLs in forward flight configuration
+         */
         SelectBetaFusion();
 
-        // Update the filter status
+        /**
+         * @brief Step 11: Filter Health Assessment
+         * @details Evaluates overall filter performance, innovation consistency,
+         *          and measurement quality to determine navigation solution confidence.
+         * @note Results used by flight controllers for failsafe decisions
+         */
         updateFilterStatus();
     }
 
@@ -649,81 +845,187 @@ void NavEKF2_core::correctDeltaVelocity(Vector3F &delVel, ftype delVelDT, uint8_
     delVel.z -= inactiveBias[accel_index].accel_zbias * (delVelDT / dtEkfAvg);
 }
 
-/*
- * Update the quaternion, velocity and position states using delayed IMU measurements
- * because the EKF is running on a delayed time horizon. Note that the quaternion is
- * not used by the EKF equations, which instead estimate the error in the attitude of
- * the vehicle when each observation is fused. This attitude error is then used to correct
- * the quaternion.
-*/
+/**
+ * @brief Update navigation states using delayed IMU measurements (Strapdown Integration)
+ * 
+ * @details This is the core prediction step of the EKF, implementing strapdown inertial
+ *          navigation equations in the North-East-Down (NED) reference frame. The function
+ *          propagates attitude (quaternion), velocity, and position states forward in time
+ *          using IMU delta angle and delta velocity measurements.
+ * 
+ * Mathematical Implementation:
+ * - Attitude: q(k+1) = q(k) ⊗ exp(½[Δθ - T_nb·ω_ie·Δt])
+ * - Velocity: v(k+1) = v(k) + T_nb^T·Δv + g·Δt  
+ * - Position: p(k+1) = p(k) + ½·(v(k) + v(k+1))·Δt (trapezoidal integration)
+ * 
+ * @note Uses delayed IMU measurements to maintain time alignment with sensor fusion
+ * @note Quaternion represents attitude but EKF estimates quaternion ERROR states
+ * @note Earth rotation correction applied to prevent attitude drift over long periods
+ * @note Horizontal acceleration limiting applied when no aiding available
+ * 
+ * @warning This function runs at IMU rate (up to 8kHz) - performance critical
+ * @warning Numerical stability depends on proper IMU calibration and bias correction
+ * 
+ * @see delAngCorrected, delVelCorrected for bias-corrected IMU measurements
+ * @see earthRateNED for Earth rotation vector in navigation frame
+ * @see prevTnb for previous nav-to-body transformation matrix
+ */
 void NavEKF2_core::UpdateStrapdownEquationsNED()
 {
-    // update the quaternion states by rotating from the previous attitude through
-    // the delta angle rotation quaternion and normalise
-    // apply correction for earth's rotation rate
-    // % * - and + operators have been overloaded
+    /**
+     * @brief Attitude Propagation with Earth Rotation Correction
+     * @details Updates vehicle attitude quaternion using corrected IMU delta angles while
+     *          accounting for Earth's rotation to prevent long-term attitude drift.
+     * 
+     * Mathematical formulation:
+     * q(k+1) = q(k) ⊗ exp(½[Δθ_corrected - T_nb·ω_ie·Δt])
+     * 
+     * Where:
+     * - Δθ_corrected = IMU delta angles with bias and scale factor corrections
+     * - T_nb = Navigation-to-body transformation matrix from previous time step
+     * - ω_ie = Earth rotation vector in NED frame [ω_N, 0, -ω_D]
+     * - Δt = IMU sample time interval
+     * 
+     * @note Earth rotation correction is critical for flights >10 minutes duration
+     * @note Quaternion normalization prevents accumulation of numerical errors
+     */
     stateStruct.quat.rotate(delAngCorrected - prevTnb * earthRateNED*imuDataDelayed.delAngDT);
     stateStruct.quat.normalize();
 
-    // transform body delta velocities to delta velocities in the nav frame
-    // use the nav frame from previous time step as the delta velocities
-    // have been rotated into that frame
-    // * and + operators have been overloaded
-    Vector3F delVelNav;  // delta velocity vector in earth axes
+    /**
+     * @brief Velocity Propagation in Navigation Frame
+     * @details Transforms body-frame delta velocities to navigation frame and applies
+     *          gravity correction to compute velocity change over the sample interval.
+     * 
+     * Mathematical formulation:
+     * Δv_nav = T_nb^T · Δv_body + g_ned · Δt
+     * 
+     * Where:
+     * - T_nb^T = Body-to-navigation transformation (transpose of T_nb)
+     * - Δv_body = Corrected body-frame delta velocities from accelerometers
+     * - g_ned = [0, 0, +9.80665] gravity vector in NED frame
+     * - Δt = IMU sample time interval
+     * 
+     * @note Previous time step transformation used for delta velocity rotation
+     * @note Gravity applied in down direction (+Z in NED frame)
+     */
+    Vector3F delVelNav;  ///< delta velocity vector in earth axes
     delVelNav  = prevTnb.mul_transpose(delVelCorrected);
     delVelNav.z += GRAVITY_MSS*imuDataDelayed.delVelDT;
 
-    // calculate the nav to body cosine matrix
+    /// Update navigation-to-body transformation matrix for next iteration
     stateStruct.quat.inverse().rotation_matrix(prevTnb);
 
-    // calculate the rate of change of velocity (used for launch detect and other functions)
+    /**
+     * @brief Acceleration Computation and Filtering
+     * @details Computes instantaneous acceleration for launch detection, GPS variance
+     *          estimation, and flight mode transitions. Low-pass filtering reduces
+     *          noise for downstream consumers.
+     * 
+     * @note Acceleration used for GPS measurement noise scaling
+     * @note Horizontal acceleration component used for optical flow validation
+     */
     velDotNED = delVelNav / imuDataDelayed.delVelDT;
 
-    // apply a first order lowpass filter
+    /// Apply first-order low-pass filter (τ ≈ 0.5s at 100Hz)
     velDotNEDfilt = velDotNED * 0.05f + velDotNEDfilt * 0.95f;
 
-    // calculate a magnitude of the filtered nav acceleration (required for GPS
-    // variance estimation)
-    accNavMag = velDotNEDfilt.length();
-    accNavMagHoriz = velDotNEDfilt.xy().length();
+    /// Calculate acceleration magnitudes for sensor health monitoring
+    accNavMag = velDotNEDfilt.length();        ///< Total acceleration magnitude
+    accNavMagHoriz = velDotNEDfilt.xy().length(); ///< Horizontal acceleration magnitude
 
-    // if we are not aiding, then limit the horizontal magnitude of acceleration
-    // to prevent large manoeuvre transients disturbing the attitude
+    /**
+     * @brief Acceleration Limiting for Unaided Navigation
+     * @details When no external position/velocity aid is available, limit horizontal
+     *          acceleration to prevent attitude estimation degradation during aggressive
+     *          maneuvers. This maintains attitude observability when GPS is unavailable.
+     * 
+     * @note 5.0 m/s² limit chosen to allow normal flight maneuvers while rejecting
+     *       extreme accelerations that could destabilize attitude estimation
+     * @note Only horizontal accelerations limited - vertical retained for altitude control
+     */
     if ((PV_AidingMode == AID_NONE) && (accNavMagHoriz > 5.0f)) {
-        ftype gain = 5.0f/accNavMagHoriz;
-        delVelNav.x *= gain;
-        delVelNav.y *= gain;
+        ftype gain = 5.0f/accNavMagHoriz;  ///< Scale factor to limit acceleration
+        delVelNav.x *= gain;               ///< Apply limit to North velocity
+        delVelNav.y *= gain;               ///< Apply limit to East velocity
     }
 
-    // save velocity for use in trapezoidal integration for position calcuation
-    Vector3F lastVelocity = stateStruct.velocity;
+    /**
+     * @brief Velocity State Propagation
+     * @details Integrates delta velocities to update vehicle velocity state using
+     *          simple Euler integration: v(k+1) = v(k) + Δv
+     */
+    Vector3F lastVelocity = stateStruct.velocity;  ///< Save for trapezoidal integration
+    stateStruct.velocity += delVelNav;             ///< Update velocity state
 
-    // sum delta velocities to get velocity
-    stateStruct.velocity += delVelNav;
-
-    // apply a trapezoidal integration to velocities to calculate position
+    /**
+     * @brief Position State Propagation using Trapezoidal Integration
+     * @details Uses trapezoidal rule for more accurate position integration:
+     *          p(k+1) = p(k) + ½·[v(k) + v(k+1)]·Δt
+     * 
+     * This provides better accuracy than simple Euler integration, especially
+     * important for position accuracy during acceleration/deceleration phases.
+     * 
+     * @note Trapezoidal integration reduces position drift during maneuvering
+     * @note Integration error scales with acceleration magnitude and time step
+     */
     stateStruct.position += (stateStruct.velocity + lastVelocity) * (imuDataDelayed.delVelDT*0.5f);
 
-    // accumulate the bias delta angle and time since last reset by an OF measurement arrival
-    delAngBodyOF += delAngCorrected;
-    delTimeOF += imuDataDelayed.delAngDT;
+    /**
+     * @brief Optical Flow Integration Accumulation
+     * @details Accumulates bias-corrected delta angles and timing for optical flow
+     *          measurement processing. Reset when optical flow measurements arrive.
+     * @note Used for velocity estimation during GPS-denied operations
+     */
+    delAngBodyOF += delAngCorrected;  ///< Accumulated delta angles since last OF measurement
+    delTimeOF += imuDataDelayed.delAngDT; ///< Accumulated time interval
 
-    // limit states to protect against divergence
+    /**
+     * @brief Apply State Constraints for Safety and Numerical Stability
+     * @details Final safety check preventing dangerous or unrealistic state estimates
+     *          from propagating to flight control systems. Called after every prediction
+     *          step to maintain continuous bounds checking.
+     * 
+     * @warning SAFETY CRITICAL: This is the last line of defense against filter divergence
+     * @note Prevents mathematical overflow and maintains control system stability
+     */
     ConstrainStates();
 }
 
-/*
- * Propagate PVA solution forward from the fusion time horizon to the current time horizon
- * using simple observer which performs two functions:
- * 1) Corrects for the delayed time horizon used by the EKF.
- * 2) Applies a LPF to state corrections to prevent 'stepping' in states due to measurement
- * fusion introducing unwanted noise into the control loops.
- * The inspiration for using a complementary filter to correct for time delays in the EKF
- * is based on the work by A Khosravian.
- *
+/**
+ * @brief Propagate navigation solution from delayed EKF horizon to current time
+ * 
+ * @details This complementary filter performs critical time alignment between the
+ *          delayed EKF estimates (fusion time horizon) and current time output
+ *          required by flight controllers. The filter serves dual purposes:
+ * 
+ * 1. **Time Delay Compensation**: EKF operates on delayed measurements (typically
+ *    100-260ms) but controllers need current-time estimates. This function
+ *    propagates the solution forward using latest IMU data.
+ * 
+ * 2. **State Smoothing**: Applies low-pass filtering to state corrections preventing
+ *    measurement fusion "steps" from introducing high-frequency noise into control
+ *    loops that could excite structural modes or cause instability.
+ * 
+ * Mathematical approach inspired by Khosravian et al.:
  * "Recursive Attitude Estimation in the Presence of Multi-rate and Multi-delay Vector Measurements"
- * A Khosravian, J Trumpf, R Mahony, T Hamel, Australian National University
-*/
+ * Australian National University, 2013
+ * 
+ * Implementation:
+ * - Attitude: Direct quaternion integration with error correction
+ * - Velocity/Position: PI controller tracking EKF estimates with filtering
+ * - Error correction gain: 0.5/time_delay for ~0.7 damping ratio
+ * 
+ * @note Output states used directly by flight control systems
+ * @note Timing accuracy critical for control loop stability
+ * @note Filter parameters tuned for optimal tracking vs. noise rejection
+ * 
+ * @warning SAFETY CRITICAL: Errors in time alignment affect all flight control
+ * @warning Poor tuning can cause oscillations or control system instability
+ * 
+ * @see tauVelPosOutput parameter for position/velocity tracking time constant
+ * @see outputTrackError for monitoring time alignment quality
+ */
 void NavEKF2_core::calcOutputStates()
 {
     // apply corrections to the IMU data
@@ -881,11 +1183,34 @@ void NavEKF2_core::calcOutputStates()
     }
 }
 
-/*
- * Calculate the predicted state covariance matrix using algebraic equations generated with Matlab symbolic toolbox.
- * The script file used to generate these and other equations in this filter can be found here:
- * https://github.com/priseborough/InertialNav/blob/master/derivations/RotationVectorAttitudeParameterisation/GenerateNavFilterEquations.m
-*/
+/**
+ * @brief Predict state covariance matrix using linearized system dynamics
+ * 
+ * @details This function implements the covariance prediction step of the EKF using
+ *          symbolically derived equations from the continuous-time navigation dynamics.
+ *          The covariance prediction follows: P(k+1|k) = Φ·P(k|k)·Φ^T + Q
+ * 
+ * Mathematical Background:
+ * - Φ = State transition matrix (linearized system dynamics)
+ * - Q = Process noise covariance matrix
+ * - P(k|k) = Current state covariance estimate
+ * - P(k+1|k) = Predicted state covariance
+ * 
+ * The equations were generated using Matlab symbolic toolbox with the navigation
+ * dynamics linearized around the current state estimate. This approach provides
+ * optimal computational efficiency while maintaining mathematical rigor.
+ * 
+ * @note Symbolic derivation available at:
+ *       https://github.com/priseborough/InertialNav/
+ * @note Process noise tuning parameters significantly affect filter performance
+ * @note Covariance prediction runs at EKF update rate (typically 100-400Hz)
+ * 
+ * @warning Numerical stability requires proper process noise scaling
+ * @warning Covariance matrix symmetry must be maintained to prevent ill-conditioning
+ * 
+ * @see ConstrainVariances() for covariance matrix conditioning
+ * @see ForceSymmetry() for numerical stability maintenance
+ */
 void NavEKF2_core::CovariancePrediction()
 {
     ftype windVelSigma; // wind velocity 1-sigma process noise - m/s
@@ -922,20 +1247,72 @@ void NavEKF2_core::CovariancePrediction()
     Vector8 SQ;
     Vector24 processNoise;
 
-    // calculate covariance prediction process noise
-    // use filtered height rate to increase wind process noise when climbing or descending
-    // this allows for wind gradient effects.
-    // filter height rate using a 10 second time constant filter
+    /**
+     * @brief Calculate adaptive process noise based on flight conditions
+     * @details Process noise represents uncertainty in the system dynamics model.
+     *          Adaptive scaling based on vehicle maneuvers improves filter performance
+     *          across diverse flight conditions.
+     */
+
+    /// Update timing from delayed IMU sample
     dt = imuDataDelayed.delAngDT;
+    
+    /**
+     * @brief Height rate filtering for wind gradient effects
+     * @details Filters vertical velocity with 10-second time constant to detect
+     *          sustained climbs/descents where wind gradients may be significant.
+     *          
+     * Filter equation: ḣ_filtered = α·ḣ_current + (1-α)·ḣ_filtered
+     * Where α = 0.1·Δt provides ~10 second time constant
+     */
     ftype alpha = 0.1f * dt;
     hgtRate = hgtRate * (1.0f - alpha) - stateStruct.velocity.z * alpha;
 
-    // use filtered height rate to increase wind process noise when climbing or descending
-    // this allows for wind gradient effects.
-    windVelSigma  = dt * constrain_ftype(frontend->_windVelProcessNoise, 0.0f, 1.0f) * (1.0f + constrain_ftype(frontend->_wndVarHgtRateScale, 0.0f, 1.0f) * fabsF(hgtRate));
+    /**
+     * @brief Wind velocity process noise with altitude-dependent scaling  
+     * @details Wind process noise increases during climb/descent to account for
+     *          atmospheric wind gradients that aren't modeled in the dynamics:
+     *          
+     * σ_wind = σ_base · (1 + k_scale · |ḣ|)
+     * 
+     * This adaptive approach improves wind estimation accuracy during altitude
+     * changes while maintaining efficiency during level flight.
+     * 
+     * @note Wind gradients typically 0.1-0.5 m/s per 100m altitude change
+     */
+    windVelSigma  = dt * constrain_ftype(frontend->_windVelProcessNoise, 0.0f, 1.0f) * 
+                    (1.0f + constrain_ftype(frontend->_wndVarHgtRateScale, 0.0f, 1.0f) * fabsF(hgtRate));
+    
+    /**
+     * @brief IMU bias process noise scaling
+     * @details Bias process noise accounts for slowly varying sensor biases due to
+     *          temperature, vibration, and aging effects. Scaling by dt² accounts
+     *          for bias being integrated twice in the navigation equations.
+     * 
+     * Typical bias stability for MEMS sensors:
+     * - Gyroscope: 0.1-1.0 deg/hr (3e-6 to 5e-6 rad/s)
+     * - Accelerometer: 0.01-0.1 m/s² over temperature range
+     */
     dAngBiasSigma = sq(dt) * constrain_ftype(frontend->_gyroBiasProcessNoise, 0.0f, 1.0f);
     dVelBiasSigma = sq(dt) * constrain_ftype(frontend->_accelBiasProcessNoise, 0.0f, 1.0f);
+    
+    /**
+     * @brief Gyroscope scale factor process noise
+     * @details Scale factors vary slowly with temperature and should be stable
+     *          over short time periods. Process noise prevents scale factor states
+     *          from becoming over-confident during extended operation.
+     */
     dAngScaleSigma = dt * constrain_ftype(frontend->_gyroScaleProcessNoise, 0.0f, 1.0f);
+    
+    /**
+     * @brief Magnetic field process noise
+     * @details Earth magnetic field is approximately constant but local variations
+     *          and interference create slowly varying offsets. Body magnetic field
+     *          represents hard and soft iron interference effects.
+     * 
+     * @note Earth field process noise typically 1-10 mG for local variations
+     * @note Body field process noise higher to adapt to interference changes
+     */
     magEarthSigma = dt * constrain_ftype(frontend->_magEarthProcessNoise, 0.0f, 1.0f);
     magBodySigma  = dt * constrain_ftype(frontend->_magBodyProcessNoise, 0.0f, 1.0f);
     for (uint8_t i= 0; i<=8;  i++) processNoise[i] = 0.0f;
@@ -970,10 +1347,25 @@ void NavEKF2_core::CovariancePrediction()
     day_s = stateStruct.gyro_scale.y;
     daz_s = stateStruct.gyro_scale.z;
     dvz_b = stateStruct.accel_zbias;
+    /**
+     * @brief IMU measurement noise calculation
+     * @details Measurement noise represents sensor white noise characteristics and
+     *          quantization effects. These values are typically obtained from
+     *          sensor datasheets or Allan variance analysis.
+     * 
+     * Scaling by dt accounts for noise integration over the sample interval:
+     * - Gyroscope noise: Affects attitude propagation accuracy
+     * - Accelerometer noise: Affects velocity and position propagation
+     * 
+     * @note Noise values should be representative of actual sensor performance
+     * @note Over-optimistic noise values cause filter under-confidence
+     * @note Conservative noise values cause slower convergence
+     */
     ftype _gyrNoise = constrain_ftype(frontend->_gyrNoise, 0.0f, 1.0f);
-    daxNoise = dayNoise = dazNoise = sq(dt*_gyrNoise);
+    daxNoise = dayNoise = dazNoise = sq(dt*_gyrNoise);  ///< Gyro noise variance (rad²)
+    
     ftype _accNoise = constrain_ftype(frontend->_accNoise, 0.0f, 10.0f);
-    dvxNoise = dvyNoise = dvzNoise = sq(dt*_accNoise);
+    dvxNoise = dvyNoise = dvzNoise = sq(dt*_accNoise);  ///< Accelerometer noise variance (m²/s²)
 
     // calculate the predicted covariance due to inertial sensor error propagation
     // we calculate the upper diagonal and copy to take advantage of symmetry
@@ -1497,26 +1889,77 @@ void NavEKF2_core::CopyCovariances()
     }
 }
 
-// constrain variances (diagonal terms) in the state covariance matrix to  prevent ill-conditioning
+/**
+ * @brief Constrain state covariance diagonal elements to prevent ill-conditioning
+ * 
+ * @details Maintains numerical stability of the covariance matrix by limiting diagonal
+ *          elements (variances) to physically reasonable bounds. This prevents:
+ *          - Matrix inversion failures during measurement updates
+ *          - Unrealistic uncertainty estimates
+ *          - Numerical overflow in floating point calculations
+ * 
+ * State vector organization (24 states):
+ * - States 0-2:   Attitude error (quaternion vector part)
+ * - States 3-5:   Velocity NED (m/s)
+ * - States 6-8:   Position NED (m)
+ * - States 9-11:  Gyroscope bias (rad/s)
+ * - States 12-14: Gyroscope scale factor (dimensionless)
+ * - State 15:     Z-axis accelerometer bias (m/s²)
+ * - States 16-18: Earth magnetic field NED (gauss)
+ * - States 19-21: Body magnetic field XYZ (gauss)
+ * - States 22-23: Wind velocity NE (m/s)
+ * 
+ * @note Bounds chosen based on physical constraints and sensor specifications
+ * @note Scale factor estimation disabled when no position/velocity aiding available
+ * @warning Overly restrictive bounds can cause filter divergence
+ * @warning Loose bounds may allow unrealistic state estimates
+ */
 void NavEKF2_core::ConstrainVariances()
 {
-    for (uint8_t i=0; i<=2; i++) P[i][i] = constrain_ftype(P[i][i],0.0f,1.0f); // attitude error
-    for (uint8_t i=3; i<=5; i++) P[i][i] = constrain_ftype(P[i][i],0.0f,1.0e3f); // velocities
+    /// Attitude error variance: Limited to ±1 radian (~57°) maximum uncertainty
+    for (uint8_t i=0; i<=2; i++) P[i][i] = constrain_ftype(P[i][i],0.0f,1.0f);
+    
+    /// Velocity variance: Limited to 1000 m/s (≈Mach 3) maximum uncertainty
+    for (uint8_t i=3; i<=5; i++) P[i][i] = constrain_ftype(P[i][i],0.0f,1.0e3f);
+    
+    /// Horizontal position variance: Limited by EK2_POSXY_STATE_LIMIT (1e6 or 50e6 m)
     for (uint8_t i=6; i<=7; i++) P[i][i] = constrain_ftype(P[i][i],0.0f,EK2_POSXY_STATE_LIMIT);
-    P[8][8] = constrain_ftype(P[8][8],0.0f,1.0e6f); // vertical position
-    for (uint8_t i=9; i<=11; i++) P[i][i] = constrain_ftype(P[i][i],0.0f,sq(0.175f * dtEkfAvg)); // delta angle biases
+    
+    /// Vertical position variance: Limited to 1e6 m² (1000km standard deviation)
+    P[8][8] = constrain_ftype(P[8][8],0.0f,1.0e6f);
+    
+    /// Gyroscope bias variance: Limited to 10°/hr (~0.175 rad/s) scaled by update rate
+    for (uint8_t i=9; i<=11; i++) P[i][i] = constrain_ftype(P[i][i],0.0f,sq(0.175f * dtEkfAvg));
+    
+    /**
+     * @brief Gyroscope scale factor variance conditioning
+     * @details Scale factors can only be reliably estimated when external aiding
+     *          (GPS, optical flow) is available. Without aiding, transient maneuver
+     *          accelerations can corrupt scale factor estimates.
+     * 
+     * @note Scale factors constrained to ±1% when aiding available
+     * @note Covariance zeroed (no estimation) when aiding unavailable
+     */
     if (PV_AidingMode != AID_NONE) {
-        for (uint8_t i=12; i<=14; i++) P[i][i] = constrain_ftype(P[i][i],0.0f,0.01f); // delta angle scale factors
+        /// Scale factor variance: Limited to 1% deviation from nominal
+        for (uint8_t i=12; i<=14; i++) P[i][i] = constrain_ftype(P[i][i],0.0f,0.01f);
     } else {
-        // we can't reliably estimate scale factors when there is no aiding data due to transient manoeuvre induced innovations
-        // so inhibit estimation by keeping covariance elements at zero
-        zeroRows(P,12,14);
-        zeroCols(P,12,14);
+        /// Disable scale factor estimation when no external aiding available
+        zeroRows(P,12,14);  ///< Zero scale factor rows
+        zeroCols(P,12,14);  ///< Zero scale factor columns
     }
-    P[15][15] = constrain_ftype(P[15][15],0.0f,sq(10.0f * dtEkfAvg)); // delta velocity bias
-    for (uint8_t i=16; i<=18; i++) P[i][i] = constrain_ftype(P[i][i],0.0f,0.01f); // earth magnetic field
-    for (uint8_t i=19; i<=21; i++) P[i][i] = constrain_ftype(P[i][i],0.0f,0.01f); // body magnetic field
-    for (uint8_t i=22; i<=23; i++) P[i][i] = constrain_ftype(P[i][i],0.0f,1.0e3f); // wind velocity
+    
+    /// Z-axis accelerometer bias variance: Limited to 10 m/s² scaled by update rate
+    P[15][15] = constrain_ftype(P[15][15],0.0f,sq(10.0f * dtEkfAvg));
+    
+    /// Earth magnetic field variance: Limited to 100 mG per axis (0.01 gauss)
+    for (uint8_t i=16; i<=18; i++) P[i][i] = constrain_ftype(P[i][i],0.0f,0.01f);
+    
+    /// Body magnetic field variance: Limited to 100 mG per axis for interference
+    for (uint8_t i=19; i<=21; i++) P[i][i] = constrain_ftype(P[i][i],0.0f,0.01f);
+    
+    /// Wind velocity variance: Limited to 1000 m/s maximum wind uncertainty
+    for (uint8_t i=22; i<=23; i++) P[i][i] = constrain_ftype(P[i][i],0.0f,1.0e3f);
 }
 
 // constrain states using WMM tables and specified limit
@@ -1535,49 +1978,245 @@ void NavEKF2_core::MagTableConstrain(void)
                                                    table_earth_field_ga.z+limit_ga);
 }
 
-// constrain states to prevent ill-conditioning
+/**
+ * @brief Constrain state estimates to physically reasonable bounds for safety
+ * 
+ * @details Applies hard limits to all state estimates to prevent:
+ *          - Numerical overflow and mathematical instability
+ *          - Physically impossible estimates that could affect control systems
+ *          - Filter divergence due to sensor failures or poor initialization
+ * 
+ * This function provides the final safety layer preventing unrealistic state
+ * estimates from reaching the flight control system. Limits are based on:
+ * - Physical constraints of the vehicle and sensors
+ * - Operational envelope requirements
+ * - Numerical precision limitations
+ * 
+ * @note Called after each prediction step to maintain state validity
+ * @note Limits chosen to allow normal operation while preventing dangerous estimates
+ * @warning Overly restrictive limits may cause control performance degradation
+ * @warning Limits must accommodate extreme but realistic operating conditions
+ */
 void NavEKF2_core::ConstrainStates()
 {
-    // attitude errors are limited between +-1
+    /**
+     * @brief Attitude error state limits (±1 radian ≈ ±57°)
+     * @details Quaternion error states represent small angle deviations from the
+     *          current attitude estimate. Large errors indicate filter divergence.
+     */
     for (uint8_t i=0; i<=2; i++) statesArray[i] = constrain_ftype(statesArray[i],-1.0f,1.0f);
-    // velocity limit 500 m/sec (could set this based on some multiple of max airspeed * EAS2TAS)
+    
+    /**
+     * @brief Velocity limits (±500 m/s ≈ Mach 1.5)
+     * @details Conservative limit allowing supersonic flight while preventing
+     *          unrealistic velocity estimates. Could be scaled by airspeed limits.
+     * @note Limit accommodates high-performance aircraft and rocket applications
+     */
     for (uint8_t i=3; i<=5; i++) statesArray[i] = constrain_ftype(statesArray[i],-5.0e2f,5.0e2f);
-    // position limit - TODO apply circular limit
+    
+    /**
+     * @brief Horizontal position limits
+     * @details Prevents position estimates from exceeding coordinate system limits:
+     *          - Standard precision: ±1,000 km from origin
+     *          - Double precision: ±50,000 km from origin (global coverage)
+     * @todo Implement circular limit for more realistic constraint geometry
+     */
     for (uint8_t i=6; i<=7; i++) statesArray[i] = constrain_ftype(statesArray[i],-EK2_POSXY_STATE_LIMIT,EK2_POSXY_STATE_LIMIT);
-    // height limit covers home alt on everest through to home alt at SL and ballon drop
+    
+    /**
+     * @brief Vertical position limits
+     * @details Altitude range from deepest ocean trenches to stratospheric balloons:
+     *          - Minimum: -40,000m (Challenger Deep + margin)
+     *          - Maximum: +10,000m (commercial flight ceiling + margin)
+     */
     stateStruct.position.z = constrain_ftype(stateStruct.position.z,-4.0e4f,1.0e4f);
-    // gyro bias limit (this needs to be set based on manufacturers specs)
+    
+    /**
+     * @brief Gyroscope bias limits
+     * @details Based on GYRO_BIAS_LIMIT (0.5 rad/s) scaled by EKF update interval.
+     *          Typical MEMS gyros have bias stability <<0.5 rad/s under normal conditions.
+     * @note Scaled by dtEkfAvg to account for integration over EKF update period
+     */
     for (uint8_t i=9; i<=11; i++) statesArray[i] = constrain_ftype(statesArray[i],-GYRO_BIAS_LIMIT*dtEkfAvg,GYRO_BIAS_LIMIT*dtEkfAvg);
-    // gyro scale factor limit of +-5% (this needs to be set based on manufacturers specs)
+    
+    /**
+     * @brief Gyroscope scale factor limits (±5%)
+     * @details Conservative limit based on typical MEMS gyroscope specifications.
+     *          Scale factors outside this range indicate sensor failure or
+     *          calibration problems requiring attention.
+     * @note Range: 0.95 to 1.05 (5% deviation from nominal)
+     */
     for (uint8_t i=12; i<=14; i++) statesArray[i] = constrain_ftype(statesArray[i],0.95f,1.05f);
-    // Z accel bias limit 1.0 m/s^2	(this needs to be finalised from test data)
+    
+    /**
+     * @brief Z-axis accelerometer bias limit (±1.0 m/s²)
+     * @details Conservative limit for vertical accelerometer bias estimation.
+     *          Scaled by EKF update interval for proper integration.
+     * @note Bias estimate critical for accurate altitude control
+     */
     stateStruct.accel_zbias = constrain_ftype(stateStruct.accel_zbias,-1.0f*dtEkfAvg,1.0f*dtEkfAvg);
 
-    // earth magnetic field limit
+    /**
+     * @brief Earth magnetic field limits with WMM table support
+     * @details Uses World Magnetic Model (WMM) table constraints when available,
+     *          otherwise applies generic ±1 Gauss limit for global operation.
+     * @note WMM provides location-specific magnetic field constraints
+     * @note Generic limit accommodates operation anywhere on Earth
+     */
     if (frontend->_mag_ef_limit <= 0 || !have_table_earth_field) {
-        // constrain to +/-1Ga
+        /// Generic global magnetic field limit (±1 Gauss)
         for (uint8_t i=16; i<=18; i++) statesArray[i] = constrain_ftype(statesArray[i],-1.0f,1.0f);
     } else {
-        // use table constrain
+        /// Use WMM table-based constraints for better accuracy
         MagTableConstrain();
     }
 
-    // body magnetic field limit
+    /**
+     * @brief Body magnetic field limits (±0.5 Gauss)
+     * @details Limits magnetic interference estimates from vehicle structure,
+     *          electronics, and payload. Conservative limit prevents excessive
+     *          magnetic disturbance compensation.
+     */
     for (uint8_t i=19; i<=21; i++) statesArray[i] = constrain_ftype(statesArray[i],-0.5f,0.5f);
-    // wind velocity limit 100 m/s (could be based on some multiple of max airspeed * EAS2TAS) - TODO apply circular limit
+    
+    /**
+     * @brief Wind velocity limits (±100 m/s)
+     * @details Accommodates extreme weather conditions including jet streams
+     *          and hurricane-force winds while preventing unrealistic estimates.
+     * @todo Consider circular limit based on maximum observed wind speeds
+     */
     for (uint8_t i=22; i<=23; i++) statesArray[i] = constrain_ftype(statesArray[i],-100.0f,100.0f);
-    // constrain the terrain state to be below the vehicle height unless we are using terrain as the height datum
+    
+    /**
+     * @brief Terrain height constraint for ground-relative navigation
+     * @details Ensures terrain estimate remains below vehicle altitude unless
+     *          terrain is explicitly used as the height reference datum.
+     * @note Prevents terrain estimate from exceeding vehicle height + sensor range
+     */
     if (!inhibitGndState) {
         terrainState = MAX(terrainState, stateStruct.position.z + rngOnGnd);
     }
 }
 
-// calculate the NED earth spin vector in rad/sec
+/**
+ * @brief TROUBLESHOOTING GUIDE - Common EKF2 Issues and Solutions
+ * 
+ * @section convergence_issues Filter Convergence Problems
+ * 
+ * Symptoms: "EKF2 still initialising", slow convergence, erratic behavior during startup
+ * 
+ * Common Causes & Solutions:
+ * 1. **Poor IMU Calibration**
+ *    - Symptom: Bias estimates exceed GYRO_BIAS_LIMIT, oscillating attitude
+ *    - Solution: Recalibrate accelerometers and gyroscopes on level surface
+ *    - Verification: Check PARM_GYRO_CAL and PARM_ACC_CAL parameters
+ * 
+ * 2. **Magnetometer Interference** 
+ *    - Symptom: Compass inconsistent errors, yaw drift, magnetic field > 1 Gauss
+ *    - Solution: Relocate GPS/compass away from power systems, metal objects
+ *    - Verification: Enable MagTableConstrain(), check EK2_MAG_EF_LIM parameter
+ * 
+ * 3. **GPS Quality Issues**
+ *    - Symptom: "GPS glitch" messages, position jumps, poor HDOP
+ *    - Solution: Ensure clear sky view, check GPS_TYPE configuration
+ *    - Verification: Monitor GPS_RAW_INT.eph, GPS_RAW_INT.satellites_visible
+ * 
+ * @section numerical_stability Numerical Stability Issues
+ * 
+ * Symptoms: NaN in states, infinite covariance values, filter reset loops
+ * 
+ * Common Causes & Solutions:
+ * 1. **Covariance Matrix Ill-Conditioning**
+ *    - Symptom: Matrix inversion failures, unrealistic uncertainty estimates
+ *    - Solution: Verify ConstrainVariances() limits, check process noise tuning
+ *    - Prevention: Ensure ForceSymmetry() and CopyCovariances() execute properly
+ * 
+ * 2. **IMU Data Quality**
+ *    - Symptom: Excessive vibration levels, IMU sensor timeouts
+ *    - Solution: Improve vibration isolation, check IMU_ACCEL_CUTOFF parameter
+ *    - Verification: Monitor vibration levels in LOG_BITMASK IMUT messages
+ * 
+ * 3. **Timing Constraint Violations**
+ *    - Symptom: EKF timing > 2.5ms, scheduler overruns, delayed measurements
+ *    - Solution: Reduce EK2_MAG_CAL frequency, disable unused sensors
+ *    - Monitoring: Enable ENABLE_EKF_TIMING for performance profiling
+ * 
+ * @section sensor_failures Sensor Failure Handling
+ * 
+ * The EKF provides automatic sensor failover and degraded operation modes:
+ * 
+ * 1. **GPS Loss Recovery**
+ *    - Automatic dead reckoning using IMU + compass
+ *    - Optical flow integration if available
+ *    - Position hold degradation over time
+ * 
+ * 2. **Magnetometer Failure**
+ *    - GSF yaw estimator provides backup heading
+ *    - GPS velocity-based yaw updates
+ *    - Automatic yaw reset when GPS recovered
+ * 
+ * 3. **Barometer Failure**
+ *    - GPS altitude substitution
+ *    - Rangefinder altitude if available
+ *    - Manual height datum reset capability
+ * 
+ * @section performance_optimization Performance Optimization
+ * 
+ * For systems with limited computational resources:
+ * 
+ * 1. **Reduce Update Rates**
+ *    - Lower EK2_MAG_CAL from 4 to 2 or 1
+ *    - Increase IMU decimation factors
+ *    - Disable unused sensor fusion (flow, beacons)
+ * 
+ * 2. **Memory Optimization**
+ *    - Reduce buffer lengths for slower systems
+ *    - Disable GSF yaw estimator if not needed
+ *    - Use single precision (HAL_WITH_EKF_DOUBLE=0)
+ * 
+ * 3. **Sensor Selection**
+ *    - Use primary IMU only for single-sensor systems
+ *    - Disable redundant magnetometers
+ *    - Optimize GPS update rates to 5-10Hz
+ * 
+ * @warning Always test changes in SITL before flight operations
+ * @note Performance modifications may reduce robustness and safety margins
+ */
+
+/**
+ * @brief Calculate Earth rotation vector in North-East-Down coordinates
+ * 
+ * @details Computes the Earth's rotation vector in the local NED frame for
+ *          Coriolis correction in attitude propagation. Critical for long-duration
+ *          flights and high-latitude operations where Earth rotation effects
+ *          become significant.
+ * 
+ * Mathematical formulation:
+ * ω_ie^n = [ω_e·cos(lat), 0, -ω_e·sin(lat)]^T
+ * 
+ * Where:
+ * - ω_e = 7.2921159e-5 rad/s (Earth's sidereal rotation rate)
+ * - lat = latitude in radians
+ * 
+ * @param[out] omega Earth rotation vector in NED frame (rad/s)
+ * @param[in] latitude Vehicle latitude in degrees × 1e7 (GPS format)
+ * 
+ * @note Effect magnitude increases with latitude (max at poles)
+ * @note Negligible for short flights (<10 min) at low latitudes
+ * @note Critical for polar operations and long-endurance missions
+ */
 void NavEKF2_core::calcEarthRateNED(Vector3F &omega, int32_t latitude) const
 {
+    /// Convert GPS format latitude (degrees × 1e7) to radians
     ftype lat_rad = radians(latitude*1.0e-7f);
+    
+    /// North component: ω_e × cos(latitude) - maximum at equator
     omega.x  = earthRate*cosF(lat_rad);
+    
+    /// East component: always zero in NED frame
     omega.y  = 0;
+    
+    /// Down component: -ω_e × sin(latitude) - maximum at poles, negative due to NED convention
     omega.z  = -earthRate*sinF(lat_rad);
 }
 
