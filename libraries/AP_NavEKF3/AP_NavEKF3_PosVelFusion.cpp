@@ -1,3 +1,29 @@
+/*
+ * Position and Velocity Fusion for ArduPilot NavEKF3
+ * 
+ * This file implements the core position and velocity measurement fusion algorithms
+ * for the Extended Kalman Filter (EKF3) navigation system. It handles integration
+ * of measurements from multiple aiding sources including GPS, external navigation
+ * systems, rangefinders, barometers, and body-frame odometry sensors.
+ * 
+ * COORDINATE FRAME CONVENTIONS:
+ * - NED (North-East-Down): Navigation frame aligned with Earth's surface
+ * - Body Frame: Fixed to vehicle with X-forward, Y-right, Z-down
+ * - ECEF (Earth-Centered-Earth-Fixed): GPS native coordinate system
+ * 
+ * MEASUREMENT FUSION ARCHITECTURE:
+ * The fusion system processes measurements sequentially using the standard Kalman
+ * filter equations with innovation sequence testing for outlier rejection. Each
+ * measurement type undergoes geometric corrections for sensor offsets, coordinate
+ * frame transformations, and consistency validation before state updates.
+ * 
+ * SAFETY CONSIDERATIONS:
+ * All state resets and measurement fusion operations include comprehensive safety
+ * checks to prevent navigation discontinuities that could affect vehicle control.
+ * Position and velocity resets are performed with careful covariance reinitialization
+ * to maintain filter stability and provide accurate uncertainty estimates.
+ */
+
 #include <AP_HAL/AP_HAL.h>
 
 #include "AP_NavEKF3.h"
@@ -6,11 +32,55 @@
 #include <AP_DAL/AP_DAL.h>
 
 /********************************************************
-*                   RESET FUNCTIONS                     *
+*                   STATE RESET FUNCTIONS               *
+*                                                       *
+* These functions perform controlled resets of position *
+* and velocity states with proper covariance handling   *
+* to maintain filter stability and navigation          *
+* continuity. Each reset operation includes safety     *
+* checks and uncertainty reinitialization.             *
 ********************************************************/
 
-// Reset XY velocity states to last GPS measurement if available or to zero if in constant position mode or if PV aiding is not absolute
-// Do not reset vertical velocity using GPS as there is baro alt available to constrain drift
+/**
+ * @brief Reset horizontal velocity states with sensor source prioritization
+ * 
+ * @details This function performs a controlled reset of NED velocity states using
+ *          the most appropriate available sensor data. The reset process includes:
+ *          
+ *          COORDINATE FRAME HANDLING:
+ *          - GPS velocities are provided in Earth-fixed ECEF and converted to local NED
+ *          - External navigation data is already in NED relative to the navigation origin
+ *          - Body-frame velocities require attitude transformation to NED frame
+ *          
+ *          SENSOR PRIORITIZATION (in order of preference):
+ *          1. GPS velocity (when available and recent, with antenna offset correction)
+ *          2. External navigation velocity (visual-inertial odometry, motion capture)
+ *          3. Zero velocity assumption (non-navigating modes)
+ *          
+ *          COVARIANCE REINITIALIZATION:
+ *          The velocity state covariances P[4][4] and P[5][5] are reset based on:
+ *          - Reported sensor accuracy when available (GPS speed accuracy)
+ *          - Frontend noise parameters as minimum bounds
+ *          - Default conservative values when no sensor data is available
+ *          
+ *          SAFETY CONSIDERATIONS:
+ *          - Vertical velocity is NOT reset to preserve barometric altitude constraints
+ *          - All stored output history is updated to maintain temporal consistency
+ *          - Reset delta is calculated for external navigation continuity corrections
+ *          - Time stamps are updated for timeout detection and health monitoring
+ * 
+ * @param[in] velResetSource Specifies the preferred sensor source for reset data
+ *                          (DEFAULT uses frontend configuration, specific sources override)
+ * 
+ * @note This function does not reset Z-axis velocity as barometric altitude provides
+ *       better vertical drift constraints than GPS vertical velocity
+ * 
+ * @warning Called during filter initialization, GPS receiver changes, and timeout recovery.
+ *          Improper use can cause navigation discontinuities affecting vehicle control.
+ * 
+ * @see CorrectGPSForAntennaOffset() for GPS antenna position compensation
+ * @see frontend->sources.getVelXYSource() for configured velocity source selection
+ */
 void NavEKF3_core::ResetVelocity(resetDataSource velResetSource)
 {
     // if reset source is not specified then use user defined velocity source
@@ -90,7 +160,55 @@ void NavEKF3_core::ResetVelocity(resetDataSource velResetSource)
     lastVelReset_ms = imuSampleTime_ms;
 }
 
-// resets position states to last GPS measurement or to zero if in constant position mode
+/**
+ * @brief Reset horizontal position states with multi-sensor source selection
+ * 
+ * @details Performs controlled reset of NED horizontal position states using the
+ *          highest priority available sensor data. This critical operation maintains
+ *          navigation continuity during sensor transitions and failure recovery.
+ *          
+ *          COORDINATE FRAME TRANSFORMATIONS:
+ *          - GPS lat/lon converted to local NED using EKF origin (Location.get_distance_NE_ftype)
+ *          - External navigation positions assumed in NED relative to public origin
+ *          - Beacon positions directly available in NED coordinates from ranging solution
+ *          - Time compensation applied for measurement age using velocity estimates
+ *          
+ *          SENSOR SOURCE PRIORITIZATION:
+ *          1. GPS position (with antenna offset correction and time compensation)
+ *          2. Range beacon trilateration (when 3D solution available)
+ *          3. External navigation (visual-inertial odometry, motion capture systems)
+ *          4. Last known position (fallback for constant position mode)
+ *          
+ *          COVARIANCE MATRIX HANDLING:
+ *          Position covariances P[7][7] (North) and P[8][8] (East) are reinitialized using:
+ *          - GPS reported horizontal accuracy when available and valid
+ *          - Beacon positioning covariance from alignment filter
+ *          - External navigation reported position error
+ *          - Frontend horizontal position noise parameter as minimum bound
+ *          
+ *          TIME SYNCHRONIZATION:
+ *          GPS positions are time-compensated using the time difference between the
+ *          GPS measurement timestamp and the EKF fusion time horizon:
+ *          position_corrected = gps_position + gps_velocity * time_delta
+ *          
+ *          SAFETY AND CONTINUITY:
+ *          - All stored output buffers updated to prevent navigation discontinuities
+ *          - Position reset delta calculated for external system corrections
+ *          - Timeout flags cleared and health monitoring timestamps updated
+ *          - GPS sensor index recorded for multi-receiver installations
+ * 
+ * @param[in] posResetSource Preferred sensor source (DEFAULT uses frontend configuration)
+ *                          Options: GPS, RNGBCN, EXTNAV, or system-determined priority
+ * 
+ * @note This function only resets horizontal (NE) position states. Vertical position
+ *       reset is handled separately by ResetHeight() due to different sensor priorities
+ * 
+ * @warning Position resets can cause significant navigation jumps. Calling systems
+ *          must account for reset deltas in guidance and control algorithms.
+ * 
+ * @see CorrectGPSForAntennaOffset() for GPS antenna position correction methodology
+ * @see EKF_origin.get_distance_NE_ftype() for coordinate frame transformation details
+ */
 void NavEKF3_core::ResetPosition(resetDataSource posResetSource)
 {
     // if reset source is not specified thenn use the user defined position source
@@ -283,7 +401,56 @@ void NavEKF3_core::ResetPositionD(ftype posD)
     lastPosResetD_ms = imuSampleTime_ms;
 }
 
-// reset the vertical position state using the last height measurement
+/**
+ * @brief Reset vertical position and velocity states using current height measurement
+ * 
+ * @details Performs comprehensive reset of vertical navigation states including position,
+ *          velocity, and terrain height estimates. This function is critical for maintaining
+ *          accurate altitude control and preventing vertical navigation drift.
+ *          
+ *          VERTICAL COORDINATE SYSTEM:
+ *          - NED convention: positive Z is downward (negative altitude)
+ *          - Height measurements (hgtMea) are positive upward from reference
+ *          - State position Z = -height_measurement for NED compliance
+ *          
+ *          STATE RESET SEQUENCE:
+ *          1. Position state reset: stateStruct.position.z = -hgtMea
+ *          2. Terrain state adjustment based on ground contact status
+ *          3. Vertical velocity reset using best available source
+ *          4. Covariance matrix reinitialization for both position and velocity
+ *          5. Complementary filter state synchronization
+ *          
+ *          TERRAIN HEIGHT MANAGEMENT:
+ *          - On ground: terrain_state = position_z + ground_clearance
+ *          - In flight: terrain_state = max(computed_value, previous_terrain_state)
+ *          - Prevents impossible below-ground terrain estimates
+ *          
+ *          VERTICAL VELOCITY SOURCE SELECTION:
+ *          Priority order for velocity reset (when airborne):
+ *          1. GPS vertical velocity (when available and GPS is primary navigation source)
+ *          2. External navigation vertical velocity (visual-inertial systems)
+ *          3. Zero velocity (when on ground for ground effect compensation)
+ *          
+ *          COVARIANCE REINITIALIZATION:
+ *          - Position variance P[9][9] = posDownObsNoise (from current height sensor)
+ *          - Velocity variance P[6][6] based on source (GPS/external nav noise parameters)
+ *          - Cross-correlations zeroed for clean restart
+ *          
+ *          COMPLEMENTARY FILTER SYNCHRONIZATION:
+ *          The vertical complementary filter states are updated to match:
+ *          - vertCompFiltState.pos = new position
+ *          - vertCompFiltState.vel = new velocity
+ *          This ensures consistency between EKF and complementary filter outputs.
+ * 
+ * @note This function resets both vertical position AND velocity states, unlike
+ *       horizontal resets which handle position and velocity separately
+ * 
+ * @warning Height resets can cause sudden altitude changes in control outputs.
+ *          Calling this during critical flight phases may affect vehicle safety.
+ * 
+ * @see selectHeightForFusion() for height sensor selection logic
+ * @see frontend->sources.useVelZSource() for vertical velocity source configuration
+ */
 void NavEKF3_core::ResetHeight(void)
 {
     // Store the position before the reset so that we can record the reset delta
@@ -402,8 +569,58 @@ bool NavEKF3_core::resetHeightDatum(void)
     return true;
 }
 
-/*
-  correct GPS data for position offset of antenna phase centre relative to the IMU
+/**
+ * @brief Correct GPS measurements for antenna position offset relative to IMU
+ * 
+ * @details Applies geometric corrections to GPS position and velocity measurements
+ *          to account for the physical separation between the GPS antenna phase center
+ *          and the vehicle's IMU/center of navigation. This correction is essential
+ *          for accurate navigation, especially during vehicle rotation.
+ *          
+ *          GEOMETRIC TRANSFORMATION PRINCIPLES:
+ *          
+ *          Position Correction:
+ *          The GPS antenna measures position at its physical location, but navigation
+ *          requires position at the IMU location. The correction involves:
+ *          1. Get antenna offset vector in body frame: posOffsetBody
+ *          2. Transform to Earth frame: posOffsetEarth = Tnb^T * posOffsetBody
+ *          3. Apply correction: GPS_pos_corrected = GPS_pos_raw - posOffsetEarth
+ *          
+ *          Velocity Correction:
+ *          GPS velocity measurements include rotational effects due to antenna offset.
+ *          The correction removes this rotational velocity component:
+ *          1. Calculate rotational velocity: velRotation = angularRate × posOffsetBody
+ *          2. Transform to Earth frame: velOffsetEarth = Tnb^T * velRotation
+ *          3. Apply correction: GPS_vel_corrected = GPS_vel_raw - velOffsetEarth
+ *          
+ *          COORDINATE FRAME TRANSFORMATIONS:
+ *          - Body frame: X-forward, Y-right, Z-down relative to vehicle
+ *          - Earth frame: North-East-Down relative to navigation origin
+ *          - Transformation matrix Tnb converts body to navigation frame
+ *          - Transpose operation (Tnb^T) converts navigation to body frame
+ *          
+ *          ANGULAR RATE CONSIDERATIONS:
+ *          - Uses delayed IMU angular rate data synchronized with GPS measurement time
+ *          - Angular rates converted from delta angles: rate = delAng / delAngDT
+ *          - TODO: Apply group delay filtering to match GPS measurement latency
+ *          
+ *          REFERENCE FRAME OFFSETS:
+ *          - Antenna offset measured from configured GPS antenna position parameter
+ *          - Accelerometer offset (accelPosOffset) subtracted to get IMU-relative offset
+ *          - Height correction applied with appropriate sign convention for NED frame
+ * 
+ * @param[in,out] gps_data GPS measurement structure containing position and velocity
+ *                        Modified in-place with corrected values
+ * 
+ * @note The correction flag prevents double-correction of the same measurement.
+ *       Once corrected, subsequent calls return immediately.
+ * 
+ * @warning Incorrect antenna offset configuration can introduce systematic navigation
+ *          errors, particularly during aggressive maneuvering with high angular rates.
+ * 
+ * @see dal.gps().get_antenna_offset() for antenna position configuration
+ * @see prevTnb transformation matrix for body-to-navigation coordinate conversion
+ * @see Location::offset_latlng() for GPS coordinate manipulation
  */
 void NavEKF3_core::CorrectGPSForAntennaOffset(gps_elements &gps_data) const
 {
@@ -429,7 +646,70 @@ void NavEKF3_core::CorrectGPSForAntennaOffset(gps_elements &gps_data) const
     gps_data.hgt += posOffsetEarth.z;
 }
 
-// correct external navigation earth-frame position using sensor body-frame offset
+/**
+ * @brief Correct external navigation position for sensor mounting offset
+ * 
+ * @details Applies geometric corrections to external navigation position measurements
+ *          to account for the physical offset between the external navigation sensor
+ *          (e.g., visual odometry camera, motion capture marker) and the vehicle's
+ *          center of navigation (IMU location). This correction is essential for
+ *          accurate position estimation when sensors are not co-located.
+ *          
+ *          COORDINATE FRAME ALIGNMENT:
+ *          
+ *          External navigation systems typically provide measurements relative to
+ *          a different coordinate origin than the EKF navigation origin:
+ *          - External nav: Relative to public_origin (standard navigation reference)
+ *          - EKF internal: Relative to EKF_origin (filter-specific reference)
+ *          
+ *          The function first aligns coordinate origins:
+ *          position_aligned = ext_nav_position + origin_offset
+ *          where origin_offset = EKF_origin.get_distance_NE_ftype(public_origin)
+ *          
+ *          GEOMETRIC SENSOR OFFSET CORRECTION:
+ *          
+ *          For sensors not co-located with the IMU:
+ *          1. Get sensor position offset in body frame (from visual odometry configuration)
+ *          2. Subtract accelerometer position offset to get IMU-relative offset
+ *          3. Transform offset to Earth frame using current attitude estimate
+ *          4. Apply correction: corrected_position = measured_position - earth_offset
+ *          
+ *          Mathematical formulation:
+ *          r_offset_body = sensor_position - IMU_position (body frame)
+ *          r_offset_earth = Tnb^T * r_offset_body (Earth frame)
+ *          position_corrected = position_measured - r_offset_earth
+ *          
+ *          TRANSFORMATION MATRIX USAGE:
+ *          - prevTnb: Navigation-to-body transformation matrix (DCM)
+ *          - prevTnb.mul_transpose(): Equivalent to body-to-navigation transformation
+ *          - Used for converting body-frame offsets to navigation frame
+ *          
+ *          VISUAL ODOMETRY INTEGRATION:
+ *          
+ *          Visual odometry systems often have cameras mounted away from the IMU:
+ *          - Camera position offset configured via visual odometry parameters
+ *          - Offset measured from IMU center to camera optical center
+ *          - Correction accounts for camera perspective and mounting location
+ *          - Essential for accurate position fusion from visual navigation
+ *          
+ *          COORDINATE FRAME CONVENTIONS:
+ *          - Body frame: X-forward, Y-right, Z-down (aerospace convention)
+ *          - Navigation frame: North-East-Down (NED) local tangent plane
+ *          - Position offsets: Measured from IMU center in body frame coordinates
+ * 
+ * @param[in,out] ext_nav_data External navigation measurement structure
+ *                            Position data modified in-place with corrections applied
+ * 
+ * @note The correction flag prevents double-correction of the same measurement.
+ *       Once corrected, subsequent calls return immediately.
+ * 
+ * @warning Incorrect sensor offset configuration can introduce systematic position
+ *          errors proportional to the offset magnitude and vehicle attitude changes.
+ * 
+ * @see dal.visualodom()->get_pos_offset() for visual odometry sensor offset configuration  
+ * @see EKF_origin vs public_origin coordinate frame relationship
+ * @see prevTnb transformation matrix for attitude-dependent coordinate conversion
+ */
 void NavEKF3_core::CorrectExtNavForSensorOffset(ext_nav_elements &ext_nav_data)
 {
     // return immediately if already corrected
@@ -457,7 +737,93 @@ void NavEKF3_core::CorrectExtNavForSensorOffset(ext_nav_elements &ext_nav_data)
 #endif
 }
 
-// correct external navigation earth-frame velocity using sensor body-frame offset
+/**
+ * @brief Correct external navigation velocity for sensor rotational effects
+ * 
+ * @details Removes rotational velocity components from external navigation velocity
+ *          measurements that arise from sensor mounting offset relative to the IMU.
+ *          When a sensor is not co-located with the vehicle's center of rotation,
+ *          its velocity measurements include additional rotational velocity components
+ *          that must be removed to obtain the correct navigation velocity.
+ *          
+ *          ROTATIONAL VELOCITY CORRECTION THEORY:
+ *          
+ *          For a sensor mounted with position offset r from the IMU:
+ *          v_sensor = v_IMU + ω × r
+ *          
+ *          Where:
+ *          - v_sensor: Velocity measured by the external navigation sensor
+ *          - v_IMU: True velocity at IMU location (desired for navigation)
+ *          - ω: Vehicle angular velocity vector
+ *          - r: Position offset vector from IMU to sensor (body frame)
+ *          
+ *          To correct: v_IMU = v_sensor - ω × r
+ *          
+ *          GEOMETRIC OFFSET HANDLING:
+ *          
+ *          Position Offset Calculation:
+ *          - Visual odometry sensor position offset from parameter configuration
+ *          - Subtract accelerometer position offset for IMU-relative measurement
+ *          - Maintain body-frame representation for cross-product calculation
+ *          
+ *          Angular Velocity Source:
+ *          - Uses delayed IMU angular rate synchronized with external nav timing
+ *          - Angular rates derived from delta angles: ω = Δθ / Δt
+ *          - TODO: Apply group delay filtering to match sensor measurement latency
+ *          
+ *          CROSS-PRODUCT VELOCITY CALCULATION:
+ *          
+ *          The rotational velocity correction uses the vector cross product:
+ *          v_rotational = ω × r_offset
+ *          
+ *          Components in body frame:
+ *          v_rot_x = ω_y * r_z - ω_z * r_y  (roll-induced forward/aft velocity)
+ *          v_rot_y = ω_z * r_x - ω_x * r_z  (pitch-induced lateral velocity)  
+ *          v_rot_z = ω_x * r_y - ω_y * r_x  (yaw-induced vertical velocity)
+ *          
+ *          COORDINATE FRAME CONSIDERATIONS:
+ *          
+ *          The correction is applied in navigation frame:
+ *          1. Calculate rotational velocity in body frame: v_rot_body = ω × r_body
+ *          2. Transform to navigation frame: v_rot_nav = Tnb^T * v_rot_body
+ *          3. Apply correction: v_corrected = v_measured + v_rot_nav
+ *          
+ *          Note: Addition is used because get_vel_correction_for_sensor_offset()
+ *          returns the correction with appropriate sign.
+ *          
+ *          VISUAL ODOMETRY APPLICATIONS:
+ *          
+ *          Visual odometry systems commonly exhibit this effect:
+ *          - Cameras mounted forward/backward from IMU experience pitch-rate coupling
+ *          - Cameras mounted left/right from IMU experience yaw-rate coupling
+ *          - Cameras mounted above/below IMU experience roll/pitch rate coupling
+ *          
+ *          The magnitude of the effect scales with:
+ *          - Distance of sensor from IMU center
+ *          - Vehicle angular rates during maneuvering
+ *          - Sensor update rate and measurement timing
+ *          
+ *          TIMING SYNCHRONIZATION:
+ *          
+ *          Angular rates use delayed IMU data (imuDataDelayed) to match the
+ *          timing of external navigation measurements. Future improvements
+ *          should include group delay filtering to account for sensor-specific
+ *          processing delays.
+ * 
+ * @param[in,out] ext_nav_vel_data External navigation velocity measurement structure
+ *                                Modified in-place with rotational corrections applied
+ * 
+ * @note The correction flag prevents double-correction of the same measurement.
+ *       Once corrected, subsequent calls return immediately.
+ * 
+ * @warning High angular rates combined with large sensor offsets can produce
+ *          significant velocity corrections. Incorrect offset configuration
+ *          introduces systematic velocity errors during vehicle rotation.
+ * 
+ * @see get_vel_correction_for_sensor_offset() for detailed correction calculation
+ * @see dal.visualodom()->get_pos_offset() for sensor position offset configuration
+ * @see imuDataDelayed for synchronized angular rate data
+ */
 void NavEKF3_core::CorrectExtNavVelForSensorOffset(ext_nav_vel_elements &ext_nav_vel_data) const
 {
     // return immediately if already corrected
@@ -481,7 +847,94 @@ void NavEKF3_core::CorrectExtNavVelForSensorOffset(ext_nav_vel_elements &ext_nav
 #endif
 }
 
-// calculate velocity variance helper function
+/**
+ * @brief Calculate velocity innovations and innovation variances for consistency testing
+ * 
+ * @details Computes the innovation sequence (measurement residuals) and associated
+ *          variances for velocity measurements. These values are used for measurement
+ *          consistency testing, sensor health monitoring, and innovation-based
+ *          outlier detection before actual Kalman filter fusion.
+ *          
+ *          INNOVATION CALCULATION:
+ *          
+ *          Innovation represents the difference between predicted and measured values:
+ *          innovation = predicted_velocity - measured_velocity
+ *                    = stateStruct.velocity - velocity_measurement
+ *          
+ *          This formulation follows standard EKF convention where positive innovations
+ *          indicate the filter predicts higher values than measurements.
+ *          
+ *          INNOVATION VARIANCE MODELING:
+ *          
+ *          Innovation variance combines filter prediction uncertainty with measurement
+ *          noise and dynamic effects:
+ *          
+ *          variance_innovation = variance_prediction + variance_measurement
+ *          
+ *          Where:
+ *          - variance_prediction: From state covariance diagonal elements P[4][4], P[5][5], P[6][6]
+ *          - variance_measurement: Sensor noise plus acceleration-dependent scaling
+ *          
+ *          ACCELERATION-DEPENDENT NOISE SCALING:
+ *          
+ *          GPS and external navigation measurements exhibit increased noise during
+ *          vehicle acceleration due to:
+ *          - Receiver tracking loop stress under dynamics
+ *          - Multipath and signal processing effects
+ *          - Sensor mounting vibration and orientation changes
+ *          
+ *          Dynamic noise model:
+ *          obs_data_chk = base_noise² + (accel_scale * acceleration_magnitude)²
+ *          
+ *          Where:
+ *          - base_noise: Minimum sensor noise (constrained between 0.05 and 5.0 m/s)
+ *          - accel_scale: Acceleration scaling factor (configured per sensor type)
+ *          - acceleration_magnitude: Current vehicle acceleration (accNavMag)
+ *          
+ *          MEASUREMENT NOISE CONSTRAINTS:
+ *          
+ *          Base noise is constrained to prevent unrealistic noise levels:
+ *          - Minimum: 0.05 m/s (prevents over-confident measurements)
+ *          - Maximum: 5.0 m/s (prevents excessive measurement rejection)
+ *          
+ *          These bounds ensure numerical stability while accommodating various
+ *          sensor types and environmental conditions.
+ *          
+ *          INNOVATION VARIANCE CALCULATION:
+ *          
+ *          For each velocity component (North, East, Down):
+ *          variance[i] = P[i+4][i+4] + observation_noise_scaled
+ *          
+ *          Where i+4 maps velocity components to state vector indices:
+ *          - North velocity: P[4][4] + obs_data_chk
+ *          - East velocity: P[5][5] + obs_data_chk  
+ *          - Down velocity: P[6][6] + obs_data_chk
+ *          
+ *          APPLICATIONS:
+ *          
+ *          The calculated innovations and variances are used for:
+ *          1. Chi-squared consistency testing before measurement fusion
+ *          2. Sensor health monitoring and fault detection
+ *          3. Adaptive measurement noise scaling
+ *          4. Innovation-based outlier rejection
+ *          5. Filter performance assessment and tuning
+ * 
+ * @param[in] velocity Measured velocity vector in NED frame (m/s)
+ * @param[in] noise Base measurement noise standard deviation (m/s)
+ * @param[in] accel_scale Acceleration scaling factor for dynamic noise (dimensionless)
+ * @param[out] innovations Calculated innovation vector (predicted - measured)
+ * @param[out] variances Innovation variance vector for consistency testing
+ * 
+ * @note This function performs innovation calculation only - it does not execute
+ *       the actual Kalman filter measurement update
+ * 
+ * @warning Innovation variances must be positive for valid chi-squared testing.
+ *          Negative variances indicate filter instability or tuning issues.
+ * 
+ * @see accNavMag for current vehicle acceleration magnitude
+ * @see P matrix diagonal elements for velocity state prediction uncertainty
+ * @see constrain_ftype() for noise bound enforcement
+ */
 void NavEKF3_core::CalculateVelInnovationsAndVariances(const Vector3F &velocity, ftype noise, ftype accel_scale, Vector3F &innovations, Vector3F &variances) const
 {
     // innovations are latest estimate - latest observation
@@ -498,7 +951,85 @@ void NavEKF3_core::CalculateVelInnovationsAndVariances(const Vector3F &velocity,
 /********************************************************
 *                   FUSE MEASURED_DATA                  *
 ********************************************************/
-// select fusion of velocity, position and height measurements
+/**
+ * @brief Coordinate sensor selection and measurement fusion for position and velocity
+ * 
+ * @details This is the primary sensor fusion coordinator that manages multi-sensor
+ *          aiding mode transitions, data validation, and measurement prioritization.
+ *          It implements the core logic for transitioning between different navigation
+ *          aiding modes while maintaining filter stability and measurement consistency.
+ *          
+ *          AIDING MODE COORDINATION:
+ *          
+ *          AID_ABSOLUTE Mode:
+ *          - Uses external position references (GPS, external nav, beacons)
+ *          - Provides global position accuracy with drift correction
+ *          - Requires valid position reference and origin alignment
+ *          
+ *          AID_NONE Mode:
+ *          - Inertial-only navigation with synthetic position constraints
+ *          - Uses zero velocity or constant position assumptions
+ *          - Applied during GPS denial or system initialization
+ *          
+ *          SENSOR PRIORITIZATION LOGIC:
+ *          
+ *          Primary Position Sources (in priority order):
+ *          1. GPS: Global positioning with antenna offset compensation
+ *          2. External Navigation: Visual-inertial odometry, motion capture
+ *          3. Range Beacons: UWB/acoustic trilateration systems
+ *          
+ *          Primary Velocity Sources (in priority order):
+ *          1. GPS velocity: Doppler-based measurements with high accuracy
+ *          2. External Navigation: Visual-inertial velocity estimates
+ *          3. Body-frame odometry: Wheel encoders, visual odometry
+ *          
+ *          Height Source Selection:
+ *          Handled by selectHeightForFusion() with sources including:
+ *          - Barometric pressure (primary for most applications)
+ *          - GPS altitude (backup and GPS-based navigation)
+ *          - Rangefinder (terrain following and landing)
+ *          - External navigation altitude
+ *          
+ *          MEASUREMENT SYNCHRONIZATION:
+ *          - Data recalled from time-delay buffers at fusion time horizon
+ *          - GPS data time-compensated for measurement age
+ *          - External navigation data corrected for sensor offsets
+ *          - Innovation calculations performed for data validation
+ *          
+ *          SENSOR TRANSITION HANDLING:
+ *          - Position source changes trigger coordinate system resets
+ *          - GPS receiver changes require position and height resets
+ *          - External navigation reset flags processed for state alignment
+ *          - Sensor timeouts detected and backup sources activated
+ *          
+ *          FUSION PERFORMANCE OPTIMIZATION:
+ *          - Magnetometer fusion load balancing (delays fusion if mag active at high rates)
+ *          - Innovation pre-calculation for health monitoring
+ *          - Selective fusion based on data availability and quality
+ *          
+ *          SPECIAL FLIGHT CONDITIONS:
+ *          
+ *          Fixed-wing Launch Detection:
+ *          - Detects high forward acceleration during takeoff
+ *          - Temporarily disables velocity fusion to prevent tilt estimation errors
+ *          - Resets horizontal velocity to prevent launch acceleration coupling
+ *          
+ *          No-aiding Constraint Application:
+ *          - Applies zero velocity or constant position constraints
+ *          - Prevents attitude drift during GPS-denied operation
+ *          - Uses motion model appropriate for vehicle type
+ * 
+ * @note This function determines what measurements will be fused but does not
+ *       perform the actual fusion - that is handled by FuseVelPosNED()
+ * 
+ * @warning Improper sensor prioritization or transition handling can cause
+ *          navigation discontinuities affecting vehicle guidance and control
+ * 
+ * @see FuseVelPosNED() for actual Kalman filter measurement fusion implementation  
+ * @see selectHeightForFusion() for vertical channel sensor selection
+ * @see CorrectGPSForAntennaOffset() for GPS measurement corrections
+ * @see CorrectExtNavForSensorOffset() for external navigation corrections
+ */
 void NavEKF3_core::SelectVelPosFusion()
 {
     // Check if the magnetometer has been fused on that time step and the filter is running at faster than 200 Hz
@@ -690,7 +1221,92 @@ void NavEKF3_core::SelectVelPosFusion()
     }
 }
 
-// fuse selected position, velocity and height measurements
+/**
+ * @brief Fuse velocity, position, and height measurements using sequential Kalman filtering
+ * 
+ * @details Implements the core Extended Kalman Filter measurement update equations for
+ *          position and velocity measurements. This function performs sequential fusion
+ *          of up to 6 measurement components (NE velocity, vertical velocity, NE position,
+ *          height) with comprehensive innovation testing and state updates.
+ *          
+ *          KALMAN FILTER IMPLEMENTATION:
+ *          
+ *          For each measurement component i:
+ *          1. Innovation calculation: z_i = measurement - predicted_measurement
+ *          2. Innovation covariance: S_i = H_i * P * H_i^T + R_i
+ *          3. Kalman gain: K_i = P * H_i^T * S_i^(-1)
+ *          4. State update: x = x - K_i * z_i
+ *          5. Covariance update: P = (I - K_i * H_i) * P
+ *          
+ *          SEQUENTIAL FUSION APPROACH:
+ *          Processes each measurement component independently assuming uncorrelated
+ *          measurement errors. This assumption simplifies computation while maintaining
+ *          acceptable accuracy for most sensor configurations. The measurement vector
+ *          components are:
+ *          - Index 0: North velocity (m/s)
+ *          - Index 1: East velocity (m/s) 
+ *          - Index 2: Down velocity (m/s)
+ *          - Index 3: North position (m)
+ *          - Index 4: East position (m)
+ *          - Index 5: Down position/height (m)
+ *          
+ *          MEASUREMENT NOISE ADAPTATION:
+ *          
+ *          Observation noise (R matrix) varies based on:
+ *          - Sensor reported accuracy when available (GPS speed/position accuracy)
+ *          - Frontend noise parameters as minimum bounds
+ *          - Vehicle acceleration scaling for GPS measurements
+ *          - Ground effect scaling for barometric height near ground
+ *          - Static values for constant position/velocity constraints
+ *          
+ *          INNOVATION CONSISTENCY TESTING:
+ *          
+ *          Each measurement undergoes chi-squared innovation testing:
+ *          - Position test: innovation^2 / (innovation_variance * gate^2) < 1.0
+ *          - Velocity test: similar chi-squared test with configurable gates
+ *          - Height test: separate testing with ground-specific thresholds
+ *          - Failed tests result in measurement rejection to prevent filter divergence
+ *          
+ *          ALIASING DETECTION AND MITIGATION:
+ *          Detects accelerometer aliasing by comparing GPS vertical velocity and
+ *          barometric height innovations. When both are consistently large and
+ *          same-sign, indicates high-frequency vibration aliasing into measurements.
+ *          Mitigation includes:
+ *          - Setting badIMUdata flag to reduce innovation test strictness
+ *          - Using GPS vertical velocity directly during aliasing periods
+ *          - Temporal gating to prevent false aliasing detection
+ *          
+ *          STATE UPDATE INHIBITION:
+ *          
+ *          Selective Kalman gain zeroing for:
+ *          - Delta angle bias states: inhibited when axis is near vertical (poor observability)
+ *          - Delta velocity bias states: inhibited during non-aiding or bad IMU conditions
+ *          - Magnetic field states: inhibited when magnetometer fusion disabled
+ *          - Wind states: inhibited when wind estimation disabled or treating as truth
+ *          
+ *          COVARIANCE MATRIX MANAGEMENT:
+ *          - Health checking prevents negative variance updates
+ *          - Forced symmetry enforcement after each update
+ *          - Variance constraint application to prevent ill-conditioning
+ *          - Cross-correlation management for state coherence
+ *          
+ *          ERROR RECOVERY MECHANISMS:
+ *          - Automatic state resets when innovation tests fail consistently
+ *          - Covariance reinitialization for timeout recovery
+ *          - Measurement variance inflation when glitch radius parameter negative
+ *          - Graceful degradation modes for sensor failures
+ * 
+ * @note This function assumes measurement selection has been performed by
+ *       SelectVelPosFusion() and operates on global flags (fuseVelData, fusePosData, etc)
+ * 
+ * @warning Improper Kalman gain calculation or covariance updates can cause
+ *          filter instability and navigation failure. All matrix operations
+ *          include health checks to prevent mathematical instability.
+ * 
+ * @see SelectVelPosFusion() for measurement selection and prioritization
+ * @see ConstrainVariances() for covariance matrix health maintenance
+ * @see ForceSymmetry() for numerical stability preservation
+ */
 void NavEKF3_core::FuseVelPosNED()
 {
     // declare variables used to control access to arrays
@@ -1177,7 +1793,108 @@ void NavEKF3_core::FuseVelPosNED()
 *                   MISC FUNCTIONS                      *
 ********************************************************/
 
-// select the height measurement to be fused from the available baro, range finder and GPS sources
+/**
+ * @brief Select optimal height sensor and prepare measurements for fusion
+ * 
+ * @details Implements intelligent height source selection with dynamic switching based
+ *          on sensor availability, accuracy, and flight conditions. This function
+ *          coordinates between barometric pressure, rangefinder, GPS altitude, and
+ *          external navigation height sources to provide optimal vertical navigation.
+ *          
+ *          HEIGHT SOURCE PRIORITIZATION AND SELECTION:
+ *          
+ *          Primary Height Sources:
+ *          1. Rangefinder: Terrain-relative measurements for low-altitude flight
+ *          2. Barometric: Stable reference for most flight conditions  
+ *          3. GPS altitude: Global reference and barometric backup
+ *          4. External navigation: Visual-inertial or motion capture altitude
+ *          5. Range beacons: UWB/acoustic altitude when available
+ *          6. None: Constant altitude assumption (emergency fallback)
+ *          
+ *          RANGEFINDER SWITCHING LOGIC:
+ *          
+ *          Automatic switching between rangefinder and primary altitude source based on:
+ *          - Height above ground: switch altitudes configurable via _useRngSwHgt parameter
+ *          - Vehicle speed: rangefinder disabled above _useRngSwSpd for terrain consistency
+ *          - Terrain stability: requires stable terrain height estimates
+ *          - Sensor orientation: rangefinder effective only when pointing downward (>0.7 cos)
+ *          
+ *          Switching thresholds with hysteresis:
+ *          - Upper switch height: rangeMaxUse (disable rangefinder when above)
+ *          - Lower switch height: 0.7 * rangeMaxUse (enable rangefinder when below)
+ *          - Speed thresholds: separate enable/disable speeds prevent oscillation
+ *          
+ *          SENSOR MEASUREMENT PROCESSING:
+ *          
+ *          Rangefinder Processing:
+ *          - Tilt compensation: range * cos(tilt_angle) for true vertical distance
+ *          - Terrain height correction: measurement adjusted to datum reference
+ *          - Position offset correction for non-IMU mounted sensors
+ *          - Ground clearance validation: minimum clearance enforcement
+ *          
+ *          Barometric Processing:
+ *          - Offset calculation for seamless source switching
+ *          - Ground effect compensation during takeoff/landing
+ *          - Temperature and pressure drift compensation
+ *          - Origin height correction for GPS altitude consistency
+ *          
+ *          GPS Altitude Processing:
+ *          - AMSL to AGL conversion using terrain database when available
+ *          - Accuracy validation using reported GPS altitude error
+ *          - Backup source activation for barometric reference validation
+ *          
+ *          External Navigation Processing:
+ *          - Direct altitude use from visual-inertial or motion capture systems
+ *          - Coordinate frame consistency with position measurements
+ *          - Error bounds validation and constraint application
+ *          
+ *          MEASUREMENT NOISE DETERMINATION:
+ *          
+ *          Observation noise (posDownObsNoise) set based on active source:
+ *          - Rangefinder: base noise + terrain gradient uncertainty + tilt effects
+ *          - Barometric: configured noise with ground effect scaling
+ *          - GPS: reported accuracy or scaled horizontal noise (1.5x typical)
+ *          - External nav: reported position error with bounds checking
+ *          - Constant height: conservative noise for IMU bias estimation
+ *          
+ *          ORIGIN HEIGHT MANAGEMENT:
+ *          
+ *          When not using GPS as primary height reference, the EKF origin height
+ *          is continuously corrected to maintain consistency with GPS altitude:
+ *          - Enables GPS altitude as backup height source
+ *          - Maintains global position reference for mission planning
+ *          - Supports seamless transitions between local and global references
+ *          
+ *          GROUND EFFECT COMPENSATION:
+ *          
+ *          During takeoff/landing with barometric height:
+ *          - Detects ground effect conditions via takeoff/touchdown expected flags
+ *          - Applies innovation limiting to prevent positive pressure error impacts
+ *          - Uses floor constraint: max(innovation, floor_limit) + compensation
+ *          - Increases observation noise during ground effect periods
+ *          
+ *          TIMEOUT AND FAILSAFE LOGIC:
+ *          
+ *          Automatic fallback progression:
+ *          1. Primary source timeout detected → switch to barometric
+ *          2. Multiple source failure → constant height fusion
+ *          3. Complete height source loss → maintain last valid estimate
+ *          
+ *          Timeout periods adjusted based on vertical velocity availability:
+ *          - With GPS/external vertical velocity: shorter timeout (more constraint)
+ *          - Without vertical velocity: longer timeout (prevent premature switching)
+ * 
+ * @note Height source changes trigger position resets via ResetPositionD() to
+ *       prevent discontinuities in navigation output
+ * 
+ * @warning Incorrect height source selection can cause altitude control instability.
+ *          Ground effect compensation is critical for landing safety.
+ * 
+ * @see readRangeFinder() for rangefinder data acquisition and validation
+ * @see readBaroData() for barometric pressure measurement processing  
+ * @see correctEkfOriginHeight() for GPS altitude consistency maintenance
+ * @see ResetPositionD() for height discontinuity management
+ */
 void NavEKF3_core::selectHeightForFusion()
 {
 #if AP_RANGEFINDER_ENABLED
@@ -1414,11 +2131,124 @@ void NavEKF3_core::selectHeightForFusion()
 }
 
 #if EK3_FEATURE_BODY_ODOM
-/*
- * Fuse body frame velocity measurements using explicit algebraic equations generated with Matlab symbolic toolbox.
- * The script file used to generate these and other equations in this filter can be found here:
+/**
+ * @brief Fuse body-frame velocity measurements from visual odometry and wheel encoders
+ * 
+ * @details Implements specialized Kalman filter fusion for body-frame velocity measurements
+ *          including visual odometry and wheel encoder data. This function provides critical
+ *          navigation aiding when GPS is unavailable or degraded, enabling autonomous
+ *          operation in GPS-denied environments.
+ *          
+ *          BODY-FRAME COORDINATE SYSTEM:
+ *          - X-axis: Forward (positive direction of travel)
+ *          - Y-axis: Right (starboard direction)  
+ *          - Z-axis: Downward (following NED convention)
+ *          - Origin: Vehicle center of navigation (typically IMU location)
+ *          
+ *          MEASUREMENT MODEL AND COORDINATE TRANSFORMATIONS:
+ *          
+ *          The measurement model relates body-frame velocity measurements to navigation
+ *          states through the direction cosine matrix (DCM):
+ *          
+ *          h(x) = Tnb * [vn, ve, vd]^T + ω × r_offset
+ *          
+ *          Where:
+ *          - Tnb: Navigation-to-body transformation matrix (rotation matrix)
+ *          - [vn, ve, vd]: Navigation frame velocity states
+ *          - ω: Angular velocity vector (rad/s)
+ *          - r_offset: Position offset from IMU to sensor in body frame
+ *          
+ *          SENSOR OFFSET COMPENSATION:
+ *          
+ *          Visual odometry and wheel encoder sensors are typically not co-located
+ *          with the IMU. The velocity measurement includes rotational effects:
+ *          
+ *          v_sensor = v_IMU + ω × r_offset
+ *          
+ *          This rotational velocity component is calculated and removed to obtain
+ *          the IMU-referenced velocity for navigation state updates.
+ *          
+ *          JACOBIAN MATRIX CALCULATION:
+ *          
+ *          The observation Jacobian H relates small changes in states to changes
+ *          in the predicted measurement. For body-frame velocity measurements:
+ *          
+ *          ∂h/∂q: Partial derivatives with respect to attitude quaternion
+ *          ∂h/∂v: Partial derivatives with respect to velocity (identity after rotation)
+ *          ∂h/∂(other states): Zero (position, biases don't directly affect body velocity)
+ *          
+ *          The Jacobian matrices H[0-6] are computed using symbolic equations
+ *          generated offline with Matlab Symbolic Toolbox for computational efficiency.
+ *          
+ *          KALMAN GAIN COMPUTATION:
+ *          
+ *          Innovation covariance: S = H * P * H^T + R
+ *          Kalman gain: K = P * H^T * S^(-1)
+ *          
+ *          Where:
+ *          - P: State covariance matrix
+ *          - R: Measurement noise variance (bodyOdmDataDelayed.velErr^2)
+ *          - S: Innovation covariance (must be positive for numerical stability)
+ *          
+ *          SEQUENTIAL AXIS PROCESSING:
+ *          
+ *          Measurements are processed sequentially for each body axis (X, Y, Z):
+ *          1. X-axis (forward): Primary axis for most odometry sensors
+ *          2. Y-axis (lateral): Side-slip detection and lateral drift correction
+ *          3. Z-axis (vertical): Vertical velocity constraint (when available)
+ *          
+ *          Each axis uses independent measurement noise values and innovation testing.
+ *          
+ *          INNOVATION CONSISTENCY TESTING:
+ *          
+ *          Gate value: Configurable threshold (currently fixed at 5.0 sigma)
+ *          Test ratio: innovation^2 / (gate^2 * innovation_variance)
+ *          Accept measurement if test_ratio < 1.0
+ *          
+ *          Failed measurements are rejected to prevent filter corruption from
+ *          outliers or systematic sensor errors.
+ *          
+ *          STATE UPDATE INHIBITION:
+ *          
+ *          Kalman gains are selectively zeroed for certain state categories:
+ *          - Delta angle bias: Inhibited when poorly observable
+ *          - Delta velocity bias: Inhibited during bad IMU conditions  
+ *          - Magnetic field: Inhibited when magnetometer disabled
+ *          - Wind states: Inhibited when wind estimation disabled
+ *          
+ *          COVARIANCE UPDATE HEALTH CHECKING:
+ *          
+ *          Before applying covariance updates, the algorithm verifies:
+ *          - KHP matrix doesn't drive any diagonal elements negative
+ *          - Innovation covariance S remains positive definite
+ *          - Kalman gains are numerically reasonable
+ *          
+ *          If health checks fail, the measurement is rejected and fault flags set.
+ *          
+ *          INTEGRATION WITH WHEEL ENCODERS:
+ *          
+ *          Wheel encoder data is processed through this same body velocity fusion
+ *          path after conversion to body-frame velocity vectors:
+ *          1. Forward speed calculation: wheel_angular_rate * wheel_radius
+ *          2. Direction vector projection: forward velocity along body X-axis
+ *          3. Cross-track assumption: zero lateral velocity (Y-axis)
+ *          4. Vertical assumption: zero vertical velocity (Z-axis)
+ * 
+ * @note The symbolic Jacobian equations are derived offline and hard-coded for
+ *       computational efficiency. Changes to the state vector order require
+ *       regeneration of these equations.
+ * 
+ * @warning This fusion method assumes the body-frame measurement errors are
+ *          uncorrelated between axes. Correlated errors (common in visual odometry)
+ *          may degrade estimation performance.
+ * 
+ * @see SelectBodyOdomFusion() for measurement selection and preprocessing
+ * @see bodyOdmDataDelayed structure for measurement data format
+ * @see get_vel_correction_for_sensor_offset() for sensor offset compensation
+ * 
+ * Reference: Symbolic equation generation script at
  * https://github.com/PX4/ecl/blob/master/matlab/scripts/Inertial%20Nav%20EKF/GenerateNavFilterEquations.m
-*/
+ */
 void NavEKF3_core::FuseBodyVel()
 {
     Vector24 H_VEL;
@@ -2067,7 +2897,117 @@ void NavEKF3_core::FuseBodyVel()
 #endif // EK3_FEATURE_BODY_ODOM
 
 #if EK3_FEATURE_BODY_ODOM
-// select fusion of body odometry measurements
+/**
+ * @brief Coordinate body-frame odometry sensor selection and measurement preprocessing
+ * 
+ * @details Manages the integration of visual odometry and wheel encoder measurements
+ *          into the navigation filter. This function handles timing synchronization,
+ *          measurement validation, coordinate transformations, and fusion coordination
+ *          for body-frame velocity sensors critical to GPS-denied navigation.
+ *          
+ *          SENSOR TYPE COORDINATION:
+ *          
+ *          Visual Odometry Integration:
+ *          - Processes visual-inertial odometry (VIO) measurements
+ *          - Handles stereoscopic and monocular visual odometry systems
+ *          - Integrates motion capture system data (e.g., Vicon, OptiTrack)
+ *          - Supports external navigation systems providing body-frame velocities
+ *          
+ *          Wheel Encoder Integration:
+ *          - Processes differential wheel encoder measurements
+ *          - Calculates forward velocity from wheel angular rates and radii
+ *          - Assumes zero lateral and vertical velocity components
+ *          - Handles single-wheel and multi-wheel encoder configurations
+ *          
+ *          MEASUREMENT TIMING AND SYNCHRONIZATION:
+ *          
+ *          The function retrieves time-synchronized measurements from circular buffers:
+ *          - Body odometry: storedBodyOdm.recall(bodyOdmDataDelayed, fusion_time)
+ *          - Wheel odometry: storedWheelOdm.recall(wheelOdmDataDelayed, fusion_time)
+ *          
+ *          Measurements are recalled at the EKF fusion time horizon (imuDataDelayed.time_ms)
+ *          to account for sensor processing delays and ensure proper time alignment
+ *          with IMU measurements used in the prediction step.
+ *          
+ *          LOAD BALANCING AND PERFORMANCE OPTIMIZATION:
+ *          
+ *          Fusion Rate Management:
+ *          - Delays body velocity fusion if magnetometer was fused on same time step
+ *          - Prevents computational overload when EKF runs faster than 200Hz
+ *          - Uses bodyVelFusionDelayed flag to allow one-step delay recovery
+ *          - Prioritizes critical measurements while maintaining real-time performance
+ *          
+ *          WHEEL ENCODER PROCESSING PIPELINE:
+ *          
+ *          1. Data Validation:
+ *             - Verify minimum delta time for velocity calculation (> EKF_TARGET_DT)
+ *             - Check wheel encoder data integrity and reasonable values
+ *             - Validate wheel radius and hub offset parameters
+ *          
+ *          2. Forward Velocity Calculation:
+ *             forward_speed = wheel_angular_rate * wheel_radius / delta_time
+ *             
+ *          3. Direction Vector Computation:
+ *             - Extract vehicle X-axis direction in navigation frame
+ *             - Project onto horizontal plane: unitVec = [Tnb.a.x, Tnb.a.y, 0]
+ *             - Normalize to unit vector for direction reference
+ *             
+ *          4. Velocity Vector Construction:
+ *             velocity_NED = forward_speed * horizontal_unit_vector
+ *             
+ *          5. Body-Frame Transformation:
+ *             velocity_body = Tnb * velocity_NED
+ *             
+ *          COORDINATE FRAME TRANSFORMATIONS:
+ *          
+ *          Navigation-to-Body Transformation:
+ *          - Uses prevTnb direction cosine matrix for coordinate conversion
+ *          - Transforms NED velocity to body-frame for fusion compatibility
+ *          - Accounts for vehicle attitude at measurement time
+ *          
+ *          Sensor Offset Handling:
+ *          - Visual odometry: Uses configured visual odometry position offset
+ *          - Wheel encoders: Uses wheelOdmDataDelayed.hub_offset for wheel position
+ *          - Offsets applied in body frame then transformed to navigation frame
+ *          
+ *          MEASUREMENT NOISE MANAGEMENT:
+ *          
+ *          Visual Odometry Noise:
+ *          - Uses measurement-specific error estimates from VIO system
+ *          - Adaptive noise based on visual tracking quality
+ *          - Fallback to configured frontend noise parameters
+ *          
+ *          Wheel Encoder Noise:
+ *          - Uses frontend->_wencOdmVelErr parameter for measurement uncertainty
+ *          - Accounts for wheel slip, encoder resolution, and calibration errors
+ *          - Conservative noise estimates for robust performance
+ *          
+ *          SOURCE SELECTION AND PRIORITIZATION:
+ *          
+ *          The function checks frontend source configuration to determine active sensors:
+ *          - Visual odometry: frontend->sources.useVelXYSource(EXTNAV, core_index)
+ *          - Wheel encoders: frontend->sources.useVelXYSource(WHEEL_ENCODER, core_index)
+ *          
+ *          Multiple sources can be active simultaneously with measurement fusion
+ *          handled independently for each sensor type.
+ *          
+ *          ERROR HANDLING AND VALIDATION:
+ *          
+ *          - Time delta validation prevents division by zero in velocity calculations
+ *          - Sensor data integrity checks prevent fusion of corrupted measurements
+ *          - Range validation ensures reasonable velocity magnitudes
+ *          - Graceful degradation when sensors temporarily unavailable
+ * 
+ * @note This function prepares measurements for fusion but does not perform the
+ *       actual Kalman filter update - that is handled by FuseBodyVel()
+ * 
+ * @warning Wheel encoder integration assumes zero lateral slip and level ground.
+ *          Performance may degrade on slopes or with significant wheel slip.
+ * 
+ * @see FuseBodyVel() for the actual body-frame velocity fusion implementation
+ * @see storedBodyOdm and storedWheelOdm for measurement buffer management
+ * @see frontend->sources configuration for sensor selection priorities
+ */
 void NavEKF3_core::SelectBodyOdomFusion()
 {
     // Check if the magnetometer has been fused on that time step and the filter is running at faster than 200 Hz
@@ -2120,3 +3060,162 @@ void NavEKF3_core::SelectBodyOdomFusion()
     }
 }
 #endif // EK3_FEATURE_BODY_ODOM
+
+/*
+ * COORDINATE FRAME DEFINITIONS AND TRANSFORMATIONS
+ * 
+ * This file uses multiple coordinate frames that must be carefully managed:
+ * 
+ * NED (North-East-Down) Navigation Frame:
+ * - Origin: EKF navigation origin (typically vehicle startup location) 
+ * - X-axis: Points North (true or magnetic based on configuration)
+ * - Y-axis: Points East  
+ * - Z-axis: Points Down (positive downward, negative altitude)
+ * - Used for: Navigation states, position control, mission planning
+ * 
+ * Body Frame:
+ * - Origin: Vehicle center of navigation (typically IMU location)
+ * - X-axis: Points forward (direction of nominal travel)
+ * - Y-axis: Points right (starboard direction)
+ * - Z-axis: Points down (maintaining right-hand rule)
+ * - Used for: Sensor measurements, vehicle control, aerodynamic forces
+ * 
+ * ECEF (Earth-Centered-Earth-Fixed):
+ * - Origin: Earth's center of mass
+ * - Used internally by GPS receivers and converted to local NED
+ * - Conversion handled by Location class and AP_GPS utilities
+ * 
+ * Sensor-Specific Frames:
+ * - GPS: ECEF native, converted to NED with antenna offset correction
+ * - Barometer: Local vertical reference with temperature/pressure correction  
+ * - Rangefinder: Line-of-sight distance requiring attitude compensation
+ * - External Nav: Typically NED but may require origin alignment
+ * 
+ * 
+ * SENSOR CALIBRATION REQUIREMENTS AND CROSS-REFERENCES
+ * 
+ * IMU Calibration (Essential):
+ * - Accelerometer: Bias and scale factor calibration via level calibration
+ * - Gyroscope: Bias calibration via still periods, scale factors factory-set
+ * - Reference: AP_InertialSensor calibration procedures
+ * - Impact: Uncalibrated IMU causes attitude, velocity, and position drift
+ * 
+ * Compass Calibration (Required for GPS-denied operation):
+ * - Hard iron correction: Removes constant magnetic field offsets
+ * - Soft iron correction: Compensates for field distortion effects  
+ * - Declination: Corrects magnetic to true north (location dependent)
+ * - Reference: AP_Compass calibration and declination database
+ * - Impact: Poor compass calibration affects heading accuracy and GPS navigation
+ * 
+ * GPS Antenna Offset (Recommended):
+ * - Physical offset from IMU to GPS antenna phase center
+ * - Measured in body frame coordinates (forward/right/down)
+ * - Reference: GPS_POS1_X, GPS_POS1_Y, GPS_POS1_Z parameters
+ * - Impact: Uncorrected offsets cause position errors during vehicle rotation
+ * 
+ * Rangefinder Offset (Required for rangefinder use):
+ * - Physical offset from IMU to rangefinder sensor
+ * - Required for accurate terrain following and obstacle avoidance
+ * - Reference: RNGFND_POS_X, RNGFND_POS_Y, RNGFND_POS_Z parameters
+ * - Impact: Incorrect offsets affect altitude control near ground
+ * 
+ * External Navigation Offset (Critical for visual odometry):
+ * - Camera or motion capture marker position relative to IMU
+ * - Essential for accurate visual-inertial navigation
+ * - Reference: VISO_POS_X, VISO_POS_Y, VISO_POS_Z parameters
+ * - Impact: Large errors during aggressive maneuvering if unconfigured
+ * 
+ * 
+ * SAFETY CONSIDERATIONS FOR NAVIGATION CONTINUITY
+ * 
+ * Position Reset Safety:
+ * - All position resets update stored output history to prevent discontinuities
+ * - Reset deltas calculated and provided to control systems for compensation
+ * - Time stamps updated to prevent false timeout detection
+ * - Covariance matrices reinitialized to reflect new uncertainty levels
+ * 
+ * Velocity Reset Safety:  
+ * - Horizontal velocity resets preserve vertical velocity for altitude control
+ * - Reset timing coordinated with control system update cycles
+ * - Velocity resets avoided during critical flight phases when possible
+ * - Reset magnitude monitoring to detect excessive navigation corrections
+ * 
+ * Height Reset Safety:
+ * - Height resets can cause sudden altitude commands to control systems
+ * - Terrain state updated consistently with height resets
+ * - Vertical velocity reset coordinated with position reset
+ * - Ground effect compensation applied during takeoff/landing phases
+ * 
+ * Sensor Transition Safety:
+ * - Gradual transitions preferred over abrupt sensor switching
+ * - Innovation consistency testing prevents bad measurement fusion
+ * - Backup sensor activation with appropriate timeout delays
+ * - Health monitoring prevents repeated failed sensor usage
+ * 
+ * Filter Stability Safety:
+ * - Covariance matrix health checking prevents negative variances
+ * - Numerical conditioning maintained through symmetry enforcement
+ * - State bounds checking prevents unrealistic navigation solutions
+ * - Fallback to degraded modes when primary navigation fails
+ * 
+ * 
+ * INTEGRATION WITH VEHICLE CONTROL SYSTEMS
+ * 
+ * Position Control Integration:
+ * - Position estimates provided with uncertainty bounds for guidance systems
+ * - Reset notifications allow position controllers to maintain continuity
+ * - Rate limiting applied to prevent excessive position correction commands
+ * - Coordinate frame consistency maintained between navigation and guidance
+ * 
+ * Attitude Control Integration:
+ * - Navigation velocity estimates used for attitude control during hover
+ * - Wind estimates provided to attitude controllers for disturbance rejection
+ * - Angular rate validation helps detect attitude control system issues
+ * - Gyroscope bias estimates improve attitude controller performance
+ * 
+ * Mission Planning Integration:
+ * - Global position estimates enable waypoint navigation and mission execution
+ * - Height above ground estimates support terrain following missions
+ * - Navigation accuracy assessment guides mission planning parameters
+ * - Emergency return-to-launch supported by origin maintenance
+ * 
+ * 
+ * PERFORMANCE TUNING AND OPTIMIZATION NOTES
+ * 
+ * Innovation Gate Tuning:
+ * - Smaller gates reject more outliers but may reject valid measurements
+ * - Larger gates accept more measurements but reduce outlier protection
+ * - Optimal values depend on sensor accuracy and environmental conditions
+ * - Reference: EK3_GPS_POS_GATE, EK3_GPS_VEL_GATE, EK3_HGT_GATE parameters
+ * 
+ * Measurement Noise Tuning:
+ * - Conservative (larger) noise values reduce measurement influence
+ * - Aggressive (smaller) noise values increase measurement influence  
+ * - Noise should reflect actual sensor performance in operational environment
+ * - Reference: EK3_GPS_P_NOISE, EK3_GPS_V_NOISE, EK3_BARO_NOISE parameters
+ * 
+ * Process Noise Tuning:
+ * - Higher process noise allows faster adaptation to vehicle changes
+ * - Lower process noise provides smoother estimates but slower adaptation
+ * - Optimal values depend on vehicle dynamics and operational profile
+ * - Reference: EK3_GYRO_P_NOISE, EK3_ACC_P_NOISE, EK3_WIND_P_NOISE parameters
+ * 
+ * 
+ * REFERENCES AND EXTERNAL DOCUMENTATION
+ * 
+ * ArduPilot EKF3 Configuration:
+ * - https://ardupilot.org/copter/docs/common-apm-navigation-extended-kalman-filter-overview.html
+ * 
+ * Extended Kalman Filter Theory:
+ * - Farrell, J.A. and Barth, M., "The Global Positioning System & Inertial Navigation"
+ * - Brown, R.G. and Hwang, P.Y.C., "Introduction to Random Signals and Applied Kalman Filtering"
+ * 
+ * GPS Navigation Principles:
+ * - Kaplan, E.D. and Hegarty, C., "Understanding GPS: Principles and Applications"
+ * 
+ * Visual-Inertial Navigation:
+ * - Mourikis, A.I. and Roumeliotis, S.I., "A Multi-State Constraint Kalman Filter for Vision-aided Inertial Navigation"
+ * 
+ * Implementation Reference:
+ * - PX4/ECL EKF equations: https://github.com/PX4/ecl/blob/master/matlab/scripts/Inertial%20Nav%20EKF/GenerateNavFilterEquations.m
+ */
