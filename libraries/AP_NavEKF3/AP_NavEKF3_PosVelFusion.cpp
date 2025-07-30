@@ -24,6 +24,28 @@
  * to maintain filter stability and provide accurate uncertainty estimates.
  */
 
+/**
+ * @file AP_NavEKF3_PosVelFusion.cpp
+ * @brief Extended Kalman Filter position and velocity fusion routines
+ * 
+ * @details This module implements the position and velocity fusion algorithms for the
+ *          ArduPilot Extended Kalman Filter (EKF3). It handles sensor data fusion from
+ *          GPS, external navigation systems, and body-frame odometry to maintain accurate
+ *          vehicle state estimation for autonomous navigation.
+ * 
+ * The fusion process operates in multiple coordinate frames:
+ * - North-East-Down (NED) earth frame for navigation calculations  
+ * - Body frame for IMU and vehicle-relative measurements
+ * - Sensor frames for individual sensor corrections and transformations
+ * 
+ * @author ArduPilot Development Team
+ * @version EKF3 Implementation
+ * @date 2024
+ * 
+ * @warning All position and velocity resets have implications for vehicle control
+ *          systems and should be applied with consideration for flight safety
+ */
+
 #include <AP_HAL/AP_HAL.h>
 
 #include "AP_NavEKF3.h"
