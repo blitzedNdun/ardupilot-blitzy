@@ -4503,169 +4503,474 @@ void NavEKF3_core::FuseDeclination(ftype declErr)
 *                   MISC FUNCTIONS                      *
 ********************************************************/
 
-// align the NE earth magnetic field states with the published declination
+/**
+ * @brief Align earth magnetic field states with World Magnetic Model declination
+ * 
+ * @details Rotates horizontal earth magnetic field components to match published
+ * WMM declination while preserving total horizontal field strength. Used during
+ * initial field learning phase to establish correct declination reference before
+ * magnetometer calibration and field estimation convergence.
+ * 
+ * @section ALIGNMENT_THEORY Declination Alignment Theory
+ * 
+ * **Initial Field Estimates**: During EKF initialization, earth magnetic field
+ * states may have arbitrary declination based on initial compass readings and
+ * vehicle orientation. This creates inconsistency with geographic reality.
+ * 
+ * **WMM Reference**: World Magnetic Model provides authoritative declination
+ * values based on current geographic position and date, accounting for secular
+ * variation and magnetic field structure worldwide.
+ * 
+ * **Rotation Approach**: Preserves horizontal field magnitude while rotating
+ * the field vector to match WMM declination: |B_h| remains constant while
+ * angle θ_decl is adjusted to match θ_WMM.
+ * 
+ * @section MATHEMATICAL_IMPLEMENTATION Field Rotation Mathematics
+ * 
+ * **Magnitude Preservation**: |B_h| = √(magN² + magE²) = constant
+ * **Declination Correction**: θ_new = θ_WMM (from World Magnetic Model)
+ * **Component Calculation**: 
+ * - magN_new = |B_h| × cos(θ_WMM)
+ * - magE_new = |B_h| × sin(θ_WMM)
+ * 
+ * @note Only executes if magnetic field learning is incomplete (magFieldLearned = false).
+ *       Once field is learned through flight experience, WMM alignment is bypassed
+ *       to preserve flight-validated field estimates.
+ * 
+ * @warning Modifies earth magnetic field states and resets associated covariances.
+ *          Should only be called during initialization or field reset procedures.
+ */
 void NavEKF3_core::alignMagStateDeclination()
 {
-    // don't do this if we already have a learned magnetic field
+    /**
+     * **FIELD LEARNING STATUS CHECK**
+     * 
+     * **Learning Protection**: Prevents alignment if magnetic field has already
+     * been learned through flight experience. Learned fields contain valuable
+     * real-world calibration data that should not be overwritten with WMM
+     * theoretical values that may not account for local magnetic anomalies.
+     * 
+     * **Experience Preservation**: Once magFieldLearned = true, the system has
+     * confidence that earth field states reflect actual flight environment
+     * including local magnetic variations, metal structures, and calibration.
+     */
     if (magFieldLearned) {
-        return;
+        return;  // Skip alignment - preserve learned field values
     }
 
-    // get the magnetic declination
-    ftype magDecAng = MagDeclination();
+    /**
+     * **WORLD MAGNETIC MODEL REFERENCE RETRIEVAL**
+     * 
+     * **Geographic Declination**: Obtains current declination angle from WMM
+     * database based on vehicle's geographic position and current date.
+     * This provides authoritative reference for earth field alignment.
+     * 
+     * **Temporal Accuracy**: WMM accounts for secular variation ensuring
+     * declination reference remains accurate over multi-year periods.
+     */
+    ftype magDecAng = MagDeclination();  // WMM declination reference (rad)
 
-    // rotate the NE values so that the declination matches the published value
-    Vector3F initMagNED = stateStruct.earth_magfield;
-    ftype magLengthNE = initMagNED.xy().length();
-    stateStruct.earth_magfield.x = magLengthNE * cosF(magDecAng);
-    stateStruct.earth_magfield.y = magLengthNE * sinF(magDecAng);
+    /**
+     * **MAGNITUDE-PRESERVING FIELD ROTATION**
+     * 
+     * **Current Field Snapshot**: Captures existing earth field state before
+     * rotation to preserve any magnitude information from initial estimates.
+     * 
+     * **Horizontal Magnitude Calculation**: Computes current horizontal field
+     * strength |B_h| = √(magN² + magE²) which will be preserved during rotation.
+     * 
+     * **Declination Rotation**: Applies trigonometric rotation to align field
+     * vector with WMM declination while maintaining total horizontal strength:
+     * - magN_new = |B_h| × cos(θ_WMM) (North component)
+     * - magE_new = |B_h| × sin(θ_WMM) (East component)
+     * 
+     * **Vertical Component**: Down component (magD) remains unchanged as
+     * declination is purely a horizontal plane rotation.
+     */
+    Vector3F initMagNED = stateStruct.earth_magfield;      // Snapshot current field
+    ftype magLengthNE = initMagNED.xy().length();          // Horizontal magnitude
+    stateStruct.earth_magfield.x = magLengthNE * cosF(magDecAng);  // New North component
+    stateStruct.earth_magfield.y = magLengthNE * sinF(magDecAng);  // New East component
 
+    /**
+     * **COVARIANCE MATRIX ADJUSTMENT FOR FIELD LEARNING**
+     * 
+     * **State Learning Condition**: Only adjusts covariances if magnetic state
+     * learning is active. When inhibited, field states are held constant and
+     * covariance manipulation is unnecessary and potentially harmful.
+     */
     if (!inhibitMagStates) {
-        // zero the corresponding state covariances if magnetic field state learning is active
-        ftype var_16 = P[16][16];
-        ftype var_17 = P[17][17];
-        zeroRows(P,16,17);
-        zeroCols(P,16,17);
-        P[16][16] = var_16;
-        P[17][17] = var_17;
+        /**
+         * **CROSS-COVARIANCE RESET WITH VARIANCE PRESERVATION**
+         * 
+         * **Diagonal Preservation**: Saves original variances for North and East
+         * earth field states to maintain uncertainty estimates after alignment.
+         * 
+         * **Cross-Correlation Removal**: Zeros all cross-covariances involving
+         * earth field states (rows and columns 16-17) since field rotation
+         * invalidates previous correlation structure with other states.
+         * 
+         * **Variance Restoration**: Restores original diagonal variances to
+         * maintain realistic uncertainty bounds for continued field learning.
+         */
+        ftype var_16 = P[16][16];  // Preserve North field variance
+        ftype var_17 = P[17][17];  // Preserve East field variance
+        zeroRows(P,16,17);         // Clear earth field cross-correlations (rows)
+        zeroCols(P,16,17);         // Clear earth field cross-correlations (columns)
+        P[16][16] = var_16;        // Restore North field variance
+        P[17][17] = var_17;        // Restore East field variance
 
-        // fuse the declination angle to establish covariances and prevent large swings in declination
-        // during initial fusion
-        FuseDeclination(0.1f);
-
+        /**
+         * **DECLINATION CONSTRAINT INITIALIZATION**
+         * 
+         * **Covariance Establishment**: Performs initial declination fusion with
+         * moderate uncertainty (0.1 rad ≈ 5.7°) to establish cross-covariances
+         * between field states and rest of EKF state vector.
+         * 
+         * **Stability Prevention**: Prevents large declination oscillations during
+         * subsequent fusion operations by pre-conditioning the covariance matrix
+         * with realistic uncertainty relationships.
+         * 
+         * **Convergence Acceleration**: Helps declination constraint fusion
+         * converge more rapidly by starting with reasonable covariance structure
+         * rather than building correlations from scratch.
+         */
+        FuseDeclination(0.1f);  // Initialize declination constraint with moderate uncertainty
     }
 }
 
-// record a magnetic field state reset event
+/**
+ * @brief Record magnetic field state reset event and capture reference snapshots
+ * 
+ * @details Updates magnetic field initialization flags and captures current vehicle
+ * state for subsequent alignment validation. This function is called after successful
+ * magnetic field state reset to establish baseline references for monitoring field
+ * learning progress and detecting potential magnetic anomalies.
+ * 
+ * @section RESET_EVENT_MANAGEMENT Reset Event Tracking
+ * 
+ * **Reset Request Clearing**: Clears pending reset request flag indicating the
+ * requested magnetic field reset has been completed successfully.
+ * 
+ * **Initialization Status**: Updates initialization completion flags to indicate
+ * magnetic field states have been properly initialized and are ready for fusion.
+ * 
+ * **Flight Phase Distinction**: Differentiates between ground and in-flight
+ * initialization to apply appropriate validation criteria for field learning.
+ * 
+ * @section REFERENCE_SNAPSHOT Reference State Capture
+ * 
+ * **Baseline Establishment**: Captures current vehicle state immediately after
+ * field reset to provide reference point for evaluating subsequent field evolution
+ * and detecting magnetic anomalies that might require additional resets.
+ * 
+ * **Multi-Parameter Monitoring**: Records position, attitude, and innovation data
+ * enabling comprehensive assessment of field learning progress and consistency.
+ * 
+ * @note Called automatically after successful magnetic field reset operations.
+ *       Reference snapshots used by anomaly detection logic to trigger interim
+ *       resets when magnetic environment changes during flight.
+ */
 void NavEKF3_core::recordMagReset()
 {
-    magStateResetRequest = false;
-    magStateInitComplete = true;
+    /**
+     * **RESET REQUEST AND INITIALIZATION FLAG MANAGEMENT**
+     * 
+     * **Request Clearing**: Resets the pending magnetic field reset request flag
+     * indicating the requested reset operation has been completed successfully.
+     * Prevents redundant reset attempts on subsequent control loops.
+     * 
+     * **Initialization Completion**: Sets magnetic state initialization complete
+     * flag enabling normal magnetic field fusion operations and declination
+     * constraint processing in subsequent measurement updates.
+     */
+    magStateResetRequest = false;   // Clear pending reset request
+    magStateInitComplete = true;    // Mark magnetic states as initialized
+    
+    /**
+     * **FLIGHT PHASE SPECIFIC INITIALIZATION STATUS**
+     * 
+     * **In-Flight Reset Recognition**: When reset occurs during flight (vs ground
+     * initialization), sets final in-flight magnetic initialization flag. This
+     * indicates the magnetic field has been reset under flight conditions and
+     * should be considered flight-validated.
+     * 
+     * **Learning Phase Transition**: Final in-flight initialization marks the
+     * transition from initial field learning to mature field estimation phase,
+     * affecting future reset criteria and anomaly detection thresholds.
+     */
     if (inFlight) {
-        finalInflightMagInit = true;
+        finalInflightMagInit = true;  // Mark in-flight field initialization complete
     }
-    // take a snap-shot of the vertical position, quaternion  and yaw innovation to use as a reference
-    // for post alignment checks
-    posDownAtLastMagReset = stateStruct.position.z;
-    quatAtLastMagReset = stateStruct.quat;
-    yawInnovAtLastMagReset = innovYaw;
+    
+    /**
+     * **REFERENCE STATE SNAPSHOT FOR ANOMALY DETECTION**
+     * 
+     * **Altitude Reference**: Records current down position as baseline for
+     * monitoring altitude changes that might indicate departure from ground-based
+     * magnetic anomalies requiring interim field resets.
+     * 
+     * **Attitude Reference**: Captures current quaternion providing attitude
+     * baseline for assessing attitude changes between reset events. Large attitude
+     * changes combined with innovation increases suggest magnetic anomalies.
+     * 
+     * **Innovation Baseline**: Records current yaw innovation magnitude as
+     * reference for detecting innovation growth that might indicate magnetic
+     * environment changes requiring field re-initialization during flight.
+     * 
+     * **Post-Reset Monitoring**: These snapshots enable the anomaly detection
+     * algorithm in controlMagYawReset() to assess whether conditions have changed
+     * sufficiently to warrant additional interim resets during flight operations.
+     */
+    posDownAtLastMagReset = stateStruct.position.z;  // Altitude reference for anomaly detection
+    quatAtLastMagReset = stateStruct.quat;           // Attitude reference for reset assessment  
+    yawInnovAtLastMagReset = innovYaw;               // Innovation baseline for anomaly detection
 }
 
-/*
-  learn magnetometer biases from GPS yaw. Return true if the
-  resulting mag vector is close enough to the one predicted by GPS
-  yaw to use it for fallback
-*/
+/**
+ * @brief Learn magnetometer biases using GPS yaw as reference truth
+ * 
+ * @details Adaptively learns body-frame magnetometer biases by comparing measured
+ * magnetometer data with expected magnetic field computed from GPS-derived yaw
+ * and World Magnetic Model earth field. Returns true when learned biases enable
+ * sufficiently accurate magnetometer measurements for GPS yaw fallback capability.
+ * 
+ * @section BIAS_LEARNING_THEORY GPS-Magnetometer Bias Learning Theory
+ * 
+ * **Reference Truth Concept**: GPS course-derived yaw provides independent heading
+ * reference unaffected by magnetometer biases, enabling bias estimation through
+ * comparison with magnetometer-based heading calculations.
+ * 
+ * **Expected Field Calculation**: Combines GPS yaw with WMM earth field to
+ * compute expected body-frame magnetic field. Difference from measured field
+ * reveals magnetometer bias contamination requiring correction.
+ * 
+ * **Adaptive Learning**: Uses exponential averaging to gradually learn biases
+ * over time, preventing rapid changes that could destabilize navigation while
+ * converging toward accurate bias estimates.
+ * 
+ * @section FALLBACK_QUALIFICATION Magnetometer Fallback Qualification
+ * 
+ * **Accuracy Assessment**: Continuously evaluates learned bias quality by
+ * monitoring residual errors between GPS-predicted and magnetometer-measured
+ * fields after bias correction is applied.
+ * 
+ * **Qualification Criteria**: Requires sustained period (50 samples ≈ 10 sec)
+ * of low residual errors before qualifying magnetometer for GPS yaw fallback,
+ * ensuring robust performance under potential GPS failure conditions.
+ * 
+ * @return true if magnetometer biases learned sufficiently for GPS fallback use
+ * @return false if learning incomplete or magnetometer unsuitable for fallback
+ * 
+ * @note Only operates during flight to ensure bias learning under operational
+ *       conditions. Requires WMM earth field data for reference calculations.
+ * 
+ * @warning Modifies body magnetometer bias states (stateStruct.body_magfield).
+ *          Learning rate controlled by EK3_GPS_MAG_LEARN_RATE parameter.
+ */
 bool NavEKF3_core::learnMagBiasFromGPS(void)
 {
+    // **Prerequisites Validation**: Ensure necessary conditions for bias learning
+    
     if (!have_table_earth_field) {
-        // we need the earth field from WMM
+        // We need the earth field from WMM for reference truth calculation
+        // Without WMM data, cannot compute expected body field from GPS yaw
         return false;
     }
+    
     if (!inFlight) {
-        // don't start learning till we've started flying
+        // Don't start learning until we've started flying to ensure:
+        // - Vehicle dynamics are operational for meaningful GPS yaw
+        // - Magnetometer operates in flight environment (vibration, etc.)
+        // - Ground magnetic anomalies don't corrupt bias learning
         return false;
     }
 
+    // **Magnetometer Data Retrieval**: Get time-synchronized magnetometer measurement
     mag_elements mag_data;
     if (!storedMag.recall(mag_data, imuDataDelayed.time_ms)) {
-        // no mag data to correct
+        // No magnetometer data available at required timestamp for bias learning
+        // This maintains temporal consistency with GPS yaw measurements
         return false;
     }
 
-    // combine yaw with current quaternion to get yaw corrected quaternion
+    // **GPS Yaw Integration**: Combine GPS-derived yaw with current attitude
+    // Preserves roll/pitch from EKF while using GPS yaw as reference truth
     QuaternionF quat = stateStruct.quat;
+    
     if (yawAngDataDelayed.order == rotationOrder::TAIT_BRYAN_321) {
+        // 321 Euler sequence (roll-pitch-yaw): Best when |roll| < |pitch|
+        // Extract current attitude, replace yaw with GPS value
         Vector3F euler321;
         quat.to_euler(euler321.x, euler321.y, euler321.z);
         quat.from_euler(euler321.x, euler321.y, yawAngDataDelayed.yawAng);
+        
     } else if (yawAngDataDelayed.order == rotationOrder::TAIT_BRYAN_312) {
+        // 312 Euler sequence (roll-yaw-pitch): Best when |pitch| < |roll|
+        // Avoids gimbal lock singularities at ±90° pitch
         Vector3F euler312 = quat.to_vector312();
         quat.from_vector312(euler312.x, euler312.y, yawAngDataDelayed.yawAng);
+        
     } else {
-        // rotation order not supported
+        // Unsupported rotation order - cannot construct GPS-corrected quaternion
         return false;
     }
 
-    // build the expected body field from orientation and table earth field
+    // **Expected Body Field Calculation**: Transform WMM earth field to body frame
     Matrix3F dcm;
     quat.rotation_matrix(dcm);
+    // Transform earth field (NED frame) to body frame using GPS-corrected attitude
+    // DCM^T rotates from earth frame to body frame
     Vector3F expected_body_field = dcm.transposed() * table_earth_field_ga;
 
-    // calculate error in field
+    // **Bias Error Calculation**: Determine magnetometer bias through field comparison
+    // Expected field (GPS-based) - Measured field + Current bias estimate = New bias error
+    // This formulation isolates bias component from total measurement error
     Vector3F err = (expected_body_field - mag_data.mag) + stateStruct.body_magfield;
 
-    // learn body frame mag biases
+    // **Adaptive Bias Learning**: Apply exponential averaging for gradual convergence
+    // Learning rate (EK3_GPS_MAG_LEARN_RATE) balances convergence speed vs stability
+    // Negative feedback reduces bias error over time without causing oscillations
     stateStruct.body_magfield -= err * EK3_GPS_MAG_LEARN_RATE;
 
-    // check if error is below threshold. If it is then we can
-    // fallback to magnetometer on failure of external yaw
+    // **Fallback Qualification Assessment**: Evaluate magnetometer readiness for GPS fallback
+    // Error magnitude indicates how well learned biases correct magnetometer measurements
     ftype err_length = err.length();
 
-    // we allow for yaw backback to compass if we have had 50 samples
-    // in a row below the threshold. This corresponds to 10 seconds
-    // for a 5Hz GPS
+    // **Qualification Criteria**: Require sustained accuracy before enabling fallback
+    // 50 consecutive samples ≈ 10 seconds at 5Hz GPS rate ensures robust performance
+    // Prevents premature fallback activation that could cause navigation instability
     const uint8_t fallback_count_threshold = 50;
 
     if (err_length > EK3_GPS_MAG_LEARN_LIMIT) {
+        // Error exceeds acceptable threshold - reset qualification counter
+        // Large errors indicate insufficient bias learning or measurement issues
         gps_yaw_fallback_good_counter = 0;
+        
     } else if (gps_yaw_fallback_good_counter < fallback_count_threshold) {
+        // Error within limits - increment qualification counter
+        // Building confidence in magnetometer accuracy with learned biases
         gps_yaw_fallback_good_counter++;
     }
+    
+    // **Qualification Status**: Determine if magnetometer ready for GPS yaw fallback
     bool ok = gps_yaw_fallback_good_counter >= fallback_count_threshold;
     if (ok) {
-        // mark mag healthy to prevent a magTimeout when we start using it
+        // **Health Status Update**: Mark magnetometer as healthy for system monitoring
+        // Prevents magnetometer timeout when transitioning to fallback mode
+        // Ensures smooth handover from GPS yaw to magnetometer yaw
         lastHealthyMagTime_ms = imuSampleTime_ms;
     }
+    
+    // **Return Status**: Indicate magnetometer fallback readiness
+    // true = Biases learned sufficiently, magnetometer ready for GPS fallback
+    // false = Continued learning required, magnetometer not yet qualified
     return ok;
 }
 
-// Reset states using yaw from EKF-GSF and velocity and position from GPS
+/**
+ * @brief Reset main EKF using yaw estimate from EKF-GSF (Gaussian Sum Filter)
+ * 
+ * @details Performs emergency yaw reset using robust yaw estimate from parallel
+ * EKF-GSF when main filter yaw becomes unreliable. The GSF runs multiple hypothesis
+ * filters with different yaw initializations, providing robust yaw estimate even
+ * when magnetometer or GPS yaw sources fail or provide corrupted measurements.
+ * 
+ * @section GSF_THEORY EKF-GSF Yaw Estimation Theory
+ * 
+ * **Gaussian Sum Filter Approach**: Runs multiple parallel EKF instances (typically 5-7)
+ * each initialized with different yaw hypotheses spanning full 360° range. Each filter
+ * processes same IMU/GPS data but with different yaw assumptions.
+ * 
+ * **Hypothesis Weighting**: Filters receive probability weights based on GPS velocity
+ * consistency - filters with yaw estimates producing GPS velocity innovations closest
+ * to zero receive higher weights. This naturally selects best yaw estimate.
+ * 
+ * **Robust Output**: Final yaw estimate computed as probability-weighted average
+ * of surviving hypotheses. Provides reliable yaw even when individual sensors fail
+ * or provide inconsistent measurements during magnetic interference.
+ * 
+ * @section RESET_CONDITIONS Reset Trigger Conditions
+ * 
+ * **Emergency Reset**: Triggered when main filter yaw estimate becomes inconsistent
+ * with GPS velocity direction, indicating potential magnetometer failure, GPS yaw
+ * corruption, or severe magnetic interference requiring immediate correction.
+ * 
+ * **Permission Controls**: Reset only performed when enabled by:
+ * - EK3_GSF_USE_MASK parameter allows GSF usage for this core instance
+ * - EK3_GSF_RUN_MASK parameter enables GSF execution
+ * - yawEstimator instance successfully initialized and running
+ * 
+ * @param emergency_reset true for emergency reset (limited count), false for normal reset
+ * 
+ * @return true if reset successfully performed using GSF yaw estimate
+ * @return false if reset not performed due to permissions/availability/limits
+ * 
+ * @warning Emergency resets are count-limited (EK3_GSF_RUN_MASK) to prevent
+ *          continuous reset cycles. Excessive resets indicate fundamental issue.
+ * 
+ * @note Also resets velocity and position states to GPS after yaw correction
+ *       to ensure full state consistency following yaw alignment correction.
+ */
 bool NavEKF3_core::EKFGSF_resetMainFilterYaw(bool emergency_reset)
 {
-    // Don't do a reset unless permitted by the EK3_GSF_USE_MASK and EK3_GSF_RUN_MASK parameter masks
-    if ((yawEstimator == nullptr)
-        || !(frontend->_gsfUseMask & (1U<<core_index))) {
+    // **Permission and Availability Validation**: Ensure GSF system operational
+    if ((yawEstimator == nullptr) ||
+        !(frontend->_gsfUseMask & (1U<<core_index))) {
+        // GSF not initialized or not permitted for this core instance
+        // EK3_GSF_USE_MASK controls which EKF cores can use GSF estimates
         return false;
     };
 
-    // limit the number of emergency resets
+    // **Emergency Reset Rate Limiting**: Prevent excessive reset cycles
     if (emergency_reset && (EKFGSF_yaw_reset_count >= frontend->_gsfResetMaxCount)) {
+        // Too many emergency resets indicate fundamental issue requiring investigation
+        // EK3_GSF_RUN_MASK parameter controls maximum emergency reset attempts
         return false;
     }
 
+    // **GSF Yaw Estimate Retrieval**: Get robust yaw estimate from parallel filters
     ftype yawEKFGSF, yawVarianceEKFGSF;
     if (EKFGSF_getYaw(yawEKFGSF, yawVarianceEKFGSF)) {
-        // keep roll and pitch and reset yaw
+        
+        // **Attitude-Preserving Yaw Reset**: Maintain roll/pitch, replace yaw
         rotationOrder order;
-        bestRotationOrder(order);
+        bestRotationOrder(order);  // Select optimal Euler sequence to avoid singularities
         resetQuatStateYawOnly(yawEKFGSF, yawVarianceEKFGSF, order);
 
-        // record the emergency reset event
-        EKFGSF_yaw_reset_request_ms = 0;
-        EKFGSF_yaw_reset_ms = imuSampleTime_ms;
-        EKFGSF_yaw_reset_count++;
+        // **Reset Event Recording**: Track GSF reset occurrences for diagnostics
+        EKFGSF_yaw_reset_request_ms = 0;     // Clear pending reset request
+        EKFGSF_yaw_reset_ms = imuSampleTime_ms; // Record reset timestamp
+        EKFGSF_yaw_reset_count++;            // Increment reset counter
 
+        // **Operator Notification**: Inform ground control of reset event
         if ((yaw_source_last == AP_NavEKF_Source::SourceYaw::GSF) ||
             !use_compass() || (dal.compass().get_num_enabled() == 0)) {
+            // Normal operation - GSF is primary yaw source or no compass available
             GCS_SEND_TEXT(MAV_SEVERITY_INFO, "EKF3 IMU%u yaw aligned using GPS",(unsigned)imu_index);
         } else {
+            // Emergency situation - compass/external yaw failed, GSF providing backup
             GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "EKF3 IMU%u emergency yaw reset",(unsigned)imu_index);
         }
 
-        // Fail the magnetomer so it doesn't get used and pull the yaw away from the correct value
+        // **Magnetometer Failure Protection**: Prevent corrupted compass from affecting yaw
         if (emergency_reset) {
+            // Mark all magnetometers as failed to prevent them from pulling
+            // yaw away from correct GSF-derived value during recovery
             allMagSensorsFailed = true;
         }
 
-        // record the yaw reset event
+        // **Reset Event Documentation**: Record successful yaw alignment
         recordYawResetsCompleted();
 
-        // reset velocity and position states to GPS - if yaw is fixed then the filter should start to operate correctly
-        ResetVelocity(resetDataSource::DEFAULT);
-        ResetPosition(resetDataSource::DEFAULT);
+        // **Full State Consistency Restoration**: Reset dependent states after yaw correction
+        // With corrected yaw, velocity and position estimates should align with GPS
+        ResetVelocity(resetDataSource::DEFAULT);  // GPS velocity alignment
+        ResetPosition(resetDataSource::DEFAULT);  // GPS position alignment
 
-        // reset test ratios that are reported to prevent a race condition with the external state machine requesting the reset
+        // **Innovation Test Ratio Reset**: Clear test statistics to prevent false alarms
+        // Prevents race condition where external logic might re-trigger reset
+        // based on stale innovation test ratios from before yaw correction
         velTestRatio = 0.0f;
         posTestRatio = 0.0f;
 
@@ -4677,63 +4982,157 @@ bool NavEKF3_core::EKFGSF_resetMainFilterYaw(bool emergency_reset)
 
 }
 
-// returns true on success and populates yaw (in radians) and yawVariance (rad^2)
+/**
+ * @brief Retrieve validated yaw estimate from EKF-GSF system
+ * 
+ * @details Obtains robust yaw estimate from Gaussian Sum Filter if available
+ * and meeting quality criteria. Performs comprehensive validation including
+ * accuracy thresholds and velocity consistency checks before returning estimate.
+ * 
+ * @section QUALITY_VALIDATION GSF Yaw Quality Validation
+ * 
+ * **Accuracy Criteria**: Yaw variance must be below GSF_YAW_ACCURACY_THRESHOLD_DEG
+ * indicating sufficient convergence of GSF hypothesis filters for reliable output.
+ * Large variance suggests hypothesis filters haven't converged to single solution.
+ * 
+ * **Velocity Consistency**: For non-sideslip vehicles, validates yaw estimate
+ * produces GPS velocity innovations within acceptable bounds. Inconsistent velocity
+ * innovations indicate yaw estimate incompatible with observed vehicle motion.
+ * 
+ * **Sideslip Accommodation**: Aircraft with sideslip capability (assume_zero_sideslip()
+ * == false) skip velocity consistency check as sideslip complicates yaw-velocity
+ * relationship, making validation unreliable.
+ * 
+ * @param[out] yaw Validated yaw angle estimate in radians (-π to π)
+ * @param[out] yawVariance Yaw estimate uncertainty in rad² 
+ * 
+ * @return true if GSF provides valid yaw estimate meeting all quality criteria
+ * @return false if GSF unavailable, converged poorly, or failed validation
+ * 
+ * @note Quality thresholds prevent use of poor GSF estimates that could
+ *       destabilize main filter. Conservative approach ensures reliability.
+ */
 bool NavEKF3_core::EKFGSF_getYaw(ftype &yaw, ftype &yawVariance) const
 {
-    // return immediately if no yaw estimator
+    // **GSF Availability Check**: Ensure yaw estimator system initialized
     if (yawEstimator == nullptr) {
         return false;
     }
 
+    // **Comprehensive Quality Validation**: Multi-criteria yaw estimate assessment
     ftype velInnovLength;
     if (yawEstimator->getYawData(yaw, yawVariance) &&
         is_positive(yawVariance) &&
         yawVariance < sq(radians(GSF_YAW_ACCURACY_THRESHOLD_DEG)) &&
-        (assume_zero_sideslip() || (yawEstimator->getVelInnovLength(velInnovLength) && velInnovLength < frontend->maxYawEstVelInnov))) {
+        (assume_zero_sideslip() || 
+         (yawEstimator->getVelInnovLength(velInnovLength) && 
+          velInnovLength < frontend->maxYawEstVelInnov))) {
+        
+        // All quality criteria satisfied:
+        // ✓ GSF data available
+        // ✓ Positive variance (valid uncertainty)  
+        // ✓ Variance below accuracy threshold (converged estimate)
+        // ✓ Velocity consistency validated (for non-sideslip vehicles)
         return true;
     }
 
+    // **Quality Criteria Failed**: GSF estimate unreliable for main filter use
     return false;
 }
 
+/**
+ * @brief Reset quaternion state yaw component while preserving roll and pitch
+ * 
+ * @details Performs attitude-preserving yaw reset by replacing yaw component
+ * of quaternion state while maintaining roll and pitch estimates. Uses optimal
+ * rotation order to avoid gimbal lock singularities and updates covariance
+ * matrix to reflect yaw reset uncertainty while preserving tilt error estimates.
+ * 
+ * @section ATTITUDE_PRESERVATION Attitude Preservation Strategy
+ * 
+ * **Roll/Pitch Conservation**: Extracts current roll and pitch from quaternion,
+ * combines with new yaw to form updated attitude. Preserves tilt information
+ * which is typically more reliable than yaw from IMU integration.
+ * 
+ * **Singularity Avoidance**: Uses rotation order selection (321 vs 312) to
+ * avoid mathematical singularities near ±90° pitch or roll angles. Selection
+ * based on current attitude to ensure numerical stability.
+ * 
+ * **Quaternion Consistency**: Maintains unit quaternion constraint and updates
+ * all dependent rotation matrices to ensure consistent attitude representation
+ * throughout the filter state.
+ * 
+ * @section COVARIANCE_UPDATE Covariance Matrix Update Strategy
+ * 
+ * **Angle Error Variance**: Applies provided yaw variance while maintaining
+ * existing tilt error variance, typically split equally between roll and pitch
+ * components to reflect symmetric uncertainty distribution.
+ * 
+ * **History Buffer Update**: Propagates quaternion change through output delay
+ * buffer to maintain temporal consistency of attitude estimates across all
+ * buffered states used for sensor fusion timing alignment.
+ * 
+ * @param yaw New yaw angle in radians (-π to π)
+ * @param yawVariance Yaw uncertainty in rad² for covariance update
+ * @param order Rotation order (321 or 312) selected for singularity avoidance
+ * 
+ * @note Updates prevTnb rotation matrix, quaternion state, covariance matrix,
+ *       and yaw reset tracking variables. Essential for maintaining filter
+ *       consistency after major yaw corrections.
+ * 
+ * @warning Requires valid rotation order. Unsupported orders cause early return
+ *          without state modification to prevent attitude corruption.
+ */
 void NavEKF3_core::resetQuatStateYawOnly(ftype yaw, ftype yawVariance, rotationOrder order)
 {
+    // **Reference Quaternion Storage**: Preserve original state for delta calculation
     QuaternionF quatBeforeReset = stateStruct.quat;
 
-    // check if we should use a 321 or 312 Rotation order and update the quaternion
-    // states using the preferred yaw definition
+    // **Rotation Matrix Update**: Prepare for attitude transformation consistency
     stateStruct.quat.inverse().rotation_matrix(prevTnb);
+    
+    // **Attitude-Preserving Yaw Replacement**: Use optimal Euler sequence
     Vector3F eulerAngles;
     if (order == rotationOrder::TAIT_BRYAN_321) {
-        // rolled more than pitched so use 321 rotation order
+        // **321 Sequence (Roll-Pitch-Yaw)**: Optimal when |roll| < |pitch|
+        // Avoids singularity at ±90° pitch, maintains numerical stability
         stateStruct.quat.to_euler(eulerAngles.x, eulerAngles.y, eulerAngles.z);
         stateStruct.quat.from_euler(eulerAngles.x, eulerAngles.y, yaw);
+        
     } else if (order == rotationOrder::TAIT_BRYAN_312) {
-        // pitched more than rolled so use 312 rotation order
+        // **312 Sequence (Roll-Yaw-Pitch)**: Optimal when |pitch| < |roll|  
+        // Alternative sequence avoiding different singularity conditions
         eulerAngles = stateStruct.quat.to_vector312();
         stateStruct.quat.from_vector312(eulerAngles.x, eulerAngles.y, yaw);
+        
     } else {
-        // rotation order not supported
+        // **Unsupported Rotation Order**: Abort to prevent attitude corruption
         return;
     }
 
-    // Update the rotation matrix
+    // **Rotation Matrix Consistency Update**: Synchronize with new quaternion
     stateStruct.quat.inverse().rotation_matrix(prevTnb);
     
+    // **Yaw Change Calculation**: Determine magnitude of yaw correction applied
     ftype deltaYaw = wrap_PI(yaw - eulerAngles.z);
 
-    // calculate the change in the quaternion state and apply it to the output history buffer
+    // **History Buffer Propagation**: Apply quaternion change to output delay buffer
+    // Maintains temporal consistency across all delayed states for sensor fusion
     QuaternionF quat_delta = stateStruct.quat / quatBeforeReset;
     StoreQuatRotate(quat_delta);
 
-    // assume tilt uncertainty split equally between roll and pitch
-    Vector3F angleErrVarVec = Vector3F(0.5 * tiltErrorVariance, 0.5 * tiltErrorVariance, yawVariance);
+    // **Covariance Matrix Update**: Reflect yaw reset uncertainty in state covariance
+    // Preserves existing tilt error variance while applying yaw reset uncertainty
+    // Equal roll/pitch split assumes symmetric tilt uncertainty distribution
+    Vector3F angleErrVarVec = Vector3F(0.5 * tiltErrorVariance, // Roll variance
+                                      0.5 * tiltErrorVariance,  // Pitch variance  
+                                      yawVariance);             // Yaw reset variance
     CovariancePrediction(&angleErrVarVec);
 
-    // record the yaw reset event
-    yawResetAngle += deltaYaw;
-    lastYawReset_ms = imuSampleTime_ms;
+    // **Reset Event Documentation**: Track yaw corrections for external monitoring
+    yawResetAngle += deltaYaw;              // Cumulative yaw correction
+    lastYawReset_ms = imuSampleTime_ms;     // Reset timestamp
 
-    // record the yaw reset event
+    // **Reset Completion Notification**: Update external reset tracking systems
     recordYawResetsCompleted();
 }
