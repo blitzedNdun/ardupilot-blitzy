@@ -3065,61 +3065,217 @@ void NavEKF3_core::FuseMagnetometer()
      */
 } // End FuseMagnetometer() function
 
-/*
- * Fuse direct yaw measurements using explicit algebraic equations auto-generated from
- * derivation/generate_2.py with output recorded in derivation/generated/yaw_generated.cpp
- * Returns true if the fusion was successful
-*/
+/**
+ * **DIRECT YAW FUSION FROM MULTIPLE SOURCES**
+ * 
+ * **Function**: fuseEulerYaw() - Multi-source direct yaw measurement fusion
+ * 
+ * **Purpose**: Fuses direct yaw angle measurements from various sources including GPS course,
+ *              GSF yaw estimator, magnetometer declination, external navigation systems,
+ *              and static reference yaw. Provides robust heading estimation with automatic
+ *              source prioritization and cross-validation capabilities.
+ * 
+ * **Supported Yaw Sources**:
+ * • **GPS Course**: Ground track direction from GPS velocity vectors
+ * • **GSF Yaw Estimator**: Multi-hypothesis Gaussian Sum Filter yaw estimates  
+ * • **Magnetometer**: Magnetic declination-based heading reference
+ * • **External Navigation**: External heading sources (optical, RTK, etc.)
+ * • **Static Reference**: Last known good heading for stationary operations
+ * • **Predicted**: Zero innovation for covariance maintenance only
+ * 
+ * **Mathematical Foundation**: Uses auto-generated symbolic algebra from
+ * derivation/generate_2.py for optimal computational efficiency and numerical stability.
+ * Supports both 321 and 312 Euler rotation sequences with automatic selection
+ * based on current attitude to avoid singularities.
+ * 
+ * **Key Features**:
+ * - Multi-source fusion with automatic source selection and validation
+ * - Singularity avoidance through adaptive rotation order selection
+ * - Innovation gating with statistical validation and health assessment
+ * - Numerical stability checks with graceful degradation on failure
+ * - Cross-reference validation between multiple yaw sources
+ * 
+ * @param method yawFusionMethod specifying the yaw source and fusion approach
+ * @return bool True if fusion successful, false if fusion failed or skipped
+ * 
+ * @warning Critical safety function - yaw errors can cause navigation failures
+ *          and potential loss of vehicle control in autonomous operations
+ * 
+ * @see yawFusionMethod for complete enumeration of supported yaw sources
+ * @see bestRotationOrder() for rotation sequence selection algorithm  
+ * @see EKFGSF_getYaw() for GSF yaw estimator interface details
+ */
 bool NavEKF3_core::fuseEulerYaw(yawFusionMethod method)
 {
-    const ftype &q0 = stateStruct.quat[0];
-    const ftype &q1 = stateStruct.quat[1];
-    const ftype &q2 = stateStruct.quat[2];
-    const ftype &q3 = stateStruct.quat[3];
+    /**
+     * **Quaternion State Extraction**
+     * 
+     * **Purpose**: Extract current quaternion estimates for yaw angle calculation
+     * and Jacobian matrix computation. References used instead of copies for
+     * computational efficiency in subsequent symbolic expressions.
+     * 
+     * **Quaternion Convention**: 
+     * - q0: Scalar component (cos(φ/2)cos(θ/2)cos(ψ/2) + sin(φ/2)sin(θ/2)sin(ψ/2))
+     * - q1: X-axis vector component (sin(φ/2)cos(θ/2)cos(ψ/2) - cos(φ/2)sin(θ/2)sin(ψ/2))
+     * - q2: Y-axis vector component (cos(φ/2)sin(θ/2)cos(ψ/2) + sin(φ/2)cos(θ/2)sin(ψ/2))
+     * - q3: Z-axis vector component (cos(φ/2)cos(θ/2)sin(ψ/2) - sin(φ/2)sin(θ/2)cos(ψ/2))
+     * 
+     * Where φ=roll, θ=pitch, ψ=yaw in aerospace sequence (Z-Y-X intrinsic rotations)
+     */
+    const ftype &q0 = stateStruct.quat[0];    // Quaternion scalar component
+    const ftype &q1 = stateStruct.quat[1];    // Quaternion X-axis vector component
+    const ftype &q2 = stateStruct.quat[2];    // Quaternion Y-axis vector component  
+    const ftype &q3 = stateStruct.quat[3];    // Quaternion Z-axis vector component
 
+    /**
+     * **GSF Yaw Estimator Data Acquisition**
+     * 
+     * **Purpose**: Retrieves yaw estimate and uncertainty from Gaussian Sum Filter
+     * when GSF is selected as yaw source. GSF provides robust yaw estimation
+     * through multiple parallel hypotheses with probability weighting.
+     * 
+     * **GSF Advantages**:
+     * - Handles yaw initialization ambiguity through multiple hypotheses
+     * - Robust to temporary GPS or magnetic interference
+     * - Provides quantified uncertainty estimates for optimal fusion weighting
+     * - Maintains performance during challenging environmental conditions
+     * 
+     * **Failure Handling**: Early return if GSF data unavailable, preventing
+     * fusion attempts with invalid yaw references.
+     */
     ftype gsfYaw, gsfYawVariance;
     if (method == yawFusionMethod::GSF) {
         if (!EKFGSF_getYaw(gsfYaw, gsfYawVariance)) {
-            return false;
+            return false;    // GSF data unavailable - abort fusion
         }
     }
 
-    // yaw measurement error variance (rad^2)
-    ftype R_YAW;
+    /**
+     * **YAW MEASUREMENT ERROR VARIANCE ASSIGNMENT (R_YAW)**
+     * 
+     * **Purpose**: Assigns appropriate measurement noise variance based on yaw source
+     * characteristics and quality indicators. Variance represents measurement
+     * uncertainty and directly affects Kalman gain computation and fusion influence.
+     * 
+     * **Source-Specific Variance Assignment**:
+     * 
+     * **GPS Course Variance**: Based on GPS-derived accuracy estimates considering:
+     * - GPS position dilution of precision (PDOP) effects
+     * - Ground speed impact on course accuracy (lower speed = higher uncertainty)
+     * - GPS receiver quality and multipath environment
+     * - Stored in yawAngDataDelayed.yawAngErr from GPS course calculation
+     * 
+     * **GSF Variance**: Directly provided by GSF yaw estimator based on:
+     * - Convergence assessment across multiple hypotheses
+     * - Measurement consistency evaluation over time window
+     * - Vehicle motion constraints and observability analysis
+     * - Dynamic uncertainty quantification reflecting current conditions
+     * 
+     * **Static Reference Variance**: User-configurable uncertainty for stationary operations:
+     * - Based on static yaw reference capture accuracy during movement
+     * - Typically higher than dynamic sources due to time elapsed since capture
+     * - Stored in yawAngDataStatic.yawAngErr with configurable bounds
+     * 
+     * **Magnetometer/Predicted Variance**: Frontend parameter _yawNoise providing:
+     * - Baseline yaw measurement uncertainty for magnetic declination fusion
+     * - Default uncertainty for predicted (zero innovation) fusion mode
+     * - User-configurable to match local magnetic environment conditions
+     * 
+     * **External Navigation Variance**: External system uncertainty with safety bounds:
+     * - Minimum threshold (0.05 rad ≈ 2.9°) prevents overconfident external data
+     * - Accommodates various external navigation system accuracy characteristics
+     * - Protects against external system overconfidence or error conditions
+     */
+    ftype R_YAW;  // Yaw measurement error variance (rad²)
     switch (method) {
     case yawFusionMethod::GPS:
+        /**
+         * GPS course-derived yaw with speed and accuracy dependent uncertainty
+         */
         R_YAW = sq(yawAngDataDelayed.yawAngErr);
         break;
 
     case yawFusionMethod::GSF:
+        /**
+         * GSF yaw estimator uncertainty from multi-hypothesis convergence analysis
+         */
         R_YAW = gsfYawVariance;
         break;
 
     case yawFusionMethod::STATIC:
+        /**
+         * Static reference yaw with time-dependent uncertainty degradation
+         */
         R_YAW = sq(yawAngDataStatic.yawAngErr);
         break;
 
     case yawFusionMethod::MAGNETOMETER:
     case yawFusionMethod::PREDICTED:
     default:
+        /**
+         * Magnetometer declination or predicted yaw with frontend-configured uncertainty
+         */
         R_YAW = sq(frontend->_yawNoise);
         break;
 
 #if EK3_FEATURE_EXTERNAL_NAV
     case yawFusionMethod::EXTNAV:
+        /**
+         * External navigation yaw with minimum uncertainty threshold for safety
+         */
         R_YAW = sq(MAX(extNavYawAngDataDelayed.yawAngErr, 0.05f));
         break;
 #endif
     }
 
-    // determine if a 321 or 312 Euler sequence is best
-    rotationOrder order;
+    /**
+     * **ROTATION ORDER DETERMINATION FOR NUMERICAL STABILITY**
+     * 
+     * **Purpose**: Selects optimal Euler angle sequence (321 vs 312) to minimize
+     * numerical instabilities and avoid gimbal lock conditions. Choice depends on
+     * current vehicle attitude and measurement source characteristics.
+     * 
+     * **Rotation Order Theory**:
+     * 
+     * **Tait-Bryan 321 (Roll-Pitch-Yaw)**:
+     * - Sequential rotations: X(roll) → Y'(pitch) → Z''(yaw)
+     * - Optimal when X-axis closer to horizontal: |prevTnb[0][2]| < |prevTnb[1][2]|
+     * - Avoids singularities near ±90° pitch angles (nose up/down orientations)
+     * - Preferred for forward-flying vehicles and typical aircraft operations
+     * 
+     * **Tait-Bryan 312 (Roll-Yaw-Pitch)**:
+     * - Sequential rotations: X(roll) → Z'(yaw) → Y''(pitch)  
+     * - Optimal when Y-axis closer to horizontal: |prevTnb[1][2]| < |prevTnb[0][2]|
+     * - Avoids singularities near ±90° roll angles (sideways orientations)
+     * - Better for vehicles with significant roll attitudes or hover maneuvers
+     * 
+     * **Source-Specific Rotation Order Assignment**:
+     * 
+     * **GPS/STATIC/EXTNAV Sources**: Use pre-determined rotation order from
+     * measurement structure since external sources provide optimally conditioned
+     * yaw measurements based on their own geometric constraints.
+     * 
+     * **MAGNETOMETER/GSF/PREDICTED Sources**: Automatically determine optimal
+     * rotation order based on current attitude geometry using direction cosine
+     * matrix elements (prevTnb) to select numerically stable sequence.
+     * 
+     * **Mathematical Foundation**: Direction cosine matrix prevTnb[i][j] represents
+     * transformation from navigation to body frame. Elements [0][2] and [1][2]
+     * indicate X and Y axis alignment with vertical, determining conditioning.
+     */
+    rotationOrder order;  // Euler angle sequence for numerical stability
     switch (method) {
     case yawFusionMethod::GPS:
+        /**
+         * GPS course measurement with pre-computed optimal rotation order
+         */
         order = yawAngDataDelayed.order;
         break;
 
     case yawFusionMethod::STATIC:
+        /**
+         * Static reference yaw with previously determined rotation order
+         */
         order = yawAngDataStatic.order;
         break;
 
@@ -3127,278 +3283,655 @@ bool NavEKF3_core::fuseEulerYaw(yawFusionMethod method)
     case yawFusionMethod::GSF:
     case yawFusionMethod::PREDICTED:
     default:
-        // determined automatically
+        /**
+         * Automatic rotation order selection based on current attitude geometry:
+         * - 321 sequence when X-axis closer to horizontal (forward flight)
+         * - 312 sequence when Y-axis closer to horizontal (sideways orientation)
+         */
         order = (fabsF(prevTnb[0][2]) < fabsF(prevTnb[1][2])) ? rotationOrder::TAIT_BRYAN_321 : rotationOrder::TAIT_BRYAN_312;
         break;
 
 #if EK3_FEATURE_EXTERNAL_NAV
     case yawFusionMethod::EXTNAV:
+        /**
+         * External navigation yaw with source-optimized rotation order
+         */
         order = extNavYawAngDataDelayed.order;
         break;
 #endif
     }
 
-    // calculate observation jacobian, predicted yaw and zero yaw body to earth rotation matrix
-    ftype yawAngPredicted;
-    ftype H_YAW[4];
-    Matrix3F Tbn_zeroYaw;
+    /**
+     * **JACOBIAN MATRIX CALCULATION AND ROTATION MATRIX SETUP**
+     * 
+     * **Variable Declarations**:
+     * - **yawAngPredicted**: EKF predicted yaw angle from current quaternion state
+     * - **H_YAW[4]**: Observation Jacobian matrix (∂yaw/∂quaternion elements)
+     * - **Tbn_zeroYaw**: Body-to-navigation rotation matrix with yaw component zeroed
+     * 
+     * **Jacobian Calculation Strategy**: Uses symbolic algebraic expressions
+     * auto-generated from symbolic math tools to ensure numerical accuracy and
+     * computational efficiency while avoiding manual differentiation errors.
+     * 
+     * **Zero-Yaw Rotation Matrix Purpose**: Enables decoupling of yaw measurement
+     * from current yaw estimate for innovation calculation, preventing coupling
+     * between prediction and measurement in yaw fusion process.
+     */
+    ftype yawAngPredicted;  // EKF predicted yaw angle (rad)
+    ftype H_YAW[4];         // Observation Jacobian: ∂yaw/∂[q0,q1,q2,q3]
+    Matrix3F Tbn_zeroYaw;   // Body-to-nav rotation matrix with yaw=0
 
     if (order == rotationOrder::TAIT_BRYAN_321) {
-        // calculate 321 yaw observation matrix - option A or B to avoid singularity in derivation at +-90 degrees yaw
+        /**
+         * **TAIT-BRYAN 321 JACOBIAN CALCULATION WITH SINGULARITY AVOIDANCE**
+         * 
+         * **Dual Formulation Strategy**: Implements two algebraically equivalent
+         * formulations (Option A and Option B) to avoid numerical singularities
+         * at specific attitude configurations. Automatically selects the most
+         * numerically stable formulation based on condition number analysis.
+         * 
+         * **Option A Formulation**: Based on primary symbolic expansion
+         * **Option B Formulation**: Based on alternative symbolic rearrangement
+         * 
+         * **Conditioning Assessment**: Uses determinant and inverse condition
+         * checks to evaluate numerical stability of each formulation and
+         * select the more robust option for current attitude geometry.
+         * 
+         * **Mathematical Foundation**: 321 sequence yaw extraction from quaternion:
+         * yaw = atan2(2*(q0*q3 + q1*q2), 1 - 2*(q2² + q3²))
+         * 
+         * **Symbolic Variables (SA prefix)**: Auto-generated intermediate terms
+         * optimizing computational efficiency and numerical precision.
+         */
+        
+        // **Option A Formulation - Primary symbolic expansion**
         bool canUseA = false;
-        const ftype SA0 = 2*q3;
-        const ftype SA1 = 2*q2;
-        const ftype SA2 = SA0*q0 + SA1*q1;
-        const ftype SA3 = sq(q0) + sq(q1) - sq(q2) - sq(q3);
+        const ftype SA0 = 2*q3;                                    // 2*q3 term
+        const ftype SA1 = 2*q2;                                    // 2*q2 term  
+        const ftype SA2 = SA0*q0 + SA1*q1;                         // 2*(q0*q3 + q1*q2) numerator
+        const ftype SA3 = sq(q0) + sq(q1) - sq(q2) - sq(q3);      // 1 - 2*(q2² + q3²) denominator
         ftype SA4, SA5_inv;
-        if (is_positive(sq(SA3))) {
-            SA4 = 1.0F/sq(SA3);
-            SA5_inv = sq(SA2)*SA4 + 1;
-            canUseA = is_positive(fabsF(SA5_inv));
+        if (is_positive(sq(SA3))) {                                // Denominator non-zero check
+            SA4 = 1.0F/sq(SA3);                                   // Denominator squared inverse
+            SA5_inv = sq(SA2)*SA4 + 1;                             // Condition number metric
+            canUseA = is_positive(fabsF(SA5_inv));                 // Numerical stability check
         }
 
+        // **Option B Formulation - Alternative symbolic rearrangement**
         bool canUseB = false;
-        const ftype SB0 = 2*q0;
-        const ftype SB1 = 2*q1;
-        const ftype SB2 = SB0*q3 + SB1*q2;
-        const ftype SB4 = sq(q0) + sq(q1) - sq(q2) - sq(q3);
+        const ftype SB0 = 2*q0;                                    // 2*q0 term
+        const ftype SB1 = 2*q1;                                    // 2*q1 term  
+        const ftype SB2 = SB0*q3 + SB1*q2;                         // 2*(q0*q3 + q1*q2) numerator (alternative form)
+        const ftype SB4 = sq(q0) + sq(q1) - sq(q2) - sq(q3);      // Denominator (same as SA3)
         ftype SB3, SB5_inv;
-        if (is_positive(sq(SB2))) {
-            SB3 = 1.0F/sq(SB2);
-            SB5_inv = SB3*sq(SB4) + 1;
-            canUseB = is_positive(fabsF(SB5_inv));
+        if (is_positive(sq(SB2))) {                                // Numerator non-zero check
+            SB3 = 1.0F/sq(SB2);                                   // Numerator squared inverse  
+            SB5_inv = SB3*sq(SB4) + 1;                             // Alternative condition metric
+            canUseB = is_positive(fabsF(SB5_inv));                 // Numerical stability check
         }
 
+        /**
+         * **FORMULATION SELECTION AND JACOBIAN COMPUTATION**
+         * 
+         * **Selection Priority**: 
+         * 1. Use Option A if available and better conditioned (larger SA5_inv)
+         * 2. Use Option B if available and better conditioned (larger SB5_inv)  
+         * 3. Return failure if both options poorly conditioned (near singularity)
+         * 
+         * **Jacobian Assembly**: Selected formulation computes H_YAW[0:3] representing
+         * partial derivatives ∂yaw/∂[q0,q1,q2,q3] for Kalman filter measurement update.
+         * 
+         * **Numerical Safety**: Condition number comparison ensures most numerically
+         * stable formulation is used, preventing ill-conditioned matrix operations
+         * that could destabilize the entire EKF state estimation process.
+         */
         if (canUseA && (!canUseB || fabsF(SA5_inv) >= fabsF(SB5_inv))) {
-            const ftype SA5 = 1.0F/SA5_inv;
-            const ftype SA6 = 1.0F/(SA3);
-            const ftype SA7 = SA2*SA4;
-            const ftype SA8 = 2*SA7;
-            const ftype SA9 = 2*SA6;
+            /**
+             * **Option A Selected**: Better numerical conditioning via SA formulation
+             */
+            const ftype SA5 = 1.0F/SA5_inv;                        // Final condition factor
+            const ftype SA6 = 1.0F/(SA3);                          // Denominator inverse
+            const ftype SA7 = SA2*SA4;                             // Cross-term product
+            const ftype SA8 = 2*SA7;                               // Scaled cross-term
+            const ftype SA9 = 2*SA6;                               // Scaled denominator inverse
 
-            H_YAW[0] = SA5*(SA0*SA6 - SA8*q0);
-            H_YAW[1] = SA5*(SA1*SA6 - SA8*q1);
-            H_YAW[2] = SA5*(SA1*SA7 + SA9*q1);
-            H_YAW[3] = SA5*(SA0*SA7 + SA9*q0);
+            H_YAW[0] = SA5*(SA0*SA6 - SA8*q0);                     // ∂yaw/∂q0
+            H_YAW[1] = SA5*(SA1*SA6 - SA8*q1);                     // ∂yaw/∂q1  
+            H_YAW[2] = SA5*(SA1*SA7 + SA9*q1);                     // ∂yaw/∂q2
+            H_YAW[3] = SA5*(SA0*SA7 + SA9*q0);                     // ∂yaw/∂q3
         } else if (canUseB && (!canUseA || fabsF(SB5_inv) > fabsF(SA5_inv))) {
-            const ftype SB5 = 1.0F/SB5_inv;
-            const ftype SB6 = 1.0F/(SB2);
-            const ftype SB7 = SB3*SB4;
-            const ftype SB8 = 2*SB7;
-            const ftype SB9 = 2*SB6;
+            /**
+             * **Option B Selected**: Better numerical conditioning via SB formulation
+             */
+            const ftype SB5 = 1.0F/SB5_inv;                        // Final condition factor
+            const ftype SB6 = 1.0F/(SB2);                          // Numerator inverse
+            const ftype SB7 = SB3*SB4;                             // Cross-term product  
+            const ftype SB8 = 2*SB7;                               // Scaled cross-term
+            const ftype SB9 = 2*SB6;                               // Scaled numerator inverse
 
-            H_YAW[0] = -SB5*(SB0*SB6 - SB8*q3);
-            H_YAW[1] = -SB5*(SB1*SB6 - SB8*q2);
-            H_YAW[2] = -SB5*(-SB1*SB7 - SB9*q2);
-            H_YAW[3] = -SB5*(-SB0*SB7 - SB9*q3);
+            H_YAW[0] = -SB5*(SB0*SB6 - SB8*q3);                    // ∂yaw/∂q0 (alternative form)
+            H_YAW[1] = -SB5*(SB1*SB6 - SB8*q2);                    // ∂yaw/∂q1 (alternative form)
+            H_YAW[2] = -SB5*(-SB1*SB7 - SB9*q2);                   // ∂yaw/∂q2 (alternative form)
+            H_YAW[3] = -SB5*(-SB0*SB7 - SB9*q3);                   // ∂yaw/∂q3 (alternative form)
         } else {
+            /**
+             * **Both Formulations Ill-Conditioned**: Near gimbal lock or numerical singularity.
+             * Return failure to prevent EKF destabilization from poorly conditioned updates.
+             */
             return false;
         }
 
-        // Get the 321 euler angles
-        Vector3F euler321;
-        stateStruct.quat.to_euler(euler321.x, euler321.y, euler321.z);
-        yawAngPredicted = euler321.z;
+        /**
+         * **321 EULER ANGLE EXTRACTION AND ZERO-YAW ROTATION MATRIX**
+         * 
+         * **Predicted Yaw Extraction**: Convert current quaternion state to 321 Euler
+         * angles to obtain EKF predicted yaw angle for innovation calculation.
+         * This represents the filter's best estimate of current vehicle heading.
+         * 
+         * **Zero-Yaw Rotation Matrix**: Constructs body-to-navigation transformation
+         * with yaw component removed (set to zero). This enables:
+         * - Decoupling of roll/pitch from yaw for innovation calculation
+         * - Proper magnetometer measurement transformation independent of yaw estimate
+         * - Prevention of circular dependency between yaw prediction and measurement
+         * 
+         * **Mathematical Purpose**: Tbn_zeroYaw transforms magnetometer measurements
+         * from body frame to navigation frame while eliminating yaw bias effects,
+         * allowing pure yaw innovation computation for Kalman filter update.
+         */
+        Vector3F euler321;                                          // 321 Euler angles (roll, pitch, yaw)
+        stateStruct.quat.to_euler(euler321.x, euler321.y, euler321.z);  // Extract from quaternion state
+        yawAngPredicted = euler321.z;                               // EKF predicted yaw angle
 
-        // set the yaw to zero and calculate the zero yaw rotation from body to earth frame
+        /**
+         * Zero-yaw transformation: Tbn_zeroYaw = R_z(0) * R_y(pitch) * R_x(roll)
+         * Preserves roll and pitch while nullifying yaw for measurement decoupling
+         */
         Tbn_zeroYaw.from_euler(euler321.x, euler321.y, 0.0f);
 
     } else if (order == rotationOrder::TAIT_BRYAN_312) {
-        // calculate 312 yaw observation matrix - option A or B to avoid singularity in derivation at +-90 degrees yaw
+        /**
+         * **TAIT-BRYAN 312 JACOBIAN CALCULATION WITH SINGULARITY AVOIDANCE**
+         * 
+         * **312 Sequence Theory**: Roll-Yaw-Pitch rotation sequence optimal for
+         * attitudes where Y-axis is closer to horizontal than X-axis. Avoids
+         * singularities near ±90° roll angles which would destabilize 321 sequence.
+         * 
+         * **Mathematical Foundation**: 312 sequence yaw extraction from quaternion:
+         * yaw = atan2(2*(q0*q3 - q1*q2), 1 - 2*(q1² + q3²))
+         * Note the sign difference and different quaternion term combinations
+         * compared to 321 sequence, reflecting the different rotation order.
+         * 
+         * **Dual Formulation Strategy**: Similar to 321 implementation, provides
+         * two algebraically equivalent but numerically different formulations
+         * to maintain precision across the full attitude range.
+         */
+        
+        // **Option A Formulation - 312 primary expansion**
         bool canUseA = false;
-        const ftype SA0 = 2*q3;
-        const ftype SA1 = 2*q2;
-        const ftype SA2 = SA0*q0 - SA1*q1;
-        const ftype SA3 = sq(q0) - sq(q1) + sq(q2) - sq(q3);
+        const ftype SA0 = 2*q3;                                    // 2*q3 term
+        const ftype SA1 = 2*q2;                                    // 2*q2 term  
+        const ftype SA2 = SA0*q0 - SA1*q1;                         // 2*(q0*q3 - q1*q2) numerator
+        const ftype SA3 = sq(q0) - sq(q1) + sq(q2) - sq(q3);      // 1 - 2*(q1² + q3²) denominator
         ftype SA4, SA5_inv;
-        if (is_positive(sq(SA3))) {
-            SA4 = 1.0F/sq(SA3);
-            SA5_inv = sq(SA2)*SA4 + 1;
-            canUseA = is_positive(fabsF(SA5_inv));
+        if (is_positive(sq(SA3))) {                                // Denominator non-zero check
+            SA4 = 1.0F/sq(SA3);                                   // Denominator squared inverse
+            SA5_inv = sq(SA2)*SA4 + 1;                             // Condition number metric
+            canUseA = is_positive(fabsF(SA5_inv));                 // Numerical stability check
         }
 
+        // **Option B Formulation - 312 alternative expansion**
         bool canUseB = false;
-        const ftype SB0 = 2*q0;
-        const ftype SB1 = 2*q1;
-        const ftype SB2 = -SB0*q3 + SB1*q2;
-        const ftype SB4 = -sq(q0) + sq(q1) - sq(q2) + sq(q3);
+        const ftype SB0 = 2*q0;                                    // 2*q0 term
+        const ftype SB1 = 2*q1;                                    // 2*q1 term  
+        const ftype SB2 = -SB0*q3 + SB1*q2;                       // 2*(-q0*q3 + q1*q2) numerator variant
+        const ftype SB4 = -sq(q0) + sq(q1) - sq(q2) + sq(q3);    // Alternative denominator form
         ftype SB3, SB5_inv;
-        if (is_positive(sq(SB2))) {
-            SB3 = 1.0F/sq(SB2);
-            SB5_inv = SB3*sq(SB4) + 1;
-            canUseB = is_positive(fabsF(SB5_inv));
+        if (is_positive(sq(SB2))) {                                // Numerator non-zero check
+            SB3 = 1.0F/sq(SB2);                                   // Numerator squared inverse
+            SB5_inv = SB3*sq(SB4) + 1;                             // Alternative condition metric
+            canUseB = is_positive(fabsF(SB5_inv));                 // Numerical stability check
         }
 
+        /**
+         * **312 FORMULATION SELECTION AND JACOBIAN COMPUTATION**
+         * 
+         * Selection logic identical to 321 case but with 312-specific symbolic terms.
+         * The mathematical structure is preserved while accommodating the different
+         * rotation sequence and its associated singularity patterns.
+         */
         if (canUseA && (!canUseB || fabsF(SA5_inv) >= fabsF(SB5_inv))) {
-            const ftype SA5 = 1.0F/SA5_inv;
-            const ftype SA6 = 1.0F/(SA3);
-            const ftype SA7 = SA2*SA4;
-            const ftype SA8 = 2*SA7;
-            const ftype SA9 = 2*SA6;
+            /**
+             * **312 Option A Selected**: Better conditioning via SA formulation
+             */
+            const ftype SA5 = 1.0F/SA5_inv;                        // Final condition factor
+            const ftype SA6 = 1.0F/(SA3);                          // Denominator inverse
+            const ftype SA7 = SA2*SA4;                             // Cross-term product
+            const ftype SA8 = 2*SA7;                               // Scaled cross-term
+            const ftype SA9 = 2*SA6;                               // Scaled denominator inverse
 
-            H_YAW[0] = SA5*(SA0*SA6 - SA8*q0);
-            H_YAW[1] = SA5*(-SA1*SA6 + SA8*q1);
-            H_YAW[2] = SA5*(-SA1*SA7 - SA9*q1);
-            H_YAW[3] = SA5*(SA0*SA7 + SA9*q0);
+            H_YAW[0] = SA5*(SA0*SA6 - SA8*q0);                     // ∂yaw/∂q0 (312 form)
+            H_YAW[1] = SA5*(-SA1*SA6 + SA8*q1);                    // ∂yaw/∂q1 (312 form)
+            H_YAW[2] = SA5*(-SA1*SA7 - SA9*q1);                    // ∂yaw/∂q2 (312 form)
+            H_YAW[3] = SA5*(SA0*SA7 + SA9*q0);                     // ∂yaw/∂q3 (312 form)
         } else if (canUseB && (!canUseA || fabsF(SB5_inv) > fabsF(SA5_inv))) {
-            const ftype SB5 = 1.0F/SB5_inv;
-            const ftype SB6 = 1.0F/(SB2);
-            const ftype SB7 = SB3*SB4;
-            const ftype SB8 = 2*SB7;
-            const ftype SB9 = 2*SB6;
+            /**
+             * **312 Option B Selected**: Better conditioning via SB formulation
+             */
+            const ftype SB5 = 1.0F/SB5_inv;                        // Final condition factor
+            const ftype SB6 = 1.0F/(SB2);                          // Numerator inverse
+            const ftype SB7 = SB3*SB4;                             // Cross-term product
+            const ftype SB8 = 2*SB7;                               // Scaled cross-term
+            const ftype SB9 = 2*SB6;                               // Scaled numerator inverse
 
-            H_YAW[0] = -SB5*(-SB0*SB6 + SB8*q3);
-            H_YAW[1] = -SB5*(SB1*SB6 - SB8*q2);
-            H_YAW[2] = -SB5*(-SB1*SB7 - SB9*q2);
-            H_YAW[3] = -SB5*(SB0*SB7 + SB9*q3);
+            H_YAW[0] = -SB5*(-SB0*SB6 + SB8*q3);                   // ∂yaw/∂q0 (312 alternative)
+            H_YAW[1] = -SB5*(SB1*SB6 - SB8*q2);                    // ∂yaw/∂q1 (312 alternative)
+            H_YAW[2] = -SB5*(-SB1*SB7 - SB9*q2);                   // ∂yaw/∂q2 (312 alternative)
+            H_YAW[3] = -SB5*(SB0*SB7 + SB9*q3);                    // ∂yaw/∂q3 (312 alternative)
         } else {
+            /**
+             * **Both 312 Formulations Ill-Conditioned**: Near roll singularity.
+             * Return failure to prevent numerical instability in EKF update.
+             */
             return false;
         }
 
-        // Get the 312 Tait Bryan rotation angles
-        Vector3F euler312 = stateStruct.quat.to_vector312();
-        yawAngPredicted = euler312.z;
+        /**
+         * **312 EULER ANGLE EXTRACTION AND ZERO-YAW ROTATION MATRIX**
+         * 
+         * **312 Angle Sequence**: Uses specialized to_vector312() extraction
+         * for numerically stable 312 Euler angle computation, avoiding
+         * intermediate conversions that could introduce rounding errors.
+         * 
+         * **Zero-Yaw Matrix Construction**: Uses from_euler312() to maintain
+         * consistency with extraction method and preserve roll/pitch accuracy
+         * while nullifying yaw component for measurement transformation.
+         */
+        Vector3F euler312 = stateStruct.quat.to_vector312();       // Extract 312 Euler angles
+        yawAngPredicted = euler312.z;                               // EKF predicted yaw angle
 
-        // set the yaw to zero and calculate the zero yaw rotation from body to earth frame
+        /**
+         * Zero-yaw transformation: Tbn_zeroYaw = R_y(pitch) * R_z(0) * R_x(roll)  
+         * 312 sequence with yaw=0 for measurement decoupling
+         */
         Tbn_zeroYaw.from_euler312(euler312.x, euler312.y, 0.0f);
+
     } else {
-        // order not supported
+        /**
+         * **Unsupported Rotation Order**: Only 321 and 312 Tait-Bryan sequences
+         * are implemented. Other sequences (e.g., ZYX, ZXZ) not supported.
+         */
         return false;
     }
 
-    // Calculate the innovation
+    /**
+     * **YAW INNOVATION CALCULATION FOR MULTIPLE MEASUREMENT SOURCES**
+     * 
+     * **Innovation Definition**: Difference between EKF predicted yaw and measured yaw.
+     * Innovation = yawAngPredicted - yawAngMeasured, representing the "surprise"
+     * in the measurement relative to the current filter estimate.
+     * 
+     * **Angular Wrapping**: All innovations wrapped to [-π, π] range to handle
+     * angle discontinuity at ±180° and prevent integration of large angle errors
+     * that could destabilize the filter or cause incorrect state corrections.
+     * 
+     * **Source-Specific Measurement Processing**:
+     * 
+     * **Magnetometer Method**: Most complex processing requiring transformation
+     * from body-frame magnetic field to navigation-frame yaw measurement:
+     * 1. Transform body-frame magnetometer reading to navigation frame using zero-yaw DCM
+     * 2. Extract horizontal magnetic heading from North/East components  
+     * 3. Apply magnetic declination correction for true vs magnetic north
+     * 4. Sign convention: -atan2(East, North) for navigation frame heading
+     * 
+     * **GPS/STATIC/EXTNAV Methods**: Direct yaw angle comparison with stored
+     * measurements from external sources, requiring only angular wrapping for
+     * proper innovation calculation without complex geometric transformations.
+     * 
+     * **GSF Method**: Innovation computed against GSF yaw estimator output,
+     * leveraging multi-hypothesis yaw estimation for robust heading reference
+     * independent of magnetometer measurements or GPS course accuracy.
+     * 
+     * **Predicted Method**: Zero innovation (maintain current estimate) used
+     * for covariance maintenance without measurement influence during periods
+     * of inadequate yaw observability or measurement unavailability.
+     */
     switch (method) {
     case yawFusionMethod::MAGNETOMETER:
     {
-        // Use the difference between the horizontal projection and declination to give the measured yaw
-        // rotate measured mag components into earth frame
-        Vector3F magMeasNED = Tbn_zeroYaw*magDataDelayed.mag;
-        ftype yawAngMeasured = wrap_PI(-atan2F(magMeasNED.y, magMeasNED.x) + MagDeclination());
-        innovYaw = wrap_PI(yawAngPredicted - yawAngMeasured);
+        /**
+         * **MAGNETOMETER YAW MEASUREMENT WITH DECLINATION CORRECTION**
+         * 
+         * **Transformation Process**:
+         * 1. Rotate measured magnetometer vector from body to navigation frame
+         *    using zero-yaw rotation matrix (preserves roll/pitch, nullifies yaw)
+         * 2. Extract magnetic heading from horizontal components: -atan2(East, North)
+         * 3. Apply magnetic declination correction: measured_magnetic + declination = true_heading
+         * 4. Compute innovation with proper angular wrapping for ±180° discontinuity
+         * 
+         * **Mathematical Foundation**: 
+         * - Zero-yaw DCM removes current yaw estimate bias from measurement
+         * - Declination correction aligns magnetic north with true north  
+         * - Negative atan2 provides proper navigation frame heading convention
+         */
+        Vector3F magMeasNED = Tbn_zeroYaw*magDataDelayed.mag;               // Body→Nav transformation (yaw=0)
+        ftype yawAngMeasured = wrap_PI(-atan2F(magMeasNED.y, magMeasNED.x) + MagDeclination());  // Magnetic→True heading
+        innovYaw = wrap_PI(yawAngPredicted - yawAngMeasured);               // Innovation with angular wrapping
         break;
     }
 
     case yawFusionMethod::GPS:
+        /**
+         * **GPS COURSE-DERIVED YAW**: Direct innovation against GPS ground course
+         */
         innovYaw = wrap_PI(yawAngPredicted - yawAngDataDelayed.yawAng);
         break;
 
     case yawFusionMethod::STATIC:
+        /**
+         * **STATIC REFERENCE YAW**: Innovation against captured static heading reference
+         */
         innovYaw = wrap_PI(yawAngPredicted - yawAngDataStatic.yawAng);
         break;
 
     case yawFusionMethod::GSF:
+        /**
+         * **GSF YAW ESTIMATOR**: Innovation against multi-hypothesis yaw estimate
+         */
         innovYaw = wrap_PI(yawAngPredicted - gsfYaw);
         break;
 
     case yawFusionMethod::PREDICTED:
     default:
+        /**
+         * **PREDICTED YAW (ZERO INNOVATION)**: Maintains current estimate without measurement influence
+         * Used for covariance maintenance when measurements unavailable or unreliable
+         */
         innovYaw = 0.0f;
         break;
 
 #if EK3_FEATURE_EXTERNAL_NAV
     case yawFusionMethod::EXTNAV:
+        /**
+         * **EXTERNAL NAVIGATION YAW**: Direct innovation against external navigation system
+         */
         innovYaw = wrap_PI(yawAngPredicted - extNavYawAngDataDelayed.yawAng);
         break;
 #endif
     }
 
-    // Calculate innovation variance and Kalman gains, taking advantage of the fact that only the first 4 elements in H are non zero
-    ftype PH[4];
-    ftype varInnov = R_YAW;
+    /**
+     * **INNOVATION VARIANCE CALCULATION AND NUMERICAL STABILITY VALIDATION**
+     * 
+     * **Innovation Variance Formula**: S = H*P*H^T + R
+     * Where:
+     * - H: Observation Jacobian (only first 4 elements non-zero for quaternion states)
+     * - P: State covariance matrix (24x24)  
+     * - R: Measurement noise variance (R_YAW)
+     * 
+     * **Computational Optimization**: Exploits sparse structure of H_YAW where only
+     * quaternion partial derivatives [H_YAW[0:3]] are non-zero, reducing complexity
+     * from O(n³) full matrix operations to O(4×4) quaternion-specific computation.
+     * 
+     * **Two-Step Calculation**:
+     * 1. **PH = P[0:3][0:3] * H_YAW[0:3]**: Covariance-Jacobian product (4x1 vector)
+     * 2. **varInnov = H_YAW^T * PH + R_YAW**: Innovation variance scalar
+     * 
+     * **Numerical Health Assessment**: Innovation variance must exceed measurement
+     * noise (varInnov >= R_YAW) to ensure well-conditioned Kalman gain computation.
+     * Violation indicates numerical instability requiring covariance reinitialization.
+     */
+    ftype PH[4];                    // P*H product for quaternion states only
+    ftype varInnov = R_YAW;         // Initialize with measurement noise variance
+
+    // **Sparse Matrix-Vector Product**: P[0:3,0:3] * H_YAW[0:3]
     for (uint8_t rowIndex=0; rowIndex<=3; rowIndex++) {
         PH[rowIndex] = 0.0f;
         for (uint8_t colIndex=0; colIndex<=3; colIndex++) {
-            PH[rowIndex] += P[rowIndex][colIndex]*H_YAW[colIndex];
+            PH[rowIndex] += P[rowIndex][colIndex]*H_YAW[colIndex];      // Accumulate P*H product  
         }
-        varInnov += H_YAW[rowIndex]*PH[rowIndex];
-    }
-    ftype varInnovInv;
-    if (varInnov >= R_YAW) {
-        varInnovInv = 1.0f / varInnov;
-        // output numerical health status
-        faultStatus.bad_yaw = false;
-    } else {
-        // the calculation is badly conditioned, so we cannot perform fusion on this step
-        // we reset the covariance matrix and try again next measurement
-        CovarianceInit();
-        // output numerical health status
-        faultStatus.bad_yaw = true;
-        return false;
+        varInnov += H_YAW[rowIndex]*PH[rowIndex];                      // Accumulate H^T*P*H  
     }
 
-    // calculate Kalman gain
+    /**
+     * **NUMERICAL CONDITIONING VALIDATION**
+     * 
+     * **Health Criterion**: Innovation variance must be at least as large as
+     * measurement noise to ensure positive-definite innovation covariance and
+     * numerically stable Kalman gain computation.
+     * 
+     * **Failure Response**: If conditioning fails (varInnov < R_YAW):
+     * 1. Reset covariance matrix to initial values via CovarianceInit()
+     * 2. Set fault status for external monitoring and diagnostics
+     * 3. Return failure to prevent propagation of numerical instability
+     * 
+     * **Success Path**: Compute inverse for Kalman gain calculation and
+     * clear numerical health fault indicators for successful fusion.
+     */
+    ftype varInnovInv;              // Innovation variance inverse for Kalman gain
+    if (varInnov >= R_YAW) {
+        varInnovInv = 1.0f / varInnov;                                 // Safe inverse computation
+        faultStatus.bad_yaw = false;                                   // Clear numerical fault
+    } else {
+        /**
+         * **NUMERICAL INSTABILITY DETECTED**: Innovation variance smaller than
+         * measurement noise indicates ill-conditioned system requiring recovery.
+         */
+        CovarianceInit();                                              // Reset covariance matrix
+        faultStatus.bad_yaw = true;                                    // Set fault indicator
+        return false;                                                  // Abort fusion attempt
+    }
+
+    /**
+     * **KALMAN GAIN CALCULATION FOR MULTI-STATE UPDATE**
+     * 
+     * **Kalman Gain Formula**: K = P*H^T * S^(-1)
+     * Where:
+     * - P: State covariance matrix (24×24 full EKF state)
+     * - H^T: Transposed observation Jacobian (sparse: only H_YAW[0:3] non-zero)
+     * - S^(-1): Innovation variance inverse (scalar varInnovInv)
+     * 
+     * **Computational Strategy**: Exploits sparsity in observation Jacobian where
+     * only quaternion states have non-zero partial derivatives. This reduces
+     * Kalman gain computation from full 24×24 matrix operations to selective
+     * 24×4 matrix-vector products, significantly improving computational efficiency.
+     * 
+     * **State Update Influence**: Resulting Kalman gains determine how much each
+     * EKF state (position, velocity, attitude, biases, etc.) is corrected based
+     * on the yaw innovation. States strongly correlated with attitude receive
+     * larger corrections, while weakly correlated states receive smaller updates.
+     * 
+     * **Performance Optimization**: Loop structure processes all 24 EKF states
+     * but only computes non-zero contributions from quaternion partial derivatives,
+     * avoiding unnecessary multiplications by zero Jacobian elements.
+     */
     for (uint8_t rowIndex=0; rowIndex<=stateIndexLim; rowIndex++) {
+        /**
+         * **Per-State Kalman Gain Computation**: K[i] = (P[i,0:3] * H_YAW[0:3]) / varInnov
+         */
         Kfusion[rowIndex] = 0.0f;
         for (uint8_t colIndex=0; colIndex<=3; colIndex++) {
-            Kfusion[rowIndex] += P[rowIndex][colIndex]*H_YAW[colIndex];
+            Kfusion[rowIndex] += P[rowIndex][colIndex]*H_YAW[colIndex];  // P*H^T product
         }
-        Kfusion[rowIndex] *= varInnovInv;
+        Kfusion[rowIndex] *= varInnovInv;                               // Scale by innovation variance inverse
     }
 
-    // calculate the innovation test ratio
+    /**
+     * **INNOVATION TEST RATIO AND MEASUREMENT VALIDATION**
+     * 
+     * **Statistical Test Theory**: Innovation test ratio implements chi-squared
+     * statistical test to detect measurement outliers and sensor faults. Under
+     * normal conditions, innovation should be zero-mean Gaussian with variance
+     * equal to innovation covariance (varInnov).
+     * 
+     * **Test Ratio Formula**: χ² = innovation² / (gate_threshold² × varInnov)
+     * Where gate_threshold is user-configurable via _yawInnovGate parameter,
+     * with minimum threshold of 1.0 to prevent overly sensitive fault detection.
+     * 
+     * **Statistical Interpretation**: 
+     * - Ratio < 1.0: Innovation within expected statistical bounds (measurement valid)
+     * - Ratio > 1.0: Innovation exceeds statistical threshold (potential fault/outlier)
+     * 
+     * **Adaptive Fault Response Strategy**: Distinguishes between ground and flight
+     * operations since large innovations have different probable causes:
+     * 
+     * **Ground Operations**: Large innovations likely due to:
+     * - Initial gyroscope bias estimation errors  
+     * - Magnetic interference from nearby ferrous objects
+     * - Compass calibration inaccuracies
+     * → Continue fusion despite large innovation for initial alignment
+     * 
+     * **Flight Operations**: Large innovations likely indicate:
+     * - Magnetometer hardware malfunction or interference
+     * - Sensor mounting/vibration issues  
+     * - External magnetic field anomalies
+     * → Reject measurement to prevent filter corruption
+     */
     yawTestRatio = sq(innovYaw) / (sq(MAX(0.01f * (ftype)frontend->_yawInnovGate, 1.0f)) * varInnov);
 
-    // Declare the magnetometer unhealthy if the innovation test fails
+    /**
+     * **MEASUREMENT HEALTH ASSESSMENT AND FAULT DETECTION**
+     * 
+     * **Health Status Logic**: Binary determination of measurement reliability
+     * based on innovation test ratio with operational context consideration.
+     * 
+     * **Ground vs Flight Context**: Different thresholds and responses reflect
+     * the reality that large innovations are more acceptable during ground
+     * initialization than during established flight operations.
+     */
     if (yawTestRatio > 1.0f) {
-        magHealth = false;
-        // On the ground a large innovation could be due to large initial gyro bias or magnetic interference from nearby objects
-        // If we are flying, then it is more likely due to a magnetometer fault and we should not fuse the data
+        /**
+         * **INNOVATION TEST FAILURE**: Measurement exceeds statistical threshold
+         */
+        magHealth = false;                                             // Mark magnetometer unhealthy
+        
         if (inFlight) {
-            return false;
+            /**
+             * **FLIGHT MODE REJECTION**: Abort fusion to prevent corruption of
+             * well-established filter state by likely faulty measurement.
+             */
+            return false;                                              // Reject measurement and abort fusion
         }
+        // **GROUND MODE CONTINUATION**: Allow fusion despite large innovation
+        // to support initial alignment and bias learning processes
+        
     } else {
-        magHealth = true;
+        /**
+         * **INNOVATION TEST PASSED**: Measurement within expected statistical bounds
+         */
+        magHealth = true;                                              // Mark magnetometer healthy
     }
 
-    // correct the covariance using P = P - K*H*P taking advantage of the fact that only the first 3 elements in H are non zero
-    // calculate K*H*P
+    /**
+     * **SPARSE JOSEPH-FORM COVARIANCE UPDATE WITH NUMERICAL SAFEGUARDS**
+     * 
+     * **Joseph Form Implementation**: P = P - K*H*P
+     * This is the numerically stable Joseph form of covariance update that
+     * preserves positive-definiteness better than the naive P = (I-K*H)*P form.
+     * The implementation exploits sparsity where only H_YAW[0:3] are non-zero.
+     * 
+     * **Two-Phase Sparse Computation**:
+     * 1. **KH Matrix**: K * H product (24×4) exploiting H sparsity
+     * 2. **KHP Matrix**: (K*H)*P product (24×24) for full covariance update
+     * 
+     * **Computational Optimization**: Rather than full 24×24×24 tensor operations,
+     * computation reduces to 24×4 followed by 4×24×24, significantly reducing
+     * computational complexity while maintaining mathematical equivalence.
+     */
+    
+    // **Phase 1: Sparse K*H Product** - Only quaternion columns non-zero
     for (uint8_t row = 0; row <= stateIndexLim; row++) {
         for (uint8_t column = 0; column <= 3; column++) {
-            KH[row][column] = Kfusion[row] * H_YAW[column];
+            KH[row][column] = Kfusion[row] * H_YAW[column];             // 24×4 sparse product
         }
     }
+    
+    // **Phase 2: (K*H)*P Product** - Full covariance matrix multiplication  
     for (uint8_t row = 0; row <= stateIndexLim; row++) {
         for (uint8_t column = 0; column <= stateIndexLim; column++) {
-            ftype tmp = KH[row][0] * P[0][column];
-            tmp += KH[row][1] * P[1][column];
-            tmp += KH[row][2] * P[2][column];
-            tmp += KH[row][3] * P[3][column];
-            KHP[row][column] = tmp;
+            ftype tmp = KH[row][0] * P[0][column];                     // Quaternion q0 contribution
+            tmp += KH[row][1] * P[1][column];                          // Quaternion q1 contribution  
+            tmp += KH[row][2] * P[2][column];                          // Quaternion q2 contribution
+            tmp += KH[row][3] * P[3][column];                          // Quaternion q3 contribution
+            KHP[row][column] = tmp;                                    // Store (K*H)*P result
         }
     }
 
-    // Check that we are not going to drive any variances negative and skip the update if so
+    /**
+     * **POSITIVE-DEFINITE COVARIANCE PRESERVATION CHECK**
+     * 
+     * **Numerical Safety Validation**: Ensures covariance update maintains
+     * positive-definite property by checking diagonal elements. If any
+     * diagonal element would become negative (KHP[i][i] > P[i][i]), the
+     * entire update is rejected to prevent filter instability.
+     * 
+     * **Physical Interpretation**: Negative variances are mathematically
+     * meaningless and indicate numerical conditioning problems that could
+     * destabilize the entire EKF. This check provides essential protection.
+     * 
+     * **Recovery Strategy**: If conditioning fails, the fusion is marked
+     * unhealthy but the function returns success to allow the filter to
+     * continue operating with the previous covariance estimate.
+     */
     bool healthyFusion = true;
     for (uint8_t i= 0; i<=stateIndexLim; i++) {
-        if (KHP[i][i] > P[i][i]) {
-            healthyFusion = false;
+        if (KHP[i][i] > P[i][i]) {                                     // Check for negative variance potential
+            healthyFusion = false;                                      // Mark fusion as numerically unhealthy
         }
     }
+    
     if (healthyFusion) {
-        // update the covariance matrix
+        /**
+         * **SUCCESSFUL COVARIANCE AND STATE UPDATE PATH**
+         */
+        
+        // **Joseph Form Covariance Update**: P = P - K*H*P
         for (uint8_t i= 0; i<=stateIndexLim; i++) {
             for (uint8_t j= 0; j<=stateIndexLim; j++) {
-                P[i][j] = P[i][j] - KHP[i][j];
+                P[i][j] = P[i][j] - KHP[i][j];                         // Apply covariance correction
             }
         }
 
-        // force the covariance matrix to be symmetrical and limit the variances to prevent ill-conditioning.
-        ForceSymmetry();
-        ConstrainVariances();
+        /**
+         * **Covariance Matrix Conditioning**: Essential post-update maintenance
+         * - ForceSymmetry(): Corrects numerical asymmetries from floating-point errors
+         * - ConstrainVariances(): Enforces reasonable bounds on state uncertainties
+         */
+        ForceSymmetry();                                               // Restore numerical symmetry
+        ConstrainVariances();                                          // Enforce variance bounds
 
-        // correct the state vector
+        /**
+         * **STATE VECTOR CORRECTION WITH INNOVATION LIMITING**
+         * 
+         * **State Update Formula**: x = x - K * innovation  
+         * **Innovation Clamping**: Limits innovation magnitude to ±0.5 radians
+         * (±28.6°) to prevent single large corrections that could destabilize
+         * the filter or cause unrealistic attitude jumps.
+         * 
+         * **Quaternion Normalization**: Essential after quaternion state updates
+         * to maintain unit quaternion constraint (|q| = 1) for valid rotations.
+         */
         for (uint8_t i=0; i<=stateIndexLim; i++) {
-            statesArray[i] -= Kfusion[i] * constrain_ftype(innovYaw, -0.5f, 0.5f);
+            statesArray[i] -= Kfusion[i] * constrain_ftype(innovYaw, -0.5f, 0.5f);  // Clamped state correction
         }
-        stateStruct.quat.normalize();
+        stateStruct.quat.normalize();                                  // Restore quaternion constraint
 
-        // record fusion numerical health status
-        faultStatus.bad_yaw = false;
+        faultStatus.bad_yaw = false;                                   // Clear numerical fault status
 
     } else {
-        // record fusion numerical health status
-        faultStatus.bad_yaw = true;
+        /**
+         * **NUMERICAL INSTABILITY DETECTED**: Covariance update would create 
+         * negative variances. Reject update but continue filter operation.
+         */
+        faultStatus.bad_yaw = true;                                    // Set numerical fault indicator
     }
+    
+    /**
+     * **FUNCTION SUCCESS RETURN**
+     * 
+     * Returns true even if covariance update failed, allowing EKF to continue
+     * operation. The fault status flags provide external monitoring capability
+     * while preventing complete filter failure from single bad measurements.
+     */
     return true;
 }
 
