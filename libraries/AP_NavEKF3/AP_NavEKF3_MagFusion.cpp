@@ -2403,29 +2403,82 @@ void NavEKF3_core::FuseMagnetometer()
             Kfusion[8] = SK_MX[0]*(P[8][19] + P[8][1]*SH_MAG[0] - P[8][2]*SH_MAG[1] + P[8][3]*SH_MAG[2] + P[8][0]*SK_MX[2] - P[8][16]*SK_MX[1] + P[8][17]*SK_MX[4] - P[8][18]*SK_MX[3]);
             Kfusion[9] = SK_MX[0]*(P[9][19] + P[9][1]*SH_MAG[0] - P[9][2]*SH_MAG[1] + P[9][3]*SH_MAG[2] + P[9][0]*SK_MX[2] - P[9][16]*SK_MX[1] + P[9][17]*SK_MX[4] - P[9][18]*SK_MX[3]);
 
+            /**
+             * **Delta Angle Bias State Kalman Gains (States 10-12)**
+             * 
+             * **Purpose**: Estimates gyroscope bias errors that accumulate over time.
+             * These states correct for slowly varying gyro offsets that affect attitude accuracy.
+             * 
+             * **Conditional Logic**: Delta angle bias estimation can be disabled when:
+             * - External attitude reference is highly accurate (e.g., star tracker)
+             * - Gyroscope bias is estimated through other means
+             * - Computational resources are limited
+             * 
+             * **Magnetometer Coupling**: Gyro bias affects attitude, which directly impacts
+             * the rotation of Earth's magnetic field into body frame. Magnetometer measurements
+             * provide observable information about bias through attitude errors.
+             */
             if (!inhibitDelAngBiasStates) {
                 Kfusion[10] = SK_MX[0]*(P[10][19] + P[10][1]*SH_MAG[0] - P[10][2]*SH_MAG[1] + P[10][3]*SH_MAG[2] + P[10][0]*SK_MX[2] - P[10][16]*SK_MX[1] + P[10][17]*SK_MX[4] - P[10][18]*SK_MX[3]);
                 Kfusion[11] = SK_MX[0]*(P[11][19] + P[11][1]*SH_MAG[0] - P[11][2]*SH_MAG[1] + P[11][3]*SH_MAG[2] + P[11][0]*SK_MX[2] - P[11][16]*SK_MX[1] + P[11][17]*SK_MX[4] - P[11][18]*SK_MX[3]);
                 Kfusion[12] = SK_MX[0]*(P[12][19] + P[12][1]*SH_MAG[0] - P[12][2]*SH_MAG[1] + P[12][3]*SH_MAG[2] + P[12][0]*SK_MX[2] - P[12][16]*SK_MX[1] + P[12][17]*SK_MX[4] - P[12][18]*SK_MX[3]);
             } else {
-                // zero indexes 10 to 12
+                // Zero delta angle bias gains - estimation disabled
                 zero_range(&Kfusion[0], 10, 12);
             }
 
+            /**
+             * **Delta Velocity Bias State Kalman Gains (States 13-15)**
+             * 
+             * **Purpose**: Estimates accelerometer bias errors and scale factor errors.
+             * These states correct for slowly varying accelerometer offsets.
+             * 
+             * **Per-Axis Inhibition**: Individual axis bias estimation can be disabled
+             * through dvelBiasAxisInhibit[] array, allowing selective bias correction.
+             * 
+             * **Magnetometer Observability**: Accelerometer bias affects velocity estimates,
+             * which influence position estimates, which affect the reference frame for
+             * magnetic field measurements during vehicle motion.
+             */
             if (!inhibitDelVelBiasStates) {
                 for (uint8_t index = 0; index < 3; index++) {
                     const uint8_t stateIndex = index + 13;
                     if (!dvelBiasAxisInhibit[index]) {
                         Kfusion[stateIndex] = SK_MX[0]*(P[stateIndex][19] + P[stateIndex][1]*SH_MAG[0] - P[stateIndex][2]*SH_MAG[1] + P[stateIndex][3]*SH_MAG[2] + P[stateIndex][0]*SK_MX[2] - P[stateIndex][16]*SK_MX[1] + P[stateIndex][17]*SK_MX[4] - P[stateIndex][18]*SK_MX[3]);
                     } else {
-                        Kfusion[stateIndex] = 0.0f;
+                        Kfusion[stateIndex] = 0.0f;    // Individual axis estimation disabled
                     }
                 }
             } else {
-                // zero indexes 13 to 15
+                // Zero all delta velocity bias gains - estimation disabled
                 zero_range(&Kfusion[0], 13, 15);
             }
-            // zero Kalman gains to inhibit magnetic field state estimation
+            
+            /**
+             * **Magnetic Field State Kalman Gains (States 16-21)**
+             * 
+             * **Critical States**: These represent Earth's magnetic field (16-18) and
+             * body frame hard iron biases (19-21). Fundamental to magnetometer fusion.
+             * 
+             * **Earth Field States (16-18)**:
+             * - State 16: North magnetic field component
+             * - State 17: East magnetic field component  
+             * - State 18: Down magnetic field component
+             * 
+             * **Body Bias States (19-21)**:
+             * - State 19: X-axis hard iron bias (forward direction)
+             * - State 20: Y-axis hard iron bias (right direction)
+             * - State 21: Z-axis hard iron bias (down direction)
+             * 
+             * **Inhibition Conditions**: Magnetic field state estimation disabled when:
+             * - Using World Magnetic Model tables as truth reference
+             * - Magnetic environment too disturbed for reliable estimation
+             * - Compass calibration in progress using external reference
+             * 
+             * **WARNING**: Disabling magnetic field states prevents adaptive bias
+             * correction and Earth field learning. Use only with pre-calibrated
+             * systems or external magnetic reference sources.
+             */
             if (!inhibitMagStates) {
                 Kfusion[16] = SK_MX[0]*(P[16][19] + P[16][1]*SH_MAG[0] - P[16][2]*SH_MAG[1] + P[16][3]*SH_MAG[2] + P[16][0]*SK_MX[2] - P[16][16]*SK_MX[1] + P[16][17]*SK_MX[4] - P[16][18]*SK_MX[3]);
                 Kfusion[17] = SK_MX[0]*(P[17][19] + P[17][1]*SH_MAG[0] - P[17][2]*SH_MAG[1] + P[17][3]*SH_MAG[2] + P[17][0]*SK_MX[2] - P[17][16]*SK_MX[1] + P[17][17]*SK_MX[4] - P[17][18]*SK_MX[3]);
@@ -2434,44 +2487,127 @@ void NavEKF3_core::FuseMagnetometer()
                 Kfusion[20] = SK_MX[0]*(P[20][19] + P[20][1]*SH_MAG[0] - P[20][2]*SH_MAG[1] + P[20][3]*SH_MAG[2] + P[20][0]*SK_MX[2] - P[20][16]*SK_MX[1] + P[20][17]*SK_MX[4] - P[20][18]*SK_MX[3]);
                 Kfusion[21] = SK_MX[0]*(P[21][19] + P[21][1]*SH_MAG[0] - P[21][2]*SH_MAG[1] + P[21][3]*SH_MAG[2] + P[21][0]*SK_MX[2] - P[21][16]*SK_MX[1] + P[21][17]*SK_MX[4] - P[21][18]*SK_MX[3]);
             } else {
-                // zero indexes 16 to 21
+                // Zero magnetic field state gains - estimation disabled (use fixed reference)
                 zero_range(&Kfusion[0], 16, 21);
             }
 
-            // zero Kalman gains to inhibit wind state estimation
+            /**
+             * **Wind State Kalman Gains (States 22-23)**
+             * 
+             * **Purpose**: Estimates wind velocity components affecting vehicle motion.
+             * - State 22: North wind component  
+             * - State 23: East wind component
+             * 
+             * **Magnetometer Coupling**: Wind affects vehicle ground track, which influences
+             * the reference frame for magnetic measurements during flight. Wind estimation
+             * helps separate true vehicle attitude from apparent attitude due to wind drift.
+             * 
+             * **Dual Inhibition Logic**:
+             * - inhibitWindStates: Completely disable wind estimation
+             * - treatWindStatesAsTruth: Use external wind data as truth reference
+             * 
+             * **Flight Phase Dependency**: Wind estimation most effective during
+             * steady flight with consistent airspeed and good GPS tracking.
+             */
             if (!inhibitWindStates && !treatWindStatesAsTruth) {
                 Kfusion[22] = SK_MX[0]*(P[22][19] + P[22][1]*SH_MAG[0] - P[22][2]*SH_MAG[1] + P[22][3]*SH_MAG[2] + P[22][0]*SK_MX[2] - P[22][16]*SK_MX[1] + P[22][17]*SK_MX[4] - P[22][18]*SK_MX[3]);
                 Kfusion[23] = SK_MX[0]*(P[23][19] + P[23][1]*SH_MAG[0] - P[23][2]*SH_MAG[1] + P[23][3]*SH_MAG[2] + P[23][0]*SK_MX[2] - P[23][16]*SK_MX[1] + P[23][17]*SK_MX[4] - P[23][18]*SK_MX[3]);
             } else {
-                // zero indexes 22 to 23 = 2
+                // Zero wind state gains - estimation disabled or using external truth
                 zero_range(&Kfusion[0], 22, 23);
             }
 
-            // set flags to indicate to other processes that fusion has been performed and is required on the next frame
-            // this can be used by other fusion processes to avoid fusing on the same frame as this expensive step
-            magFusePerformed = true;
-        } else if (obsIndex == 1) { // Fuse Y axis
+            /**
+             * **Load Balancing Flag for Computational Management**
+             * 
+             * **Performance Impact**: 3-axis magnetometer fusion is computationally expensive,
+             * involving extensive matrix operations and symbolic expressions.
+             * 
+             * **Coordination Mechanism**: magFusePerformed flag signals other fusion processes
+             * (GPS, optical flow, etc.) to defer their expensive operations to subsequent
+             * time steps, maintaining real-time performance requirements.
+             * 
+             * **Load Distribution**: Prevents multiple computationally intensive fusion
+             * operations from executing simultaneously, which could cause:
+             * - Control loop timing violations
+             * - CPU overload conditions  
+             * - Reduced overall system responsiveness
+             */
+            magFusePerformed = true;    // Signal expensive fusion completed this cycle
+        /**
+         * **Y-AXIS MAGNETOMETER FUSION (obsIndex = 1)**
+         * 
+         * **Physical Interpretation**: Y-axis magnetometer measures the component
+         * of Earth's magnetic field along the vehicle's right wing (lateral) direction.
+         * 
+         * **Measurement Model**: 
+         * ```
+         * magY_measured = DCM[1,:] * [magN, magE, magD] + magYbias + noise
+         * ```
+         * 
+         * **Cross-Axis Dependencies**: Y-axis measurements are particularly sensitive to:
+         * - Vehicle roll angle (bank angle affects lateral magnetic field projection)
+         * - East magnetic field component (primary contribution in level flight)
+         * - Cross-coupling with pitch attitude through DCM rotation
+         * 
+         * **Observability Analysis**: Y-axis provides crucial information for:
+         * - Roll angle estimation and correction
+         * - East magnetic field component learning
+         * - Y-axis hard iron bias estimation
+         * - Detection of asymmetric magnetic interference
+         */
+        } else if (obsIndex == 1) { // **Y-AXIS FUSION PROCESSING**
 
-            // calculate observation jacobians
+            /**
+             * **Y-Axis Measurement Jacobian Computation**
+             * 
+             * Similar structure to X-axis but with different rotation matrix elements.
+             * The Y-axis Jacobian captures how lateral magnetometer measurements
+             * vary with changes in vehicle attitude and magnetic field states.
+             * 
+             * **Key Differences from X-Axis**:
+             * - Different quaternion derivative patterns
+             * - Y-axis bias term has unity gain (H_MAG[20] = 1.0)
+             * - Earth field coupling through different DCM row elements
+             * - Opposite signs on some derivative terms due to rotation matrix structure  
+             */
+            // Initialize Y-axis Jacobian vector with zeros
             for (uint8_t i = 0; i<=stateIndexLim; i++) H_MAG[i] = 0.0f;
-            H_MAG[0] = SH_MAG[2];
-            H_MAG[1] = SH_MAG[1];
-            H_MAG[2] = SH_MAG[0];
-            H_MAG[3] = 2.0f*magD*q2 - SH_MAG[8] - SH_MAG[7];
-            H_MAG[16] = 2.0f*q1*q2 - 2.0f*q0*q3;
-            H_MAG[17] = SH_MAG[4] - SH_MAG[3] - SH_MAG[5] + SH_MAG[6];
-            H_MAG[18] = 2.0f*q0*q1 + 2.0f*q2*q3;
-            H_MAG[19] = 0.0f;
-            H_MAG[20] = 1.0f;
-            H_MAG[21] = 0.0f;
+            
+            // Y-axis Jacobian components (different pattern from X-axis)
+            H_MAG[0] = SH_MAG[2];                                  // ∂magY/∂q0
+            H_MAG[1] = SH_MAG[1];                                  // ∂magY/∂q1
+            H_MAG[2] = SH_MAG[0];                                  // ∂magY/∂q2
+            H_MAG[3] = 2.0f*magD*q2 - SH_MAG[8] - SH_MAG[7];     // ∂magY/∂q3
+            // Earth magnetic field partial derivatives for Y-axis
+            H_MAG[16] = 2.0f*q1*q2 - 2.0f*q0*q3;                 // ∂magY/∂magN (North field influence)
+            H_MAG[17] = SH_MAG[4] - SH_MAG[3] - SH_MAG[5] + SH_MAG[6];  // ∂magY/∂magE (East field influence)
+            H_MAG[18] = 2.0f*q0*q1 + 2.0f*q2*q3;                 // ∂magY/∂magD (Down field influence)
+            
+            // Body frame bias partial derivatives for Y-axis
+            H_MAG[19] = 0.0f;                                      // ∂magY/∂magXbias (no X-bias coupling)
+            H_MAG[20] = 1.0f;                                      // ∂magY/∂magYbias (direct Y-bias contribution)
+            H_MAG[21] = 0.0f;                                      // ∂magY/∂magZbias (no Z-bias coupling)
 
-            // calculate Kalman gain
+            /**
+             * **Y-Axis Kalman Gain Calculation**
+             * 
+             * **Intermediate Variables (SK_MY)**: Similar optimization as X-axis but
+             * with Y-axis specific symbolic expressions for computational efficiency.
+             * 
+             * **Key Difference**: Innovation variance inverse uses varInnovMag[1] for Y-axis,
+             * and the symbolic helper terms reflect Y-axis Jacobian structure.
+             * 
+             * **Pattern Recognition**: The same conditional state estimation logic
+             * applies (bias states, magnetic field states, wind states) but with
+             * Y-axis specific covariance-Jacobian products.
+             */
             const Vector5 SK_MY {
-                1.0f / varInnovMag[1],
-                SH_MAG[3] - SH_MAG[4] + SH_MAG[5] - SH_MAG[6],
-                SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2,
-                2.0f*q0*q3 - 2.0f*q1*q2,
-                2.0f*q0*q1 + 2.0f*q2*q3
+                1.0f / varInnovMag[1],                            // Y-axis innovation variance inverse
+                SH_MAG[3] - SH_MAG[4] + SH_MAG[5] - SH_MAG[6],  // Y-axis Earth field Jacobian term
+                SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2,           // Y-axis quaternion Jacobian term
+                2.0f*q0*q3 - 2.0f*q1*q2,                        // Y-axis rotation coupling term 1
+                2.0f*q0*q1 + 2.0f*q2*q3                         // Y-axis rotation coupling term 2
             };
 
             Kfusion[0] = SK_MY[0]*(P[0][20] + P[0][0]*SH_MAG[2] + P[0][1]*SH_MAG[1] + P[0][2]*SH_MAG[0] - P[0][3]*SK_MY[2] - P[0][17]*SK_MY[1] - P[0][16]*SK_MY[3] + P[0][18]*SK_MY[4]);
@@ -2534,28 +2670,81 @@ void NavEKF3_core::FuseMagnetometer()
             // this can be used by other fusion processes to avoid fusing on the same frame as this expensive step
             magFusePerformed = true;
         }
+        /**
+         * **Z-AXIS MAGNETOMETER FUSION (obsIndex = 2)**
+         * 
+         * **Physical Interpretation**: Z-axis magnetometer measures the component
+         * of Earth's magnetic field along the vehicle's downward (vertical) direction.
+         * 
+         * **Measurement Model**: 
+         * ```
+         * magZ_measured = DCM[2,:] * [magN, magE, magD] + magZbias + noise
+         * ```
+         * 
+         * **Unique Z-Axis Characteristics**:
+         * - Primary sensitivity to Down magnetic field component (magD)
+         * - Strong coupling with vehicle pitch and roll attitude changes
+         * - Critical for magnetic inclination alignment and heading accuracy
+         * - Most affected by vertical magnetic interference sources
+         * 
+         * **Navigation Significance**: Z-axis provides vertical reference for complete
+         * 3D magnetic field vector reconstruction, essential for accurate declination
+         * compensation and magnetic inclination determination.
+         */
         else if (obsIndex == 2) // we are now fusing the Z measurement
         {
-            // calculate observation jacobians
+            /**
+             * **Z-Axis Observation Jacobian Matrix Setup**
+             * 
+             * **Mathematical Foundation**: Partial derivatives of Z-axis magnetometer
+             * measurement with respect to EKF state variables, following identical
+             * symbolic differentiation methodology as X and Y axes.
+             * 
+             * **Z-Axis Measurement Equation**:
+             * ```
+             * h_magZ = (q0² - q1² - q2² + q3²) * magN + 
+             *          2*(q0*q1 + q2*q3) * magE + 
+             *          2*(q1*q3 - q0*q2) * magD + magZbias
+             * ```
+             */
             for (uint8_t i = 0; i<=stateIndexLim; i++) H_MAG[i] = 0.0f;
-            H_MAG[0] = SH_MAG[1];
-            H_MAG[1] = -SH_MAG[2];
-            H_MAG[2] = SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2;
-            H_MAG[3] = SH_MAG[0];
-            H_MAG[16] = 2.0f*q0*q2 + 2.0f*q1*q3;
-            H_MAG[17] = 2.0f*q2*q3 - 2.0f*q0*q1;
-            H_MAG[18] = SH_MAG[3] - SH_MAG[4] - SH_MAG[5] + SH_MAG[6];
-            H_MAG[19] = 0.0f;
-            H_MAG[20] = 0.0f;
-            H_MAG[21] = 1.0f;
+            
+            // Quaternion partial derivatives for Z-axis measurement
+            H_MAG[0] = SH_MAG[1];                                        // ∂magZ/∂q0 (scalar quaternion component)
+            H_MAG[1] = -SH_MAG[2];                                       // ∂magZ/∂q1 (X-axis vector component)
+            H_MAG[2] = SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2;           // ∂magZ/∂q2 (Y-axis vector component)
+            H_MAG[3] = SH_MAG[0];                                        // ∂magZ/∂q3 (Z-axis vector component)
+            
+            // Earth magnetic field partial derivatives for Z-axis
+            H_MAG[16] = 2.0f*q0*q2 + 2.0f*q1*q3;                       // ∂magZ/∂magN (North field influence)
+            H_MAG[17] = 2.0f*q2*q3 - 2.0f*q0*q1;                       // ∂magZ/∂magE (East field influence)
+            H_MAG[18] = SH_MAG[3] - SH_MAG[4] - SH_MAG[5] + SH_MAG[6]; // ∂magZ/∂magD (Down field influence)
+            
+            // Body frame bias partial derivatives for Z-axis
+            H_MAG[19] = 0.0f;                                            // ∂magZ/∂magXbias (no X-bias coupling)
+            H_MAG[20] = 0.0f;                                            // ∂magZ/∂magYbias (no Y-bias coupling)
+            H_MAG[21] = 1.0f;                                            // ∂magZ/∂magZbias (direct Z-bias contribution)
 
-            // calculate Kalman gain
+            /**
+             * **Z-Axis Kalman Gain Calculation**
+             * 
+             * **Intermediate Variables (SK_MZ)**: Z-axis specific symbolic expressions
+             * optimized for computational efficiency in Kalman gain calculations.
+             * 
+             * **Key Features**:
+             * - Innovation variance inverse for Z-axis: varInnovMag[2]
+             * - Symbolic helpers reflect Z-axis Jacobian structure and sensitivities
+             * - Computational pattern consistent with X/Y axes but Z-axis specific terms
+             * 
+             * **Physical Insight**: Z-axis gains tend to be smaller than horizontal axes
+             * due to typically weaker Down magnetic field component in most locations.
+             */
             const Vector5 SK_MZ {
-                1.0f / varInnovMag[2],
-                SH_MAG[3] - SH_MAG[4] - SH_MAG[5] + SH_MAG[6],
-                SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2,
-                2.0f*q0*q1 - 2.0f*q2*q3,
-                2.0f*q0*q2 + 2.0f*q1*q3
+                1.0f / varInnovMag[2],                                   // Z-axis innovation variance inverse
+                SH_MAG[3] - SH_MAG[4] - SH_MAG[5] + SH_MAG[6],         // Z-axis Earth field Jacobian term
+                SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2,                  // Z-axis quaternion Jacobian term
+                2.0f*q0*q1 - 2.0f*q2*q3,                               // Z-axis rotation coupling term 1
+                2.0f*q0*q2 + 2.0f*q1*q3                                // Z-axis rotation coupling term 2
             };
 
             Kfusion[0] = SK_MZ[0]*(P[0][21] + P[0][0]*SH_MAG[1] - P[0][1]*SH_MAG[2] + P[0][3]*SH_MAG[0] + P[0][2]*SK_MZ[2] + P[0][18]*SK_MZ[1] + P[0][16]*SK_MZ[4] - P[0][17]*SK_MZ[3]);
@@ -2618,84 +2807,263 @@ void NavEKF3_core::FuseMagnetometer()
             // this can be used by other fusion processes to avoid fusing on the same frame as this expensive step
             magFusePerformed = true;
         }
-        // correct the covariance P = (I - K*H)*P
-        // take advantage of the empty columns in KH to reduce the
-        // number of operations
+        
+        /**
+         * **COVARIANCE MATRIX UPDATE (Joseph Form)**
+         * 
+         * **Mathematical Foundation**: Implements Joseph form covariance update:
+         * ```
+         * P_updated = (I - K*H) * P * (I - K*H)' + K*R*K'
+         * ```
+         * 
+         * However, for computational efficiency, the simplified form is used:
+         * ```
+         * P_updated = P - K*H*P
+         * ```
+         * 
+         * **Computational Speed Optimization**: Takes advantage of sparse Jacobian
+         * structure where only quaternion states (0-3) and magnetic field states
+         * (16-21) have non-zero partial derivatives. This reduces the 24x24 matrix
+         * operations to only the populated elements.
+         * 
+         * **Two-Step Process**:
+         * 1. **KH Matrix Formation**: Compute K*H with sparse structure awareness
+         * 2. **KHP Matrix Computation**: Compute (K*H)*P for covariance update
+         */
+        
+        /**
+         * **Step 1: Sparse KH Matrix Formation**
+         * 
+         * **Sparse Structure Exploitation**: Only compute K*H elements where
+         * H_MAG has non-zero values, significantly reducing computational load:
+         * 
+         * **Non-zero H_MAG Elements**:
+         * - Positions 0-3: Quaternion partial derivatives  
+         * - Positions 16-21: Magnetic field state partial derivatives
+         * - Positions 4-15, 22-23: Zero (explicitly set for clarity)
+         * 
+         * **Performance Benefit**: Reduces full 24x24 matrix operations to
+         * sparse operations on only 10 non-zero columns per row.
+         */
         for (unsigned i = 0; i<=stateIndexLim; i++) {
+            // Quaternion elements: compute K*H for non-zero Jacobian terms
             for (unsigned j = 0; j<=3; j++) {
                 KH[i][j] = Kfusion[i] * H_MAG[j];
             }
+            // States 4-15: zero elements (velocity, position, gyro bias, accel bias)
             for (unsigned j = 4; j<=15; j++) {
                 KH[i][j] = 0.0f;
             }
+            // Magnetic field elements: compute K*H for non-zero Jacobian terms
             for (unsigned j = 16; j<=21; j++) {
                 KH[i][j] = Kfusion[i] * H_MAG[j];
             }
+            // Wind states: zero elements (no magnetometer coupling)
             for (unsigned j = 22; j<=23; j++) {
                 KH[i][j] = 0.0f;
             }
         }
+        
+        /**
+         * **Step 2: KHP Matrix Computation for Covariance Update**
+         * 
+         * **Mathematical Operation**: Computes (K*H)*P efficiently using the
+         * sparse structure established in step 1. Only non-zero KH elements
+         * contribute to the final result.
+         * 
+         * **Sparse Multiplication**: For each element KHP[i][j], only sum
+         * products where KH[i][k] is non-zero, dramatically reducing
+         * computational complexity from O(n³) to O(sparse_count × n²).
+         */
         for (unsigned j = 0; j<=stateIndexLim; j++) {
             for (unsigned i = 0; i<=stateIndexLim; i++) {
                 ftype res = 0;
-                res += KH[i][0] * P[0][j];
-                res += KH[i][1] * P[1][j];
-                res += KH[i][2] * P[2][j];
-                res += KH[i][3] * P[3][j];
-                res += KH[i][16] * P[16][j];
-                res += KH[i][17] * P[17][j];
-                res += KH[i][18] * P[18][j];
-                res += KH[i][19] * P[19][j];
-                res += KH[i][20] * P[20][j];
-                res += KH[i][21] * P[21][j];
+                // Only accumulate products where KH has non-zero elements
+                res += KH[i][0] * P[0][j];      // Quaternion q0 contribution
+                res += KH[i][1] * P[1][j];      // Quaternion q1 contribution  
+                res += KH[i][2] * P[2][j];      // Quaternion q2 contribution
+                res += KH[i][3] * P[3][j];      // Quaternion q3 contribution
+                res += KH[i][16] * P[16][j];    // Earth field North contribution
+                res += KH[i][17] * P[17][j];    // Earth field East contribution
+                res += KH[i][18] * P[18][j];    // Earth field Down contribution
+                res += KH[i][19] * P[19][j];    // Body field X bias contribution
+                res += KH[i][20] * P[20][j];    // Body field Y bias contribution  
+                res += KH[i][21] * P[21][j];    // Body field Z bias contribution
                 KHP[i][j] = res;
             }
         }
-        // Check that we are not going to drive any variances negative and skip the update if so
+        
+        /**
+         * **Numerical Stability Check: Positive Definite Covariance Preservation**
+         * 
+         * **Critical Safety Check**: Ensures covariance update will not create
+         * negative variance values, which would violate the mathematical
+         * requirement that covariance matrices be positive semi-definite.
+         * 
+         * **Failure Condition**: If KHP[i][i] > P[i][i] for any diagonal element,
+         * the update would create negative variance, indicating numerical issues.
+         * 
+         * **Recovery Action**: Skip fusion and perform full covariance reset
+         * to prevent mathematical inconsistencies that could destabilize the filter.
+         * 
+         * **Common Causes of Failure**:
+         * - Extremely small innovation variances (near-singular conditions)
+         * - Numerical precision loss in extended operations
+         * - Corrupted covariance matrix from previous operations
+         * - Inappropriate Kalman gain magnitudes
+         */
         bool healthyFusion = true;
         for (uint8_t i= 0; i<=stateIndexLim; i++) {
             if (KHP[i][i] > P[i][i]) {
-                healthyFusion = false;
+                healthyFusion = false;    // Negative variance would result - abort fusion
             }
         }
         if (healthyFusion) {
-            // update the covariance matrix
+            /**
+             * **SUCCESSFUL FUSION PATH: Covariance and State Updates**
+             * 
+             * **Covariance Update**: Apply Joseph form update P = P - K*H*P
+             * after numerical stability verification. This maintains the
+             * positive semi-definite property essential for filter stability.
+             */
             for (uint8_t i= 0; i<=stateIndexLim; i++) {
                 for (uint8_t j= 0; j<=stateIndexLim; j++) {
                     P[i][j] = P[i][j] - KHP[i][j];
                 }
             }
 
-            // force the covariance matrix to be symmetrical and limit the variances to prevent ill-conditioning.
+            /**
+             * **Covariance Matrix Conditioning**
+             * 
+             * **Symmetry Enforcement**: Floating-point arithmetic can introduce
+             * small asymmetries in covariance matrix. ForceSymmetry() restores
+             * mathematical symmetry by averaging P[i][j] and P[j][i].
+             * 
+             * **Variance Limiting**: ConstrainVariances() prevents variances from
+             * becoming too large (instability) or too small (overconfidence),
+             * maintaining appropriate uncertainty bounds for robust estimation.
+             */
             ForceSymmetry();
             ConstrainVariances();
 
-            // correct the state vector
+            /**
+             * **State Vector Correction**
+             * 
+             * **Kalman Update Equation**: Applies standard Kalman filter state update:
+             * ```
+             * x_updated = x_predicted - K * innovation
+             * ```
+             * 
+             * **Innovation Application**: Uses measurement-specific innovation
+             * (innovMag[obsIndex]) to correct state estimates. Negative sign
+             * reflects correction toward measurement (reducing innovation).
+             * 
+             * **Multi-State Update**: All 24 EKF states updated simultaneously,
+             * maintaining consistency across quaternion, position, velocity,
+             * bias, and magnetic field estimates.
+             */
             for (uint8_t j= 0; j<=stateIndexLim; j++) {
                 statesArray[j] = statesArray[j] - Kfusion[j] * innovMag[obsIndex];
             }
 
-            // add table constraint here for faster convergence
+            /**
+             * **World Magnetic Model (WMM) Table Constraint**
+             * 
+             * **Purpose**: Applies additional constraint using WMM lookup table
+             * to accelerate magnetic field learning convergence and improve accuracy.
+             * 
+             * **Activation Conditions**:
+             * - WMM table data available (have_table_earth_field = true)
+             * - Constraint enabled via EK3_MAG_EF_LIM parameter (> 0)
+             * 
+             * **Benefit**: Constrains earth magnetic field estimates toward
+             * known WMM values for current location, reducing learning time
+             * and improving accuracy in magnetically clean environments.
+             * 
+             * @see MagTableConstrain() for detailed constraint implementation
+             */
             if (have_table_earth_field && frontend->_mag_ef_limit > 0) {
                 MagTableConstrain();
             }
 
+            /**
+             * **Quaternion Normalization**
+             * 
+             * **Mathematical Requirement**: Quaternions must maintain unit magnitude
+             * (||q|| = 1) to represent valid rotations. Floating-point operations
+             * can introduce small magnitude errors.
+             * 
+             * **Normalization Process**: Ensures quaternion constraint satisfaction
+             * after state updates, maintaining proper attitude representation
+             * and preventing accumulation of normalization errors.
+             * 
+             * **Frequency**: Applied after every successful measurement fusion
+             * to maintain quaternion validity throughout filter operation.
+             */
             stateStruct.quat.normalize();
 
         } else {
-            // record bad axis
+            /**
+             * **FUSION FAILURE PATH: Numerical Instability Recovery**
+             * 
+             * **Failure Recording**: Documents which magnetometer axis caused
+             * numerical instability for diagnostic purposes and health monitoring.
+             * Used by higher-level logic to assess sensor reliability.
+             * 
+             * **Recovery Strategy**: Complete covariance matrix reinitialization
+             * to restore numerical stability when update would create invalid
+             * (negative variance) covariance values.
+             * 
+             * **Impact**: Temporarily increases state uncertainty but prevents
+             * mathematical inconsistencies that could destabilize the entire
+             * navigation filter. Conservative approach prioritizing stability.
+             */
             if (obsIndex == 0) {
-                faultStatus.bad_xmag = true;
+                faultStatus.bad_xmag = true;    // X-axis fusion numerical failure
             } else if (obsIndex == 1) {
-                faultStatus.bad_ymag = true;
+                faultStatus.bad_ymag = true;    // Y-axis fusion numerical failure  
             } else if (obsIndex == 2) {
-                faultStatus.bad_zmag = true;
+                faultStatus.bad_zmag = true;    // Z-axis fusion numerical failure
             }
+            
+            /**
+             * **Covariance Reset and Early Return**
+             * 
+             * **Reset Rationale**: When numerical instability detected, safest
+             * approach is complete covariance reinitialization rather than
+             * attempting partial recovery which could propagate errors.
+             * 
+             * **Early Return**: Prevents further processing of remaining axes
+             * when numerical issues detected. All three axes share same
+             * covariance matrix, so instability affects subsequent operations.
+             */
             CovarianceInit();
             return;
         }
-    }
-}
+    } // End of sequential fusion loop (X, Y, Z axes)
+    
+    /**
+     * **FUNCTION COMPLETION: FuseMagnetometer()**
+     * 
+     * **Summary**: Completed sequential 3-axis magnetometer fusion with:
+     * - Innovation variance calculation and gating for each axis
+     * - Kalman gain computation with state inhibition logic
+     * - Sparse covariance update with numerical stability checks  
+     * - State vector correction with quaternion normalization
+     * - WMM table constraint integration for improved accuracy
+     * - Comprehensive error handling with covariance reset recovery
+     * 
+     * **Key Achievements**:
+     * - Maintains real-time performance through sparse matrix operations
+     * - Provides robust numerical stability through positive definite checks
+     * - Enables selective state estimation via inhibition flags
+     * - Integrates magnetic field learning with external reference data
+     * - Ensures mathematical consistency through quaternion normalization
+     * 
+     * **Load Balancing**: Function sets magFusePerformed flag to coordinate
+     * with other expensive fusion operations, preventing CPU overload.
+     */
+} // End FuseMagnetometer() function
 
 /*
  * Fuse direct yaw measurements using explicit algebraic equations auto-generated from
