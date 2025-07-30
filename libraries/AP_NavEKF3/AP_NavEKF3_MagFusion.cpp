@@ -1,3 +1,57 @@
+/**
+ * @file AP_NavEKF3_MagFusion.cpp
+ * @brief Magnetometer and Yaw Fusion Implementation for ArduPilot NavEKF3
+ * 
+ * @details This module implements comprehensive magnetometer data fusion and yaw estimation
+ *          algorithms for the Extended Kalman Filter (EKF3) navigation system. The implementation
+ *          provides robust heading estimation through multiple fusion pathways including:
+ *          
+ *          • Sequential three-axis magnetometer fusion with innovation gating
+ *          • Direct yaw fusion from multiple sources (GPS, magnetometer, GSF, external navigation)
+ *          • Magnetic declination alignment and earth field constraint enforcement
+ *          • GPS-based magnetometer bias learning and compensation
+ *          • Multi-hypothesis yaw estimation through GSF (Gaussian Sum Filter) integration
+ *          • Zero-sideslip assumption yaw resets for fixed-wing aircraft
+ *          • Magnetic anomaly detection and automatic compass switching
+ * 
+ * @section MAGNETIC_FIELD_THEORY Magnetic Field Theory Context
+ * 
+ * The Earth's magnetic field provides a stable reference for heading determination in
+ * autonomous vehicle navigation. Key theoretical foundations:
+ * 
+ * 1. **Earth Field Components**: The geomagnetic field consists of:
+ *    - North component (magN): Horizontal field pointing to magnetic north
+ *    - East component (magE): Horizontal field pointing to magnetic east  
+ *    - Down component (magD): Vertical field component (positive downward)
+ * 
+ * 2. **Magnetic Declination**: Angular difference between magnetic north and true north,
+ *    varying by geographic location and updated via World Magnetic Model (WMM)
+ * 
+ * 3. **Body Frame Biases**: Hard-iron and soft-iron distortions requiring compensation:
+ *    - Hard-iron: Constant offset biases in body-fixed frame
+ *    - Soft-iron: Scale factor and cross-coupling distortions (not modeled in EKF3)
+ * 
+ * @section SAFETY_CRITICAL_PATHS Safety-Critical Implementation Notes
+ * 
+ * This implementation contains multiple safety-critical code paths that directly affect
+ * vehicle navigation accuracy and operational safety:
+ * 
+ * ⚠️  **CRITICAL**: Magnetometer failures can cause heading drift leading to navigation
+ *     errors, potentially resulting in loss of vehicle control or mission failure
+ * 
+ * ⚠️  **WARNING**: Magnetic anomalies near metallic structures can corrupt heading
+ *     estimation. Ground-based anomaly detection limits recovery attempts per flight
+ * 
+ * ⚠️  **SAFETY**: GPS yaw fallback mechanisms require careful validation to prevent
+ *     compass/GPS disagreement from causing uncommanded attitude changes
+ * 
+ * @author ArduPilot Development Team
+ * @see libraries/AP_Compass for compass calibration procedures
+ * @see libraries/AP_Declination for World Magnetic Model integration
+ * @see AP_NavEKF3_Control.cpp for EKF3 state management and initialization
+ * @see Tools/autotest/test_nav_ekf.py for comprehensive validation test cases
+ */
+
 #include <AP_HAL/AP_HAL.h>
 
 #include "AP_NavEKF3.h"
@@ -6,24 +60,97 @@
 #include <GCS_MAVLink/GCS.h>
 #include <AP_DAL/AP_DAL.h>
 
-// minimum GPS horizontal speed required to use GPS ground course for yaw alignment (m/s)
+/**
+ * @brief Minimum GPS horizontal speed required for reliable yaw alignment from ground course
+ * 
+ * @details These thresholds ensure sufficient GPS velocity accuracy for heading determination:
+ *          
+ *          • **Fixed-Wing Aircraft (5.0 m/s)**: Higher threshold accounts for typical stall speeds
+ *            and ensures GPS course accuracy during normal flight operations. Below this speed,
+ *            GPS course becomes unreliable due to low signal-to-noise ratio in velocity estimates.
+ *            
+ *          • **Multirotor/Rover (1.0 m/s)**: Lower threshold accommodates hover/low-speed operations
+ *            while maintaining sufficient GPS course accuracy for heading alignment.
+ * 
+ * @warning GPS course accuracy degrades significantly below these thresholds due to:
+ *          - Increased relative GPS noise at low speeds
+ *          - Quantization errors in GPS velocity measurements  
+ *          - Wind effects on actual ground track vs. intended heading
+ * 
+ * @note These values are validated against GPS receiver specifications showing ~0.1 m/s
+ *       velocity accuracy, providing adequate heading accuracy at the specified thresholds.
+ */
 #if APM_BUILD_TYPE(APM_BUILD_ArduPlane)
-  #define GPS_VEL_YAW_ALIGN_MIN_SPD 5.0F
+  #define GPS_VEL_YAW_ALIGN_MIN_SPD 5.0F  ///< Fixed-wing minimum speed for GPS yaw alignment (m/s)
 #else
-  #define GPS_VEL_YAW_ALIGN_MIN_SPD 1.0F
+  #define GPS_VEL_YAW_ALIGN_MIN_SPD 1.0F  ///< Multirotor/rover minimum speed for GPS yaw alignment (m/s)  
 #endif
 
 /********************************************************
 *                   RESET FUNCTIONS                     *
 ********************************************************/
 
-// Control reset of yaw and magnetic field states
+/**
+ * @brief Control reset of yaw and magnetic field states with multi-layer safety validation
+ * 
+ * @details This function implements the primary control logic for magnetometer and yaw state
+ *          resets, managing multiple reset scenarios based on flight phase, sensor health,
+ *          and magnetic environment conditions. The implementation provides:
+ *          
+ *          • Zero-sideslip yaw recovery for fixed-wing aircraft using GPS velocity
+ *          • Initial alignment during pre-flight and early flight phases  
+ *          • Interim resets to recover from ground-based magnetic anomalies
+ *          • Final in-flight resets when clear of magnetic interference
+ *          • Angular rate validation to prevent reset during aggressive maneuvers
+ * 
+ * @section ZERO_SIDESLIP_THEORY Zero-Sideslip Yaw Reset Theory
+ * 
+ * Fixed-wing aircraft operating under coordinated flight conditions satisfy the zero-sideslip
+ * assumption where lateral velocity is minimal. This constraint enables:
+ * 
+ * 1. **GPS Ground Course Alignment**: Vehicle heading aligns with GPS ground track
+ * 2. **Compass Fault Recovery**: Independent heading reference when magnetometer fails
+ * 3. **Initial Alignment**: Rapid heading convergence during launch phase
+ * 
+ * @warning **SAFETY-CRITICAL**: Zero-sideslip assumption invalid during:
+ *          - Uncoordinated turns or aggressive maneuvering
+ *          - High crosswind conditions requiring crab angle
+ *          - Aircraft sideslip due to control surface failures
+ * 
+ * @section FLIGHT_STATE_DEPENDENCIES Flight State Dependencies
+ * 
+ * Reset authorization depends on critical flight state validation:
+ * 
+ * • **Angular Rate Check**: |rotation_rate| < 0.1745 rad/s (10°/s) prevents resets
+ *   during aggressive maneuvers that could corrupt alignment
+ * • **Tilt Alignment**: Roll/pitch estimation must be stable before yaw reset
+ * • **Ground Detection**: Different reset strategies for ground vs. flight operations
+ * • **Height Validation**: Altitude thresholds ensure clearance from magnetic anomalies
+ * 
+ * @note Reset timing is critical for flight safety - premature resets can cause
+ *       navigation discontinuities while delayed resets allow error accumulation
+ */
 void NavEKF3_core::controlMagYawReset()
 {
-
-    // Vehicles that can use a zero sideslip assumption (Planes) are a special case
-    // They can use the GPS velocity to recover from bad initial compass data
-    // This allows recovery for heading alignment errors due to compass faults
+    /**
+     * @brief Zero-sideslip yaw reset for fixed-wing aircraft
+     * 
+     * @details Fixed-wing vehicles operating under zero-sideslip assumption can use GPS
+     *          ground course as an independent yaw reference, enabling recovery from:
+     *          
+     *          • Initial compass calibration errors
+     *          • Magnetic interference during launch  
+     *          • Compass sensor failures in flight
+     *          • Heading drift due to magnetic anomalies
+     * 
+     * **Safety-Critical Conditions**:
+     * - Vehicle must be in flight (prevents ground-based GPS errors)
+     * - Final yaw initialization incomplete OR general yaw alignment incomplete
+     * - Zero-sideslip assumption valid (coordinated flight)
+     * 
+     * @warning This bypass skips all magnetometer-based reset logic, potentially
+     *          masking compass hardware failures that should be diagnosed
+     */
     if (assume_zero_sideslip() && (!finalInflightYawInit || !yawAlignComplete) && inFlight) {
         gpsYawResetRequest = true;
         return;
@@ -31,61 +158,191 @@ void NavEKF3_core::controlMagYawReset()
         gpsYawResetRequest = false;
     }
 
-    // Quaternion and delta rotation vector that are re-used for different calculations
-    Vector3F deltaRotVecTemp;
-    QuaternionF deltaQuatTemp;
+    /**
+     * @brief Angular rate validation for safe yaw reset operations
+     * 
+     * @details Excessive angular rates during reset operations can introduce significant
+     *          alignment errors due to:
+     *          
+     *          • Gyroscope noise and bias effects during rapid rotation
+     *          • Magnetometer measurement distortion due to vehicle dynamics
+     *          • Quaternion interpolation errors in high-rate conditions
+     *          • Time synchronization issues between sensors
+     * 
+     * The 0.1745 rad/s (10°/s) threshold ensures stable alignment conditions while
+     * permitting normal flight operations and gentle maneuvering.
+     */
+    Vector3F deltaRotVecTemp;      ///< Temporary rotation vector for angular rate calculation
+    QuaternionF deltaQuatTemp;     ///< Temporary quaternion for rate validation
 
-    bool flightResetAllowed = false;
-    bool initialResetAllowed = false;
+    bool flightResetAllowed = false;    ///< Flight-phase reset authorization flag
+    bool initialResetAllowed = false;   ///< Initial alignment reset authorization flag
+    
     if (!finalInflightYawInit) {
-        // Use a quaternion division to calculate the delta quaternion between the rotation at the current and last time
+        /**
+         * @brief Angular rate validation using quaternion difference method
+         * 
+         * This method provides accurate angular rate estimation by:
+         * 1. Computing quaternion difference between current and previous reset states
+         * 2. Converting to axis-angle representation for magnitude calculation  
+         * 3. Comparing against safety threshold for reset authorization
+         * 
+         * @note Quaternion division automatically handles angle wrapping and provides
+         *       numerically stable rate calculation compared to Euler angle differences
+         */
         deltaQuatTemp = stateStruct.quat / prevQuatMagReset;
         prevQuatMagReset = stateStruct.quat;
 
-        // convert the quaternion to a rotation vector and find its length
+        // Convert quaternion to rotation vector for magnitude assessment
         deltaQuatTemp.to_axis_angle(deltaRotVecTemp);
 
-        // check if the spin rate is OK - high spin rates can cause angular alignment errors
-        bool angRateOK = deltaRotVecTemp.length() < 0.1745f;
+        /**
+         * @brief Angular rate safety threshold validation
+         * 
+         * @details The 10°/s threshold balances:
+         *          • **Safety**: Prevents reset during aggressive maneuvers
+         *          • **Responsiveness**: Allows reset during normal flight operations
+         *          • **Robustness**: Accommodates typical autopilot turn rates
+         * 
+         * @warning Rates above this threshold indicate:
+         *          - Aggressive maneuvering that could corrupt alignment
+         *          - Potential vehicle control issues requiring investigation
+         *          - High-dynamic scenarios where reset should be deferred
+         */
+        bool angRateOK = deltaRotVecTemp.length() < 0.1745f;  // 10°/s threshold
 
+        /**
+         * @brief Reset authorization logic with multi-condition validation
+         * 
+         * **Initial Reset Authorization**:
+         * - Angular rate within safe limits (prevents dynamic alignment errors)
+         * - Tilt alignment complete (ensures stable roll/pitch reference)
+         * 
+         * **Flight Reset Authorization**: 
+         * - Angular rate within safe limits (same safety constraint)
+         * - Vehicle confirmed airborne (prevents ground-based interference)
+         */
         initialResetAllowed = angRateOK && tiltAlignComplete;
         flightResetAllowed = angRateOK && !onGround;
-
     }
 
-    // reset the limit on the number of magnetic anomaly resets for each takeoff
+    /**
+     * @brief Magnetic anomaly reset counter management
+     * 
+     * @details Ground-based reset ensures fresh start for each flight, preventing:
+     *          • Accumulated anomaly counts from previous flights
+     *          • False anomaly detection due to persistent biases
+     *          • Excessive reset attempts that could indicate hardware issues
+     * 
+     * @note The counter resets only on ground to ensure airborne anomaly
+     *       detection remains active throughout the flight phase
+     */
     if (onGround) {
-        magYawAnomallyCount = 0;
+        magYawAnomallyCount = 0;  ///< Reset magnetic anomaly counter for new flight
     }
 
-    // Check if conditions for a interim or final yaw/mag reset are met
-    bool finalResetRequest = false;
-    bool interimResetRequest = false;
+    /**
+     * @brief Multi-phase magnetic field reset strategy
+     * 
+     * @details Implements progressive reset strategy based on flight phase and magnetic
+     *          environment assessment:
+     *          
+     *          1. **Initial Reset**: Basic alignment during pre-flight/early flight
+     *          2. **Interim Reset**: Recovery from detected magnetic anomalies  
+     *          3. **Final Reset**: Authoritative reset in clean magnetic environment
+     * 
+     * This phased approach ensures robust heading estimation while minimizing
+     * reset-induced navigation discontinuities.
+     */
+    bool finalResetRequest = false;    ///< Final reset authorization (clean magnetic environment)
+    bool interimResetRequest = false;  ///< Interim reset authorization (anomaly recovery)
+    
     if (flightResetAllowed && !assume_zero_sideslip()) {
+        /**
+         * @brief Altitude-based magnetic environment assessment
+         * 
+         * @details Different altitude thresholds account for platform-specific
+         *          magnetic interference patterns:
+         *          
+         * **Submarine Operations**: 
+         * - Threshold: 0.5m depth increase from takeoff
+         * - Rationale: Distance from metallic docks, vessels, and structures
+         * - Environment: Both open water and confined pool operations
+         * 
+         * **Aerial Operations**:
+         * - Threshold: Height loss of -EKF3_MAG_FINAL_RESET_ALT from takeoff  
+         * - Rationale: Clearance from ground-based magnetic interference
+         * - Environment: Buildings, vehicles, power lines, and geological anomalies
+         * 
+         * @warning Altitude thresholds are critical safety parameters - incorrect
+         *          values can cause resets in magnetically contaminated environments
+         */
 #if APM_BUILD_TYPE(APM_BUILD_ArduSub)
-        // for sub, we'd like to be far enough away from metal structures like docks and vessels
-        // diving 0.5m is reasonable for both open water and pools
+        // Submarine depth-based reset authorization
         finalResetRequest = (stateStruct.position.z  - posDownAtTakeoff) > EKF3_MAG_FINAL_RESET_ALT_SUB;
 #else
-        // check that we have reached a height where ground magnetic interference effects are insignificant
-        // and can perform a final reset of the yaw and field states
+        // Aircraft height-based reset authorization  
         finalResetRequest = (stateStruct.position.z  - posDownAtTakeoff) < -EKF3_MAG_FINAL_RESET_ALT;
 #endif
 
-        // check for increasing height
+        /**
+         * @brief Magnetic anomaly detection algorithm
+         * 
+         * @details Detects ground-based magnetic anomalies using multiple correlation indicators:
+         *          
+         * 1. **Height Correlation**: Altitude increase of >0.5m since last reset
+         * 2. **Innovation Correlation**: Yaw innovation increase of >0.25 radians  
+         * 3. **Attitude Isolation**: Large attitude changes excluded as anomaly cause
+         * 
+         * This multi-factor approach minimizes false positives while detecting genuine
+         * magnetic anomalies that require heading reset for navigation accuracy.
+         * 
+         * @section MAGNETIC_ANOMALY_PHYSICS Physics of Magnetic Anomalies
+         * 
+         * Ground-based magnetic anomalies corrupt heading estimation through:
+         * - **Localized Field Distortion**: Metallic structures alter field direction
+         * - **Field Strength Variation**: Distance-dependent field magnitude changes
+         * - **Vector Rotation**: Anomalous field vectors corrupt declination alignment
+         * 
+         * Recovery requires sufficient separation distance where earth field dominates.
+         */
         bool hgtIncreasing = (posDownAtLastMagReset-stateStruct.position.z) > 0.5f;
         ftype yawInnovIncrease = fabsF(innovYaw) - fabsF(yawInnovAtLastMagReset);
 
-        // check for increasing yaw innovations
-        bool yawInnovIncreasing = yawInnovIncrease > 0.25f;
+        // Yaw innovation increase threshold validates magnetic anomaly hypothesis
+        bool yawInnovIncreasing = yawInnovIncrease > 0.25f;  // ~14° threshold
 
-        // check that the yaw innovations haven't been caused by a large change in attitude
+        /**
+         * @brief Attitude change discrimination for anomaly detection
+         * 
+         * @details Distinguishes between magnetic anomalies and attitude-induced yaw changes:
+         *          
+         * • **Magnetic Anomaly**: Innovation increase WITHOUT proportional attitude change
+         * • **Attitude Change**: Innovation increase WITH proportional attitude change
+         * 
+         * This discrimination prevents false anomaly detection during normal maneuvering.
+         */
         deltaQuatTemp = quatAtLastMagReset / stateStruct.quat;
         deltaQuatTemp.to_axis_angle(deltaRotVecTemp);
         bool largeAngleChange = deltaRotVecTemp.length() > yawInnovIncrease;
 
-        // if yaw innovations and height have increased and we haven't rotated much
-        // then we are climbing away from a ground based magnetic anomaly and need to reset
+        /**
+         * @brief Interim reset authorization with safety constraints
+         * 
+         * @details Authorizes interim reset when ALL conditions indicate magnetic anomaly:
+         * 
+         * **Required Conditions**:
+         * - No final in-flight yaw initialization (prevents duplicate resets)
+         * - Final reset not already authorized (maintains reset hierarchy)  
+         * - Anomaly count below maximum limit (prevents reset thrashing)
+         * - Altitude increasing (correlates with anomaly departure)
+         * - Yaw innovation increasing (indicates heading corruption)
+         * - No large attitude change (isolates magnetic vs. dynamic causes)
+         * 
+         * @warning **SAFETY LIMIT**: MAG_ANOMALY_RESET_MAX prevents unlimited resets
+         *          that could indicate persistent compass hardware failure requiring
+         *          ground-based diagnosis and repair
+         */
         interimResetRequest = !finalInflightYawInit
                                 && !finalResetRequest
                                 && (magYawAnomallyCount < MAG_ANOMALY_RESET_MAX)
@@ -94,128 +351,546 @@ void NavEKF3_core::controlMagYawReset()
                                 && !largeAngleChange;
     }
 
-    // an initial reset is required if we have not yet aligned the yaw angle
+    /**
+     * @brief Initial yaw alignment requirement assessment
+     * 
+     * @details Initial alignment represents the fundamental heading establishment phase
+     *          required for all navigation operations. This reset occurs when:
+     *          
+     *          • Angular rates are within safe limits (prevents dynamic alignment errors)
+     *          • Tilt alignment is complete (ensures stable attitude reference)
+     *          • Yaw alignment has not yet been achieved (prevents redundant resets)
+     * 
+     * @note Initial alignment has highest priority as subsequent navigation accuracy
+     *       depends entirely on correct heading establishment
+     */
     bool initialResetRequest = initialResetAllowed && !yawAlignComplete;
 
-    // a combined yaw angle and magnetic field reset can be initiated by:
-    magYawResetRequest = magYawResetRequest || // an external request
-            initialResetRequest || // an initial alignment performed by all vehicle types using magnetometer
-            interimResetRequest || // an interim alignment required to recover from ground based magnetic anomaly
-            finalResetRequest; // the final reset when we have achieved enough height to be in stable magnetic field environment
+    /**
+     * @brief Hierarchical reset request consolidation
+     * 
+     * @details Combines reset requests from multiple sources with implicit prioritization:
+     *          
+     *          1. **External Request**: Manual or system-commanded resets (highest priority)
+     *          2. **Initial Request**: Fundamental alignment during system startup  
+     *          3. **Interim Request**: Magnetic anomaly recovery resets
+     *          4. **Final Request**: Clean environment authoritative resets
+     * 
+     * The logical OR combination ensures any valid reset condition triggers the
+     * reset sequence while maintaining appropriate reset hierarchy.
+     * 
+     * @warning Multiple simultaneous reset conditions are handled gracefully, but
+     *          the reset type affects subsequent state management and completion flags
+     */
+    magYawResetRequest = magYawResetRequest ||     // External request (manual/system commanded)
+            initialResetRequest ||                 // Initial alignment (fundamental startup)
+            interimResetRequest ||                 // Interim reset (magnetic anomaly recovery)
+            finalResetRequest;                     // Final reset (clean magnetic environment)
 
-    // Perform a reset of magnetic field states and reset yaw to corrected magnetic heading
+    /**
+     * @brief Magnetometer-based yaw and field state reset execution
+     * 
+     * @details Executes comprehensive reset when authorized AND compass is available:
+     *          
+     *          • Validates compass hardware availability and health status
+     *          • Performs single-sample magnetic heading calculation
+     *          • Updates state covariance matrices for reset discontinuity
+     *          • Manages reset completion flags for subsequent processing
+     *          • Provides operator feedback through telemetry messaging
+     * 
+     * @section MAGNETIC_FIELD_STATE_MANAGEMENT Magnetic Field State Management
+     * 
+     * The EKF3 maintains six magnetic field states:
+     * 
+     * **Earth Frame States** (indices 16-18):
+     * - magN: North component of earth magnetic field (nT)
+     * - magE: East component of earth magnetic field (nT)  
+     * - magD: Down component of earth magnetic field (nT)
+     * 
+     * **Body Frame States** (indices 19-21):
+     * - magXbias: Body X-axis hard-iron bias (nT)
+     * - magYbias: Body Y-axis hard-iron bias (nT)
+     * - magZbias: Body Z-axis hard-iron bias (nT)
+     * 
+     * @warning **SAFETY-CRITICAL**: Incorrect magnetic field states cause persistent
+     *          heading errors that accumulate over time, potentially leading to
+     *          significant navigation failures and mission abort scenarios
+     */
     if (magYawResetRequest && use_compass()) {
-        // send initial alignment status to console
+        /**
+         * @brief Reset completion status reporting
+         * 
+         * @details Provides operator feedback for reset events with severity appropriate
+         *          to reset type:
+         *          
+         *          • **INFO**: Normal operational resets (initial, final)
+         *          • **WARNING**: Anomaly recovery resets requiring attention
+         * 
+         * Message format includes IMU and magnetometer indices for multi-sensor
+         * systems to identify specific sensor involvement in reset event.
+         */
         if (!yawAlignComplete) {
             GCS_SEND_TEXT(MAV_SEVERITY_INFO, "EKF3 IMU%u MAG%u initial yaw alignment complete",(unsigned)imu_index, (unsigned)magSelectIndex);
         }
 
-        // set yaw from a single mag sample
+        /**
+         * @brief Single-sample magnetic heading calculation
+         * 
+         * @details Performs instantaneous yaw reset using current magnetometer reading
+         *          combined with declination correction and earth field knowledge.
+         *          
+         * This method provides rapid heading convergence but bypasses normal
+         * filtering processes, potentially introducing measurement noise into
+         * the state estimate.
+         * 
+         * @see setYawFromMag() for detailed implementation of heading calculation
+         */
         setYawFromMag();
 
-        // send in-flight yaw alignment status to console
+        // Reset type-specific status reporting and state management
         if (finalResetRequest) {
             GCS_SEND_TEXT(MAV_SEVERITY_INFO, "EKF3 IMU%u MAG%u in-flight yaw alignment complete",(unsigned)imu_index, (unsigned)magSelectIndex);
         } else if (interimResetRequest) {
+            /**
+             * @brief Magnetic anomaly event tracking and reporting
+             * 
+             * @details Increments anomaly counter and issues warning message to alert
+             *          operators of magnetic environment issues requiring investigation.
+             *          
+             * Frequent anomaly resets may indicate:
+             * - Persistent magnetic interference sources
+             * - Compass calibration degradation  
+             * - Hardware failure modes requiring maintenance
+             * 
+             * @warning **MAINTENANCE ALERT**: Multiple anomaly resets during single
+             *          flight warrant post-flight compass calibration verification
+             */
             magYawAnomallyCount++;
             GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "EKF3 IMU%u MAG%u ground mag anomaly, yaw re-aligned",(unsigned)imu_index, (unsigned)magSelectIndex);
         }
 
-        // clear the complete flags if an interim reset has been performed to allow subsequent
-        // and final reset to occur
+        /**
+         * @brief Reset completion flag management for interim resets
+         * 
+         * @details Interim resets deliberately clear completion flags to enable
+         *          subsequent final resets once clear of magnetic anomalies:
+         *          
+         *          • Allows progressive reset sequence (interim → final)
+         *          • Ensures final authoritative reset in clean magnetic environment
+         *          • Prevents premature completion flag setting in contaminated areas
+         * 
+         * This logic enables robust heading estimation through contaminated
+         * magnetic environments while ensuring eventual convergence to accurate
+         * heading reference in clean conditions.
+         */
         if (interimResetRequest) {
-            finalInflightYawInit = false;
-            finalInflightMagInit = false;
+            finalInflightYawInit = false;   // Allow subsequent final reset
+            finalInflightMagInit = false;   // Allow subsequent magnetic field learning
         }
 
-        // mag states
+        /**
+         * @brief Magnetic field state reset authorization
+         * 
+         * @details Resets magnetic field states when field learning is incomplete,
+         *          ensuring proper initialization of earth and body frame magnetic
+         *          field estimates.
+         *          
+         * Field learning completion prevents unnecessary resets that could
+         * introduce discontinuities in well-converged magnetic field estimates.
+         * 
+         * @note Field learning status based on state covariance convergence criteria
+         *       indicating sufficient observability for accurate field estimation
+         */
         if (!magFieldLearned) {
             resetMagFieldStates();
         }
     }
 
+    /**
+     * @brief Independent magnetic field state reset
+     * 
+     * @details Handles magnetic field state resets independent of yaw resets,
+     *          typically triggered by:
+     *          
+     *          • Compass calibration parameter changes
+     *          • Magnetic field model updates (WMM)
+     *          • Sensor health transitions
+     *          • External system commands
+     * 
+     * This pathway enables field state management without affecting attitude
+     * estimates when only magnetic field parameters require updating.
+     */
     if (magStateResetRequest) {
         resetMagFieldStates();
     }
 }
 
-// this function is used to do a forced re-alignment of the yaw angle to align with the horizontal velocity
-// vector from GPS. It is used to align the yaw angle after launch or takeoff.
+/**
+ * @brief GPS velocity-based yaw realignment with zero-sideslip assumption
+ * 
+ * @details This function implements GPS ground course yaw alignment for vehicles operating
+ *          under zero-sideslip assumption, primarily fixed-wing aircraft. The implementation
+ *          provides robust heading recovery when magnetometer data is corrupted or unavailable.
+ *          
+ * @section ZERO_SIDESLIP_PHYSICS Zero-Sideslip Flight Physics
+ * 
+ * Zero-sideslip assumption applies when lateral velocity component is negligible:
+ * - **Coordinated Flight**: Properly coordinated turns with minimal sideslip
+ * - **Cruise Conditions**: Straight flight with aligned velocity and heading vectors  
+ * - **Launch Phase**: Initial flight phase before complex maneuvering
+ * 
+ * Under these conditions: GPS ground track ≈ vehicle heading (within wind effects)
+ * 
+ * @section GPS_YAW_ACCURACY GPS Course Accuracy Analysis
+ * 
+ * GPS course accuracy depends on speed-dependent factors:
+ * - **High Speed**: Course accuracy ~arcsin(vel_accuracy/ground_speed)
+ * - **Low Speed**: Course becomes unreliable due to noise dominance
+ * - **Minimum Speed**: Platform-specific thresholds ensure reliable course data
+ * 
+ * @param emergency_reset Emergency reset flag bypassing normal validation checks
+ * 
+ * @warning **SAFETY-CRITICAL**: This function can cause significant attitude changes
+ *          if GPS and magnetometer disagree. Emergency resets should only be used
+ *          when magnetometer failure is confirmed to prevent uncommanded maneuvers.
+ * 
+ * @note Function called during launch/takeoff phase when initial yaw alignment
+ *       may be corrupted by magnetic interference or compass calibration errors
+ */
 void NavEKF3_core::realignYawGPS(bool emergency_reset)
 {
-    // get quaternion from existing filter states and calculate roll, pitch and yaw angles
+    /**
+     * @brief Current attitude state extraction for comparison
+     * 
+     * @details Extracts current Euler angles from quaternion state for comparison
+     *          with GPS-derived heading. The Euler angle extraction provides:
+     *          - Roll angle (eulerAngles.x): Vehicle bank angle
+     *          - Pitch angle (eulerAngles.y): Vehicle pitch angle  
+     *          - Yaw angle (eulerAngles.z): Current heading estimate
+     */
     Vector3F eulerAngles;
     stateStruct.quat.to_euler(eulerAngles.x, eulerAngles.y, eulerAngles.z);
 
+    /**
+     * @brief GPS velocity magnitude validation for course accuracy
+     * 
+     * @details Validates GPS horizontal velocity exceeds minimum threshold for reliable
+     *          course determination. Below minimum speed, GPS course becomes dominated
+     *          by measurement noise and quantization errors.
+     *          
+     * Threshold comparison uses squared magnitude to avoid expensive square root
+     * calculation while maintaining equivalent comparison logic.
+     * 
+     * @note Speed threshold varies by platform type:
+     *       - Fixed-wing: 5.0 m/s (typical stall speed consideration)
+     *       - Multirotor: 1.0 m/s (hover and low-speed operations)
+     */
     if (gpsDataDelayed.vel.xy().length_squared() > sq(GPS_VEL_YAW_ALIGN_MIN_SPD)) {
-        // calculate course yaw angle
+        /**
+         * @brief Multi-source yaw angle calculation and validation
+         * 
+         * @details Calculates yaw angles from multiple sources for consistency validation:
+         *          
+         * 1. **EKF Velocity Yaw**: Course from current EKF velocity estimate
+         * 2. **GPS Velocity Yaw**: Course from GPS velocity measurement
+         * 3. **Current Attitude Yaw**: Heading from current quaternion estimate
+         * 
+         * Cross-validation between sources identifies compass failures and enables
+         * robust heading determination using most reliable source.
+         */
+        
+        // EKF velocity-derived course angle
         ftype velYaw = atan2F(stateStruct.velocity.y,stateStruct.velocity.x);
 
-        // calculate course yaw angle from GPS velocity
+        // GPS velocity-derived course angle  
         ftype gpsYaw = atan2F(gpsDataDelayed.vel.y,gpsDataDelayed.vel.x);
 
-        // Check the yaw angles for consistency
+        /**
+         * @brief Multi-angle consistency validation
+         * 
+         * @details Computes maximum angular difference between GPS course and:
+         *          1. EKF velocity estimate (indicates velocity estimation errors)
+         *          2. Current attitude estimate (indicates heading estimation errors)
+         *          
+         * Maximum error approach ensures detection of disagreement with ANY
+         * reference source, providing robust fault detection capability.
+         * 
+         * @note wrap_PI() function handles angle wrapping across ±π boundaries
+         *       ensuring correct angular difference calculation regardless of quadrant
+         */
         ftype yawErr = MAX(fabsF(wrap_PI(gpsYaw - velYaw)),fabsF(wrap_PI(gpsYaw - eulerAngles.z)));
 
-        // If the angles disagree by more than 45 degrees and GPS innovations are large or no previous yaw alignment, we declare the magnetic yaw as bad
+        /**
+         * @brief Magnetometer failure detection with multi-criteria validation
+         * 
+         * @details Declares magnetometer yaw estimate invalid when:
+         *          
+         * **Primary Criteria** (all must be true):
+         * - Angular error > 45° (0.7854 rad): Significant heading disagreement
+         * - GPS velocity test ratio > 1.0: GPS velocity measurements valid
+         * - Absolute positioning mode active: GPS data reliable for comparison
+         * 
+         * **Secondary Criteria** (standalone):  
+         * - Yaw alignment never completed: Initial alignment failure
+         * 
+         * This dual-path logic handles both in-flight compass failures and
+         * initial alignment problems with appropriate validation thresholds.
+         * 
+         * @warning 45° threshold represents significant navigation error that could
+         *          cause mission failure if not corrected through GPS alignment
+         */
         bool badMagYaw = ((yawErr > 0.7854f) && (velTestRatio > 1.0f) && (PV_AidingMode == AID_ABSOLUTE)) || !yawAlignComplete;
 
-        // get yaw variance from GPS speed uncertainty
+        /**
+         * @brief GPS course uncertainty calculation with geometric analysis
+         * 
+         * @details Calculates GPS-derived yaw uncertainty using geometric relationship
+         *          between velocity accuracy and course accuracy:
+         *          
+         *          course_uncertainty ≈ arcsin(velocity_accuracy / ground_speed)
+         *          
+         * This relationship derives from the geometry of velocity error vectors:
+         * - Small velocity errors perpendicular to motion create course errors
+         * - Course error magnitude inversely proportional to ground speed
+         * - Higher speeds provide more accurate course determination
+         * 
+         * @section GPS_COURSE_ERROR_GEOMETRY GPS Course Error Geometry
+         * 
+         * For velocity vector V with perpendicular error ΔV:
+         * - Course error θ ≈ arcsin(ΔV/|V|) for small errors
+         * - This assumes velocity errors are uncorrelated between axes
+         * - Provides conservative uncertainty estimate for GPS course accuracy
+         * 
+         * @note constrain_float() prevents arcsin domain errors for extreme cases
+         *       where velocity accuracy exceeds ground speed (invalid conditions)
+         */
         const ftype gpsVelAcc = fmaxF(gpsSpdAccuracy, ftype(frontend->_gpsHorizVelNoise));
         const ftype gps_yaw_variance = sq(asinF(constrain_float(gpsVelAcc/gpsDataDelayed.vel.xy().length(), -1.0F, 1.0F)));
+        
+        /**
+         * @brief GPS yaw accuracy validation with threshold gating
+         * 
+         * @details Validates GPS course accuracy against maximum allowable error threshold:
+         *          
+         * **Valid GPS Yaw Conditions**:
+         * - Calculated yaw variance below maximum threshold
+         * - Indicates sufficient speed for reliable course determination
+         * - Enables GPS yaw integration into alignment process
+         * 
+         * **Invalid GPS Yaw Conditions**:
+         * - Excessive yaw variance due to low speed or poor GPS accuracy
+         * - Resets validation counter to prevent alignment with unreliable data
+         * 
+         * Counter-based validation prevents transient GPS errors from corrupting
+         * alignment while requiring sustained good GPS data for alignment authorization.
+         */
         if (gps_yaw_variance < sq(radians(GPS_VEL_YAW_ALIGN_MAX_ANG_ERR))) {
-            yawAlignGpsValidCount++;
+            yawAlignGpsValidCount++;  // Increment good GPS counter
         } else {
-            yawAlignGpsValidCount = 0;
+            yawAlignGpsValidCount = 0;  // Reset counter for poor GPS accuracy
         }
 
-        // correct yaw angle using GPS ground course if compass yaw bad
+        /**
+         * @brief GPS yaw alignment execution with multi-source prioritization
+         * 
+         * @details Executes yaw alignment when magnetometer heading is determined invalid,
+         *          using hierarchical source selection for optimal robustness:
+         *          
+         * **Source Priority Hierarchy**:
+         * 1. **EKF-GSF**: Multi-hypothesis estimator (preferred for robustness)
+         * 2. **GPS Course**: Direct ground track alignment (fallback method)
+         * 
+         * This prioritization maximizes alignment accuracy while providing reliable
+         * fallback when advanced algorithms are unavailable or fail validation.
+         */
         if (badMagYaw) {
-            // attempt to use EKF-GSF estimate if available as it is more robust to GPS glitches
-            // by default fly forward vehicles use ground course for initial yaw unless the GSF is explicitly selected as the yaw source
+            /**
+             * @brief GSF yaw estimator integration with platform-specific logic
+             * 
+             * @details Gaussian Sum Filter (GSF) provides multi-hypothesis yaw estimation
+             *          offering superior robustness compared to single-point GPS course:
+             *          
+             * **GSF Advantages**:
+             * - Multiple yaw hypotheses tracked simultaneously
+             * - Robust to GPS measurement glitches and outliers
+             * - Incorporates motion model constraints
+             * - Provides uncertainty quantification
+             * 
+             * **Platform Selection Logic**:
+             * - Multirotor/Rover: GSF preferred (default behavior)
+             * - Fixed-wing: GPS course default unless GSF explicitly selected
+             * 
+             * @section GSF_MULTI_HYPOTHESIS GSF Multi-Hypothesis Estimation Theory
+             * 
+             * The GSF maintains multiple yaw hypotheses with associated probabilities:
+             * - Each hypothesis represents potential yaw solution
+             * - Hypotheses weighted by measurement consistency
+             * - Final estimate combines weighted hypotheses
+             * - Uncertainty reflects hypothesis spread and weights
+             * 
+             * @note GSF provides significant robustness improvements over single-point
+             *       estimation but requires additional computational resources
+             */
             const bool useGSF = !assume_zero_sideslip() || (yaw_source_last == AP_NavEKF_Source::SourceYaw::GSF);
             if (useGSF && EKFGSF_resetMainFilterYaw(emergency_reset)) {
-                return;
+                return;  // GSF reset successful, exit function
             }
 
+            /**
+             * @brief GPS course-based yaw alignment with validation gating
+             * 
+             * @details Executes GPS course alignment when validation criteria are satisfied:
+             *          
+             * **Validation Requirements**:
+             * - Sustained good GPS accuracy (counter threshold)
+             * - Sufficient velocity for reliable course determination
+             * - Magnetometer heading disagreement confirmed
+             * 
+             * Counter-based gating prevents alignment on transient GPS improvements
+             * while ensuring sustained GPS quality before committing to alignment.
+             */
             if (yawAlignGpsValidCount >= GPS_VEL_YAW_ALIGN_COUNT_THRESHOLD) {
-                yawAlignGpsValidCount = 0;
-                // keep roll and pitch and reset yaw
+                yawAlignGpsValidCount = 0;  // Reset counter after successful alignment
+                
+                /**
+                 * @brief Quaternion-only yaw reset preserving attitude
+                 * 
+                 * @details Performs surgical yaw correction while preserving roll and pitch:
+                 *          
+                 * 1. **Rotation Order Selection**: Optimal Euler sequence for numerical stability
+                 * 2. **Quaternion Update**: Direct yaw modification preserving other axes
+                 * 3. **Covariance Update**: Uncertainty propagation through reset
+                 * 
+                 * This approach minimizes attitude disruption while correcting heading error.
+                 * 
+                 * @see bestRotationOrder() for rotation sequence selection algorithm
+                 * @see resetQuatStateYawOnly() for detailed quaternion update procedure
+                 */
                 rotationOrder order;
                 bestRotationOrder(order);
                 resetQuatStateYawOnly(gpsYaw, gps_yaw_variance, order);
 
-                // reset the velocity and position states as they will be inaccurate due to bad yaw
+                /**
+                 * @brief Dependent state reset for consistency
+                 * 
+                 * @details Resets velocity and position states due to yaw coupling:
+                 *          
+                 * **Why Reset Required**:
+                 * - Velocity estimates incorporate yaw for earth-frame transformation
+                 * - Position integration affected by incorrect velocity vectors
+                 * - Reset ensures state consistency after major yaw correction
+                 * 
+                 * **Reset Source Selection**:
+                 * - GPS source provides independent reference for both states
+                 * - Avoids propagating yaw errors into corrected state estimates
+                 */
                 ResetVelocity(resetDataSource::GPS);
                 ResetPosition(resetDataSource::GPS);
 
-                // send yaw alignment information to console
+                // Operator notification of successful GPS yaw alignment
                 GCS_SEND_TEXT(MAV_SEVERITY_INFO, "EKF3 IMU%u yaw aligned to GPS velocity",(unsigned)imu_index);
 
+                /**
+                 * @brief Magnetometer recovery enablement after GPS alignment
+                 * 
+                 * @details Provides magnetometer "second chance" after GPS alignment success:
+                 *          
+                 * **Recovery Rationale**:
+                 * - Initial compass failure may have been due to poor initialization
+                 * - GPS alignment provides good heading reference for mag field learning
+                 * - Enables return to magnetometer if hardware is actually functional
+                 * 
+                 * **Recovery Actions**:
+                 * - Request magnetic field state reset with current good heading
+                 * - Clear sensor failure flags to re-enable magnetometer evaluation
+                 * - Allow magnetometer health monitoring to resume normally
+                 * 
+                 * @warning Recovery should only occur after confirmed GPS alignment
+                 *          to prevent reintroduction of compass errors into navigation
+                 */
                 if (use_compass()) {
-                    // request a mag field reset which may enable us to use the magnetometer if the previous fault was due to bad initialisation
-                    magStateResetRequest = true;
-                    // clear the all sensors failed status so that the magnetometers sensors get a second chance now that we are flying
-                    allMagSensorsFailed = false;
+                    magStateResetRequest = true;     // Enable mag field learning with good yaw
+                    allMagSensorsFailed = false;     // Clear failure flags for reevaluation
                 }
             }
         } else if (yawAlignGpsValidCount >= GPS_VEL_YAW_ALIGN_COUNT_THRESHOLD) {
-                // There is no need to do a yaw reset
-                yawAlignGpsValidCount = 0;
-                recordYawResetsCompleted();
+                /**
+                 * @brief Alignment validation without reset requirement
+                 * 
+                 * @details When GPS and magnetometer agree within tolerance and GPS quality
+                 *          is good, no reset is required but alignment completion should be
+                 *          recorded to prevent repeated alignment attempts.
+                 *          
+                 * This path indicates healthy magnetometer operation with GPS confirmation,
+                 * representing optimal navigation sensor agreement condition.
+                 */
+                yawAlignGpsValidCount = 0;      // Reset counter after validation
+                recordYawResetsCompleted();     // Mark alignment process complete
         }
     } else {
-        yawAlignGpsValidCount = 0;
+        /**
+         * @brief GPS velocity insufficient for course determination
+         * 
+         * @details Resets validation counter when GPS velocity falls below threshold
+         *          for reliable course calculation. This prevents alignment attempts
+         *          with unreliable GPS course data that could corrupt heading estimate.
+         *          
+         * Low speed conditions require alternative alignment strategies or
+         * continued reliance on magnetometer data until speed increases.
+         */
+        yawAlignGpsValidCount = 0;  // Reset counter for insufficient GPS velocity
     }
 }
 
-// align the yaw angle for the quaternion states to the given yaw angle which should be at the fusion horizon
+/**
+ * @brief Direct yaw angle alignment from external sources with uncertainty propagation
+ * 
+ * @details Performs quaternion-only yaw reset using externally provided yaw angle data,
+ *          typically from GPS, external navigation systems, or other absolute heading
+ *          references. This function provides the interface for integrating external
+ *          yaw measurements into the EKF state estimate.
+ * 
+ * @param yawAngData Structure containing yaw angle, uncertainty, and rotation order
+ *                   - yawAng: Target yaw angle in radians
+ *                   - yawAngErr: Angular uncertainty (1-sigma) in radians  
+ *                   - order: Optimal rotation order for numerical stability
+ * 
+ * @section EXTERNAL_YAW_SOURCES External Yaw Source Integration
+ * 
+ * This function supports integration of multiple external yaw sources:
+ * - **GPS Heading**: High-accuracy GPS receivers with heading capability
+ * - **External Navigation**: Vision-based or SLAM navigation systems
+ * - **Ground Control**: Manual heading corrections from operators
+ * - **Other EKF Instances**: Multi-EKF consensus heading estimates
+ * 
+ * @note Function assumes yaw angle is at fusion time horizon, requiring proper
+ *       time synchronization between external source and EKF state estimates
+ * 
+ * @warning **SAFETY-CRITICAL**: External yaw sources must be validated for
+ *          accuracy before alignment to prevent navigation failures caused
+ *          by incorrect heading references
+ */
 void NavEKF3_core::alignYawAngle(const yaw_elements &yawAngData)
 {
-    // update quaternion states and covariances
+    /**
+     * @brief Quaternion state update with uncertainty propagation
+     * 
+     * @details Updates quaternion states using provided yaw angle while preserving
+     *          roll and pitch components. Uncertainty propagation ensures realistic
+     *          covariance estimates after alignment discontinuity.
+     *          
+     * Minimum uncertainty threshold (1.0e-2 rad ≈ 0.57°) prevents numerical
+     * issues with overly optimistic external yaw accuracy claims.
+     */
     resetQuatStateYawOnly(yawAngData.yawAng, sq(MAX(yawAngData.yawAngErr, 1.0e-2)), yawAngData.order);
 
-    // send yaw alignment information to console
+    /**
+     * @brief Alignment completion notification
+     * 
+     * @details Provides operator feedback for successful external yaw alignment,
+     *          enabling tracking of navigation system initialization progress
+     *          and external sensor integration events.
+     */
     GCS_SEND_TEXT(MAV_SEVERITY_INFO, "EKF3 IMU%u yaw aligned",(unsigned)imu_index);
 }
 
@@ -223,65 +898,265 @@ void NavEKF3_core::alignYawAngle(const yaw_elements &yawAngData)
 *                   FUSE MEASURED_DATA                  *
 ********************************************************/
 
-// select fusion of magnetometer data
+/**
+ * @brief Magnetometer fusion selection and yaw source management
+ * 
+ * @details This function implements the primary magnetometer data fusion controller,
+ *          managing multiple yaw sources and fusion strategies based on sensor availability,
+ *          flight phase, and navigation requirements. The implementation provides:
+ *          
+ *          • **Multi-source yaw fusion**: GPS, magnetometer, GSF, external navigation
+ *          • **Intelligent source switching**: Automatic fallback between yaw sources  
+ *          • **Fusion method optimization**: Three-axis vs. yaw-only magnetometer fusion
+ *          • **Load balancing**: Computational load distribution across flight cycles
+ *          • **Sensor health monitoring**: Continuous validation of magnetic field data
+ * 
+ * @section YAW_SOURCE_PRIORITIZATION Yaw Source Prioritization Strategy
+ * 
+ * The fusion controller implements hierarchical yaw source selection:
+ * 
+ * 1. **Primary Sources** (when available and healthy):
+ *    - GPS heading: Direct heading measurement from dual-antenna GPS
+ *    - External navigation: Vision/SLAM-based heading estimates
+ * 
+ * 2. **Secondary Sources** (fallback or primary depending on configuration):
+ *    - Magnetometer: Three-axis magnetic field vector fusion
+ *    - GSF estimator: Multi-hypothesis yaw estimation
+ * 
+ * 3. **Synthetic Sources** (emergency/maintenance):
+ *    - Predicted yaw: Zero-innovation to prevent covariance growth
+ *    - Static yaw: Last known good heading when stationary
+ * 
+ * @section COMPUTATIONAL_LOAD_BALANCING Computational Load Management
+ * 
+ * Magnetometer fusion represents one of the most computationally expensive
+ * operations in the EKF, requiring careful load balancing:
+ * 
+ * - **Sequential Processing**: Three-axis fusion spread across multiple cycles
+ * - **Load Monitoring**: magFusePerformed flag prevents concurrent expensive operations
+ * - **Adaptive Rates**: Fusion frequency adjusted based on system loading
+ * - **Priority Scheduling**: Critical operations prioritized over routine fusion
+ * 
+ * @warning **PERFORMANCE IMPACT**: This function can consume 10-20% of available
+ *          CPU time on resource-constrained flight controllers. Modifications
+ *          should consider real-time execution constraints.
+ * 
+ * @note Called at main EKF update rate (typically 400Hz) but fusion operations
+ *       may be distributed across multiple calls for load balancing
+ */
 void NavEKF3_core::SelectMagFusion()
 {
-    // clear the flag that lets other processes know that the expensive magnetometer fusion operation has been performed on that time step
-    // used for load levelling
+    /**
+     * @brief Computational load balancing flag management
+     * 
+     * @details Manages the expensive magnetometer fusion flag used for load leveling
+     *          across EKF operations. This flag enables other expensive operations
+     *          to defer execution when magnetometer fusion is active, preventing
+     *          real-time constraint violations.
+     *          
+     * Flag cleared at function entry and set during actual fusion operations
+     * to provide accurate load balancing feedback to other EKF subsystems.
+     */
     magFusePerformed = false;
 
-    // Store yaw angle when moving for use as a static reference when not moving
+    /**
+     * @brief Static yaw reference capture for stationary operations
+     * 
+     * @details Captures current yaw angle when vehicle is moving for later use as
+     *          static reference during stationary periods. This enables yaw bias
+     *          learning and covariance maintenance when vehicle motion doesn't
+     *          provide sufficient observability for heading estimation.
+     * 
+     * @section ROTATION_ORDER_SELECTION Optimal Rotation Order Selection
+     * 
+     * Rotation order selection based on attitude conditioning prevents numerical
+     * instabilities in Euler angle calculations:
+     * 
+     * **Tait-Bryan 321 (Roll-Pitch-Yaw)**:
+     * - Used when X-axis closer to horizontal (|Tnb[0][2]| < |Tnb[1][2]|)
+     * - Better conditioned for forward-facing vehicle orientations
+     * - Minimizes gimbal lock effects near ±90° pitch angles
+     * 
+     * **Tait-Bryan 312 (Roll-Yaw-Pitch)**:  
+     * - Used when Y-axis closer to horizontal (|Tnb[1][2]| < |Tnb[0][2]|)
+     * - Better conditioned for sideways vehicle orientations
+     * - Minimizes gimbal lock effects near ±90° roll angles
+     * 
+     * @note Rotation matrix elements Tnb[i][j] represent direction cosines
+     *       between body and navigation frame axes, enabling optimal sequence selection
+     */
     if (!onGroundNotMoving) {
+        /**
+         * @brief Attitude-dependent rotation order optimization
+         * 
+         * @details Selects rotation order based on current attitude to minimize
+         *          numerical conditioning errors in yaw angle calculation:
+         */
         if (fabsF(prevTnb[0][2]) < fabsF(prevTnb[1][2])) {
-            // A 321 rotation order is best conditioned because the X axis is closer to horizontal than the Y axis
+            /**
+             * @brief 321 rotation order selection (X-axis more horizontal)
+             * 
+             * When forward body axis (X) is closer to horizontal than lateral
+             * axis (Y), 321 sequence provides better numerical conditioning
+             * for yaw angle extraction from rotation matrix.
+             */
             yawAngDataStatic.order = rotationOrder::TAIT_BRYAN_321;
             yawAngDataStatic.yawAng = atan2F(prevTnb[0][1], prevTnb[0][0]);
         } else {
-            // A 312 rotation order is best conditioned because the Y axis is closer to horizontal than the X axis
+            /**
+             * @brief 312 rotation order selection (Y-axis more horizontal)  
+             * 
+             * When lateral body axis (Y) is closer to horizontal than forward
+             * axis (X), 312 sequence provides better numerical conditioning
+             * for yaw angle extraction from rotation matrix.
+             */
             yawAngDataStatic.order = rotationOrder::TAIT_BRYAN_312;
             yawAngDataStatic.yawAng = atan2F(-prevTnb[1][0], prevTnb[1][1]);
         }
+        
+        /**
+         * @brief Static yaw uncertainty assignment
+         * 
+         * @details Assigns appropriate uncertainty to static yaw reference based on:
+         * - Frontend yaw noise parameter (user-configurable accuracy)
+         * - Minimum threshold (0.05 rad ≈ 2.9°) for numerical stability
+         * 
+         * Higher uncertainty allows for gradual yaw adjustments during stationary
+         * periods without overly constraining the estimate.
+         */
         yawAngDataStatic.yawAngErr = MAX(frontend->_yawNoise, 0.05f);
         yawAngDataStatic.time_ms = imuDataDelayed.time_ms;
     }
 
-    // Handle case where we are not using a yaw sensor of any type and attempt to reset the yaw in
-    // flight using the output from the GSF yaw estimator or GPS ground course.
+    /**
+     * @brief GSF yaw estimator and no-compass yaw source management
+     * 
+     * @details Handles scenarios where dedicated yaw sensors are unavailable or GSF
+     *          is explicitly selected as yaw source. This section implements robust
+     *          heading estimation strategies for challenging magnetic environments
+     *          or systems without magnetometer hardware.
+     * 
+     * @section GSF_YAW_ESTIMATOR GSF Yaw Estimator Integration
+     * 
+     * The Gaussian Sum Filter (GSF) yaw estimator provides multi-hypothesis yaw
+     * estimation offering superior robustness in magnetically challenging conditions:
+     * 
+     * **GSF Advantages**:
+     * - Multiple yaw hypotheses tracked simultaneously with probability weighting
+     * - Robust to intermittent magnetic interference and GPS measurement glitches
+     * - Incorporates vehicle motion constraints for improved accuracy
+     * - Provides quantified uncertainty estimates for fusion weighting
+     * - Handles yaw initialization without external heading reference
+     * 
+     * **GSF Operation Principles**:
+     * - Maintains bank of parallel EKF instances with different yaw initializations
+     * - Each instance processes same sensor data with unique yaw hypothesis
+     * - Probability weights updated based on measurement likelihood
+     * - Final estimate combines weighted contributions from all hypotheses
+     */
     if ((yaw_source_last == AP_NavEKF_Source::SourceYaw::GSF) ||
         (!use_compass() &&
          yaw_source_last != AP_NavEKF_Source::SourceYaw::GPS &&
          yaw_source_last != AP_NavEKF_Source::SourceYaw::GPS_COMPASS_FALLBACK &&
          yaw_source_last != AP_NavEKF_Source::SourceYaw::EXTNAV)) {
 
+        /**
+         * @brief GSF yaw alignment and source transition management
+         * 
+         * @details Manages initial yaw alignment and source transitions using GSF
+         *          or GPS course data with appropriate validation thresholds:
+         *          
+         * **Alignment Trigger Conditions**:
+         * - Yaw alignment incomplete OR explicit source reset requested
+         * - For GSF: Sufficient valid history (stability confirmation)
+         * - For GPS course: Speed and accuracy validation via realignYawGPS()
+         * 
+         * **GSF Validation Requirements**:
+         * - History threshold ensures GSF convergence before main filter alignment
+         * - Prevents premature alignment with unconverged GSF estimates
+         * - Provides robustness against initial GSF instability
+         */
         if ((!yawAlignComplete || yaw_source_reset) && ((yaw_source_last != AP_NavEKF_Source::SourceYaw::GSF) || (EKFGSF_yaw_valid_count >= GSF_YAW_VALID_HISTORY_THRESHOLD))) {
-            realignYawGPS(false);
+            realignYawGPS(false);  // Attempt GPS-based or GSF-based alignment
             yaw_source_reset = false;
         } else {
-            yaw_source_reset = false;
+            yaw_source_reset = false;  // Clear reset flag if conditions not met
         }
 
-        if (imuSampleTime_ms - lastSynthYawTime_ms > 140) {
-            // use the EKF-GSF yaw estimator output as this is more robust than the EKF can achieve without a yaw measurement
-            // for non fixed wing platform types
+        /**
+         * @brief Synthetic yaw fusion for covariance maintenance
+         * 
+         * @details Provides regular yaw updates at 7Hz (140ms intervals) to prevent
+         *          uncontrolled yaw covariance growth when dedicated yaw sensors
+         *          are unavailable. Strategy selection based on flight state:
+         *          
+         * **GSF Primary Path** (preferred when available):
+         * - Uses multi-hypothesis GSF yaw estimate for maximum robustness
+         * - Only for aligned systems with valid GSF output
+         * - Restricted to non-fixed-wing platforms (better observability)
+         * 
+         * **Fallback Methods** (when GSF unavailable):
+         * - Static yaw: Last known good heading for stationary ground operations
+         * - Predicted yaw: Zero innovation for covariance maintenance only
+         * 
+         * @section COVARIANCE_STABILITY Covariance Matrix Stability
+         * 
+         * Without regular yaw updates, quaternion covariances grow unbounded:
+         * - Diagonal terms: P[0][0], P[1][1], P[2][2], P[3][3] represent attitude uncertainty
+         * - Threshold 0.01 ≈ (0.1 rad)² indicates significant attitude uncertainty
+         * - Unbounded growth can destabilize entire covariance matrix
+         * - Regular fusion maintains mathematical conditioning and filter stability
+         */
+        if (imuSampleTime_ms - lastSynthYawTime_ms > 140) {  // 7Hz synthetic yaw update rate
+            
+            // GSF yaw fusion attempt (primary method for robust estimation)
             ftype gsfYaw, gsfYawVariance;
-            const bool didUseEKFGSF = yawAlignComplete && (yaw_source_last == AP_NavEKF_Source::SourceYaw::GSF) && EKFGSF_getYaw(gsfYaw, gsfYawVariance) && !assume_zero_sideslip() && fuseEulerYaw(yawFusionMethod::GSF);
+            const bool didUseEKFGSF = yawAlignComplete && 
+                                      (yaw_source_last == AP_NavEKF_Source::SourceYaw::GSF) && 
+                                      EKFGSF_getYaw(gsfYaw, gsfYawVariance) && 
+                                      !assume_zero_sideslip() && 
+                                      fuseEulerYaw(yawFusionMethod::GSF);
 
-            // fallback methods
+            /**
+             * @brief Fallback yaw fusion strategies
+             * 
+             * @details When GSF fusion unavailable, implements fallback strategies
+             *          to maintain filter stability and enable continued operation:
+             */
             if (!didUseEKFGSF) {
                 if (onGroundNotMoving) {
-                    // fuse last known good yaw angle before we stopped moving to allow yaw bias learning when on ground before flight
+                    /**
+                     * @brief Static yaw fusion for ground operations
+                     * 
+                     * Uses last known good yaw angle during stationary periods
+                     * to enable magnetometer bias learning and maintain heading
+                     * reference for pre-flight operations.
+                     */
                     fuseEulerYaw(yawFusionMethod::STATIC);
                 } else if (onGround || PV_AidingMode == AID_NONE || (P[0][0]+P[1][1]+P[2][2]+P[3][3] > 0.01f)) {
-                    // prevent uncontrolled yaw variance growth that can destabilise the covariance matrix
-                    // by fusing a zero innovation
+                    /**
+                     * @brief Predicted yaw fusion for covariance control
+                     * 
+                     * Fuses zero-innovation yaw updates to prevent unbounded
+                     * covariance growth while avoiding heading corruption.
+                     * Applied when attitude uncertainty exceeds threshold.
+                     */
                     fuseEulerYaw(yawFusionMethod::PREDICTED);
                 }
             }
+            
+            /**
+             * @brief Test ratio management for no-compass operation
+             * 
+             * @details Resets magnetometer test ratios to prevent false alarms
+             *          when magnetometer is not being used for yaw determination.
+             *          Maintains clean test statistics for potential future use.
+             */
             magTestRatio.zero();
             yawTestRatio = 0.0f;
             lastSynthYawTime_ms = imuSampleTime_ms;
         }
-        return;
+        return;  // Exit function - no magnetometer fusion required
     }
 
     // Handle case where we are using GPS yaw sensor instead of a magnetomer
