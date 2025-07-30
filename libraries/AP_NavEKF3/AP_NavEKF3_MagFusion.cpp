@@ -2077,69 +2077,321 @@ void NavEKF3_core::FuseMagnetometer()
         return;                     // Abort fusion - critical safety measure
     }
 
-    // Y axis
+    /**
+     * **Y-Axis Innovation Variance Calculation**
+     * 
+     * Computes the innovation variance for the Y-axis magnetometer component
+     * using the measurement Jacobian and full covariance matrix.
+     * 
+     * **Mathematical Foundation:**
+     * The Y-axis measurement model relates to body-frame Y magnetometer:
+     * ```
+     * magY_body = DCM[1,:] * [magN, magE, magD] + magYbias
+     * ```
+     * 
+     * **Jacobian Structure:**
+     * - Body frame mag bias state (P[20][20]): Direct 1:1 relationship
+     * - Quaternion states: Complex trigonometric coupling through DCM
+     * - Earth field states: Rotational coupling through attitude quaternion
+     * 
+     * **Variance Components:**
+     * - Direct bias uncertainty: P[20][20] contribution
+     * - Earth field rotation uncertainty through quaternion covariance
+     * - Cross-coupling between attitude and magnetic field uncertainties
+     * 
+     * This calculation follows the standard EKF innovation variance formula:
+     * S = H * P * H^T + R
+     * where H is the observation Jacobian matrix.
+     */
+    // Y axis innovation variance calculation (auto-generated from symbolic derivation)
     varInnovMag[1] = (P[20][20] + R_MAG + P[0][20]*SH_MAG[2] + P[1][20]*SH_MAG[1] + P[2][20]*SH_MAG[0] - P[17][20]*(SH_MAG[3] - SH_MAG[4] + SH_MAG[5] - SH_MAG[6]) - (2.0f*q0*q3 - 2.0f*q1*q2)*(P[20][16] + P[0][16]*SH_MAG[2] + P[1][16]*SH_MAG[1] + P[2][16]*SH_MAG[0] - P[17][16]*(SH_MAG[3] - SH_MAG[4] + SH_MAG[5] - SH_MAG[6]) - P[16][16]*(2.0f*q0*q3 - 2.0f*q1*q2) + P[18][16]*(2.0f*q0*q1 + 2.0f*q2*q3) - P[3][16]*(SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2)) + (2.0f*q0*q1 + 2.0f*q2*q3)*(P[20][18] + P[0][18]*SH_MAG[2] + P[1][18]*SH_MAG[1] + P[2][18]*SH_MAG[0] - P[17][18]*(SH_MAG[3] - SH_MAG[4] + SH_MAG[5] - SH_MAG[6]) - P[16][18]*(2.0f*q0*q3 - 2.0f*q1*q2) + P[18][18]*(2.0f*q0*q1 + 2.0f*q2*q3) - P[3][18]*(SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2)) - (SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2)*(P[20][3] + P[0][3]*SH_MAG[2] + P[1][3]*SH_MAG[1] + P[2][3]*SH_MAG[0] - P[17][3]*(SH_MAG[3] - SH_MAG[4] + SH_MAG[5] - SH_MAG[6]) - P[16][3]*(2.0f*q0*q3 - 2.0f*q1*q2) + P[18][3]*(2.0f*q0*q1 + 2.0f*q2*q3) - P[3][3]*(SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2)) - P[16][20]*(2.0f*q0*q3 - 2.0f*q1*q2) + P[18][20]*(2.0f*q0*q1 + 2.0f*q2*q3) + SH_MAG[2]*(P[20][0] + P[0][0]*SH_MAG[2] + P[1][0]*SH_MAG[1] + P[2][0]*SH_MAG[0] - P[17][0]*(SH_MAG[3] - SH_MAG[4] + SH_MAG[5] - SH_MAG[6]) - P[16][0]*(2.0f*q0*q3 - 2.0f*q1*q2) + P[18][0]*(2.0f*q0*q1 + 2.0f*q2*q3) - P[3][0]*(SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2)) + SH_MAG[1]*(P[20][1] + P[0][1]*SH_MAG[2] + P[1][1]*SH_MAG[1] + P[2][1]*SH_MAG[0] - P[17][1]*(SH_MAG[3] - SH_MAG[4] + SH_MAG[5] - SH_MAG[6]) - P[16][1]*(2.0f*q0*q3 - 2.0f*q1*q2) + P[18][1]*(2.0f*q0*q1 + 2.0f*q2*q3) - P[3][1]*(SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2)) + SH_MAG[0]*(P[20][2] + P[0][2]*SH_MAG[2] + P[1][2]*SH_MAG[1] + P[2][2]*SH_MAG[0] - P[17][2]*(SH_MAG[3] - SH_MAG[4] + SH_MAG[5] - SH_MAG[6]) - P[16][2]*(2.0f*q0*q3 - 2.0f*q1*q2) + P[18][2]*(2.0f*q0*q1 + 2.0f*q2*q3) - P[3][2]*(SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2)) - (SH_MAG[3] - SH_MAG[4] + SH_MAG[5] - SH_MAG[6])*(P[20][17] + P[0][17]*SH_MAG[2] + P[1][17]*SH_MAG[1] + P[2][17]*SH_MAG[0] - P[17][17]*(SH_MAG[3] - SH_MAG[4] + SH_MAG[5] - SH_MAG[6]) - P[16][17]*(2.0f*q0*q3 - 2.0f*q1*q2) + P[18][17]*(2.0f*q0*q1 + 2.0f*q2*q3) - P[3][17]*(SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2)) - P[3][20]*(SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2));
+    
+    /**
+     * **Y-Axis Numerical Conditioning Check**
+     * 
+     * **Critical Validation**: The innovation variance must exceed the minimum
+     * measurement variance to prevent mathematical instability in the Kalman gain.
+     * 
+     * **Physical Interpretation**: If variance < R_MAG, it indicates either:
+     * - Numerical precision errors in variance calculation
+     * - Covariance matrix approaching singularity
+     * - Invalid Jacobian computation due to extreme attitudes
+     * 
+     * **Safety Response**: Same emergency protocol as X-axis to maintain system integrity.
+     */
     if (varInnovMag[1] >= R_MAG) {
-        faultStatus.bad_ymag = false;
+        faultStatus.bad_ymag = false;    // Y-axis numerically healthy
     } else {
-        // the calculation is badly conditioned, so we cannot perform fusion on this step
-        // we reset the covariance matrix and try again next measurement
-        CovarianceInit();
-        faultStatus.bad_ymag = true;
-        return;
+        /**
+         * **Y-Axis Numerical Failure Recovery**
+         * 
+         * **Emergency Protocol**: Identical to X-axis failure response.
+         * Covariance reset prevents corruption of other state estimates.
+         * Y-axis marked as failed to exclude from this fusion cycle.
+         */
+        CovarianceInit();           // Reset covariance to stable state
+        faultStatus.bad_ymag = true; // Mark Y-axis as numerically failed
+        return;                     // Abort fusion - critical safety measure
     }
 
-    // Z axis
+    /**
+     * **Z-Axis Innovation Variance Calculation**
+     * 
+     * Computes the innovation variance for the Z-axis (vertical) magnetometer
+     * component, which is typically aligned with Earth's magnetic field vertical component.
+     * 
+     * **Special Significance of Z-Axis:**
+     * The Z-axis measurement is particularly important for:
+     * - Magnetic inclination angle validation
+     * - Detection of ferromagnetic interference (which often affects vertical field)
+     * - Validation of Earth field model accuracy (especially magnetic dip)
+     * 
+     * **Mathematical Foundation:**
+     * ```
+     * magZ_body = DCM[2,:] * [magN, magE, magD] + magZbias
+     * ```
+     * 
+     * **Measurement Sensitivity:**
+     * Z-axis is most sensitive to:
+     * - Roll and pitch attitude errors (through DCM rotation)
+     * - Earth magnetic field D component accuracy
+     * - Local magnetic anomalies affecting vertical field
+     */
+    // Z axis innovation variance calculation (auto-generated from symbolic derivation)
     varInnovMag[2] = (P[21][21] + R_MAG + P[0][21]*SH_MAG[1] - P[1][21]*SH_MAG[2] + P[3][21]*SH_MAG[0] + P[18][21]*(SH_MAG[3] - SH_MAG[4] - SH_MAG[5] + SH_MAG[6]) + (2.0f*q0*q2 + 2.0f*q1*q3)*(P[21][16] + P[0][16]*SH_MAG[1] - P[1][16]*SH_MAG[2] + P[3][16]*SH_MAG[0] + P[18][16]*(SH_MAG[3] - SH_MAG[4] - SH_MAG[5] + SH_MAG[6]) + P[16][16]*(2.0f*q0*q2 + 2.0f*q1*q3) - P[17][16]*(2.0f*q0*q1 - 2.0f*q2*q3) + P[2][16]*(SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2)) - (2.0f*q0*q1 - 2.0f*q2*q3)*(P[21][17] + P[0][17]*SH_MAG[1] - P[1][17]*SH_MAG[2] + P[3][17]*SH_MAG[0] + P[18][17]*(SH_MAG[3] - SH_MAG[4] - SH_MAG[5] + SH_MAG[6]) + P[16][17]*(2.0f*q0*q2 + 2.0f*q1*q3) - P[17][17]*(2.0f*q0*q1 - 2.0f*q2*q3) + P[2][17]*(SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2)) + (SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2)*(P[21][2] + P[0][2]*SH_MAG[1] - P[1][2]*SH_MAG[2] + P[3][2]*SH_MAG[0] + P[18][2]*(SH_MAG[3] - SH_MAG[4] - SH_MAG[5] + SH_MAG[6]) + P[16][2]*(2.0f*q0*q2 + 2.0f*q1*q3) - P[17][2]*(2.0f*q0*q1 - 2.0f*q2*q3) + P[2][2]*(SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2)) + P[16][21]*(2.0f*q0*q2 + 2.0f*q1*q3) - P[17][21]*(2.0f*q0*q1 - 2.0f*q2*q3) + SH_MAG[1]*(P[21][0] + P[0][0]*SH_MAG[1] - P[1][0]*SH_MAG[2] + P[3][0]*SH_MAG[0] + P[18][0]*(SH_MAG[3] - SH_MAG[4] - SH_MAG[5] + SH_MAG[6]) + P[16][0]*(2.0f*q0*q2 + 2.0f*q1*q3) - P[17][0]*(2.0f*q0*q1 - 2.0f*q2*q3) + P[2][0]*(SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2)) - SH_MAG[2]*(P[21][1] + P[0][1]*SH_MAG[1] - P[1][1]*SH_MAG[2] + P[3][1]*SH_MAG[0] + P[18][1]*(SH_MAG[3] - SH_MAG[4] - SH_MAG[5] + SH_MAG[6]) + P[16][1]*(2.0f*q0*q2 + 2.0f*q1*q3) - P[17][1]*(2.0f*q0*q1 - 2.0f*q2*q3) + P[2][1]*(SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2)) + SH_MAG[0]*(P[21][3] + P[0][3]*SH_MAG[1] - P[1][3]*SH_MAG[2] + P[3][3]*SH_MAG[0] + P[18][3]*(SH_MAG[3] - SH_MAG[4] - SH_MAG[5] + SH_MAG[6]) + P[16][3]*(2.0f*q0*q2 + 2.0f*q1*q3) - P[17][3]*(2.0f*q0*q1 - 2.0f*q2*q3) + P[2][3]*(SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2)) + (SH_MAG[3] - SH_MAG[4] - SH_MAG[5] + SH_MAG[6])*(P[21][18] + P[0][18]*SH_MAG[1] - P[1][18]*SH_MAG[2] + P[3][18]*SH_MAG[0] + P[18][18]*(SH_MAG[3] - SH_MAG[4] - SH_MAG[5] + SH_MAG[6]) + P[16][18]*(2.0f*q0*q2 + 2.0f*q1*q3) - P[17][18]*(2.0f*q0*q1 - 2.0f*q2*q3) + P[2][18]*(SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2)) + P[2][21]*(SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2));
+    
+    /**
+     * **Z-Axis Numerical Conditioning Check**
+     * 
+     * **Final Axis Validation**: Completes the three-axis numerical health assessment.
+     * Z-axis failures are often indicative of severe magnetic interference or
+     * significant Earth field model errors.
+     */
     if (varInnovMag[2] >= R_MAG) {
-        faultStatus.bad_zmag = false;
+        faultStatus.bad_zmag = false;    // Z-axis numerically healthy
     } else {
-        // the calculation is badly conditioned, so we cannot perform fusion on this step
-        // we reset the covariance matrix and try again next measurement
-        CovarianceInit();
-        faultStatus.bad_zmag = true;
-        return;
+        /**
+         * **Z-Axis Numerical Failure Recovery**
+         * 
+         * **Critical Implication**: Z-axis variance failure often indicates
+         * severe magnetic environment issues that affect all three axes.
+         * Complete covariance reset and fusion abort is the safest response.
+         */
+        CovarianceInit();           // Reset covariance to stable state
+        faultStatus.bad_zmag = true; // Mark Z-axis as numerically failed
+        return;                     // Abort fusion - critical safety measure
     }
 
-    // calculate the innovation test ratios
+    /**
+     * **Innovation Test Ratio Calculation and Gating**
+     * 
+     * **Statistical Validation**: Computes normalized innovation test statistics
+     * for outlier detection and magnetometer health assessment.
+     * 
+     * **Mathematical Basis:**
+     * The test ratio follows a chi-squared distribution under the null hypothesis
+     * that the measurement is consistent with the predicted state:
+     * 
+     * ```
+     * testRatio = innovation² / (gate_threshold² * variance)
+     * ```
+     * 
+     * **Innovation Gating Logic:**
+     * - testRatio < 1.0: Measurement passes consistency check
+     * - testRatio ≥ 1.0: Measurement rejected as outlier
+     * 
+     * **Gate Threshold Determination:**
+     * - Uses configurable _magInnovGate parameter (typically 3-5 sigma)
+     * - Minimum gate of 1.0 prevents over-restrictive rejection
+     * - Scale factor 0.01 provides parameter resolution in centi-units
+     * 
+     * **Adaptive Gating Benefits:**
+     * - Larger gates allow operation in magnetically noisy environments
+     * - Smaller gates provide tighter validation for precision applications
+     * - Real-time adjustment capability for varying magnetic conditions
+     */
+    // Calculate innovation test ratios for all three magnetometer axes
     for (uint8_t i = 0; i<=2; i++) {
         magTestRatio[i] = sq(innovMag[i]) / (sq(MAX(0.01f * (ftype)frontend->_magInnovGate, 1.0f)) * varInnovMag[i]);
     }
 
-    // check the last values from all components and set magnetometer health accordingly
+    /**
+     * **Composite Magnetometer Health Assessment**
+     * 
+     * **Multi-Axis Validation**: Magnetometer is considered healthy only if
+     * ALL three axes pass their individual innovation gates simultaneously.
+     * 
+     * **Logic Rationale:**
+     * - Single-axis failure may indicate component-specific issues
+     * - Multi-axis failure suggests systematic magnetic interference
+     * - Requires unanimous axis agreement for fusion acceptance
+     * 
+     * **Health Status Impact:**
+     * - healthy = true: Proceed with sequential three-axis fusion
+     * - healthy = false: Abort fusion, preserve current magnetic field states
+     * 
+     * **Cross-Reference**: See compass calibration procedures in AP_Compass
+     * for magnetic interference mitigation techniques.
+     */
     magHealth = (magTestRatio[0] < 1.0f && magTestRatio[1] < 1.0f && magTestRatio[2] < 1.0f);
 
-    // if the magnetometer is unhealthy, do not proceed further
+    /**
+     * **Early Termination for Unhealthy Magnetometer**
+     * 
+     * **Safety Protocol**: If magnetometer fails innovation gating,
+     * abort fusion immediately to prevent corrupted state estimates.
+     * 
+     * **Alternative Actions**: System will:
+     * - Maintain current magnetic field state estimates
+     * - Continue using other yaw sources (GPS, GSF) if available
+     * - Trigger magnetic anomaly detection and compass switching logic
+     * 
+     * **Recovery Path**: Magnetometer health will be re-evaluated on
+     * subsequent measurement cycles when magnetic conditions improve.
+     */
     if (!magHealth) {
-        return;
+        return;     // Abort fusion - magnetometer data inconsistent
     }
 
-    Vector24 H_MAG;
+    /**
+     * **Sequential Three-Axis Magnetometer Fusion Implementation**
+     * 
+     * **Algorithm Overview**: Performs sequential fusion of X, Y, and Z magnetometer
+     * components in separate update cycles. This approach treats axes as uncorrelated
+     * measurements, enabling computational efficiency while maintaining filter stability.
+     * 
+     * **Sequential vs. Simultaneous Fusion Trade-offs:**
+     * 
+     * **Advantages of Sequential Approach:**
+     * - Reduced computational complexity: O(n) vs O(n³) for simultaneous
+     * - Numerical stability: Smaller matrix operations reduce conditioning errors  
+     * - Modular debugging: Individual axis failures can be isolated and handled
+     * - Memory efficiency: Single Jacobian vector vs full measurement matrix
+     * 
+     * **Assumptions in Sequential Method:**
+     * - Magnetometer axis measurement errors are uncorrelated
+     * - State propagation between axis fusions is negligible (valid for high-rate EKF)
+     * - Innovation sequence is statistically independent
+     * 
+     * **Mathematical Foundation:**
+     * For each axis i ∈ {X, Y, Z}:
+     * ```
+     * Innovation:    ν_i = measurement_i - prediction_i
+     * Jacobian:      H_i = ∂h_i/∂x (measurement function partial derivatives)
+     * Innovation S:  S_i = H_i * P * H_i^T + R_i
+     * Kalman Gain:   K_i = P * H_i^T * S_i^(-1)
+     * State Update:  x = x + K_i * ν_i
+     * Covariance:    P = (I - K_i * H_i) * P
+     * ```
+     * 
+     * **Load Balancing**: The magFusePerformed flag signals other fusion processes
+     * to avoid computationally expensive operations on the same time step.
+     */
+    Vector24 H_MAG;     // Measurement Jacobian vector (24-state EKF)
+    
+    // **Sequential axis fusion loop: Process X, Y, Z magnetometer components**
     for (uint8_t obsIndex = 0; obsIndex <= 2; obsIndex++) {
 
+        /**
+         * **X-AXIS MAGNETOMETER FUSION (obsIndex = 0)**
+         * 
+         * **Physical Interpretation**: X-axis magnetometer measures the component
+         * of Earth's magnetic field along the vehicle's forward (nose) direction.
+         * 
+         * **Measurement Model**: 
+         * ```
+         * magX_measured = DCM[0,:] * [magN, magE, magD] + magXbias + noise
+         * ```
+         * 
+         * **State Dependencies:**
+         * - Quaternion [q0,q1,q2,q3]: Defines vehicle attitude and DCM rotation
+         * - Earth field [magN,magE,magD]: North, East, Down magnetic field components
+         * - Body bias [magXbias]: Hard iron offset specific to X-axis sensor
+         * 
+         * **Jacobian Structure**: Only non-zero elements are included for efficiency
+         * - States 0-3: Quaternion partial derivatives (complex trigonometric)
+         * - States 16-18: Earth field partial derivatives (DCM rotation terms)
+         * - State 19: X-axis bias partial derivative (unity gain)
+         * - States 20-21: Y,Z bias terms (zero - no cross-coupling assumed)
+         */
         if (obsIndex == 0) {
-
+            
+            // Initialize Jacobian vector with zeros
             for (uint8_t i = 0; i<=stateIndexLim; i++) H_MAG[i] = 0.0f;
-            H_MAG[0] = SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2;
-            H_MAG[1] = SH_MAG[0];
-            H_MAG[2] = -SH_MAG[1];
-            H_MAG[3] = SH_MAG[2];
-            H_MAG[16] = SH_MAG[5] - SH_MAG[4] - SH_MAG[3] + SH_MAG[6];
-            H_MAG[17] = 2.0f*q0*q3 + 2.0f*q1*q2;
-            H_MAG[18] = 2.0f*q1*q3 - 2.0f*q0*q2;
-            H_MAG[19] = 1.0f;
-            H_MAG[20] = 0.0f;
-            H_MAG[21] = 0.0f;
+            
+            /**
+             * **X-Axis Measurement Jacobian Components**
+             * 
+             * These partial derivatives define how the X-axis magnetometer measurement
+             * changes with respect to each state variable. Generated using symbolic
+             * mathematics toolbox for exact derivatives.
+             * 
+             * **Quaternion Derivatives (H_MAG[0-3]):**
+             * - Capture attitude sensitivity of magnetic field rotation
+             * - Include complex trigonometric combinations from DCM elements
+             * - Terms like (SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2) represent
+             *   combined effects of multiple quaternion components
+             * 
+             * **Earth Field Derivatives (H_MAG[16-18]):**
+             * - H_MAG[16]: ∂magX/∂magN (North field component influence)
+             * - H_MAG[17]: ∂magX/∂magE (East field component influence)  
+             * - H_MAG[18]: ∂magX/∂magD (Down field component influence)
+             * 
+             * **Bias Derivatives (H_MAG[19-21]):**
+             * - H_MAG[19] = 1.0f: Direct X-bias contribution
+             * - H_MAG[20] = 0.0f: No Y-bias cross-coupling
+             * - H_MAG[21] = 0.0f: No Z-bias cross-coupling
+             */
+            H_MAG[0] = SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2;      // ∂magX/∂q0
+            H_MAG[1] = SH_MAG[0];                                  // ∂magX/∂q1
+            H_MAG[2] = -SH_MAG[1];                                 // ∂magX/∂q2
+            H_MAG[3] = SH_MAG[2];                                  // ∂magX/∂q3
+            H_MAG[16] = SH_MAG[5] - SH_MAG[4] - SH_MAG[3] + SH_MAG[6];  // ∂magX/∂magN
+            H_MAG[17] = 2.0f*q0*q3 + 2.0f*q1*q2;                 // ∂magX/∂magE
+            H_MAG[18] = 2.0f*q1*q3 - 2.0f*q0*q2;                 // ∂magX/∂magD
+            H_MAG[19] = 1.0f;                                      // ∂magX/∂magXbias
+            H_MAG[20] = 0.0f;                                      // ∂magX/∂magYbias (no coupling)
+            H_MAG[21] = 0.0f;                                      // ∂magX/∂magZbias (no coupling)
 
-            // calculate Kalman gain
+            /**
+             * **X-Axis Kalman Gain Calculation**
+             * 
+             * **Intermediate Variables (SK_MX)**: Pre-computed terms that appear
+             * multiple times in the Kalman gain equations. This optimization reduces
+             * computational load and improves numerical precision.
+             * 
+             * **Gain Formula**: K = P * H^T * S^(-1)
+             * where S^(-1) = 1/varInnovMag[0] has been pre-computed as SK_MX[0]
+             * 
+             * **Symbolic Helpers**: SK_MX[1-4] contain commonly repeated expressions
+             * from the auto-generated symbolic derivation, improving code efficiency
+             * while maintaining mathematical accuracy.
+             */
             const Vector5 SK_MX {
-                1.0f / varInnovMag[0],
-                SH_MAG[3] + SH_MAG[4] - SH_MAG[5] - SH_MAG[6],
-                SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2,
-                2.0f*q0*q2 - 2.0f*q1*q3,
-                2.0f*q0*q3 + 2.0f*q1*q2
+                1.0f / varInnovMag[0],                            // Innovation variance inverse
+                SH_MAG[3] + SH_MAG[4] - SH_MAG[5] - SH_MAG[6],  // Earth field X Jacobian term
+                SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2,           // Quaternion q0 Jacobian term
+                2.0f*q0*q2 - 2.0f*q1*q3,                        // Quaternion rotation term 1
+                2.0f*q0*q3 + 2.0f*q1*q2                         // Quaternion rotation term 2
             };
 
+            /**
+             * **X-Axis Kalman Gain Vector Computation**
+             * 
+             * Calculates optimal weighting for each state based on covariance and measurement Jacobian.
+             * Each Kfusion[i] represents how much state i should be adjusted based on X-axis magnetometer innovation.
+             * 
+             * **Mathematical Structure**: Kfusion[i] = SK_MX[0] * (P[i,:] * H_MAG[:])
+             * where P[i,:] is row i of covariance matrix and H_MAG[:] is measurement Jacobian.
+             * 
+             * **State Categories**:
+             * - States 0-9: Core navigation states (quaternion, velocity, position, gyro bias)
+             * - States 10-12: Delta angle bias states (conditional on inhibitDelAngBiasStates)
+             * - States 13-15: Delta velocity bias states (conditional on inhibitDelVelBiasStates)  
+             * - States 16-21: Magnetic field states (conditional on inhibitMagStates)
+             * - States 22-23: Wind states (conditional on inhibitWindStates)
+             */
+            // Core navigation state Kalman gains (always computed)
             Kfusion[0] = SK_MX[0]*(P[0][19] + P[0][1]*SH_MAG[0] - P[0][2]*SH_MAG[1] + P[0][3]*SH_MAG[2] + P[0][0]*SK_MX[2] - P[0][16]*SK_MX[1] + P[0][17]*SK_MX[4] - P[0][18]*SK_MX[3]);
             Kfusion[1] = SK_MX[0]*(P[1][19] + P[1][1]*SH_MAG[0] - P[1][2]*SH_MAG[1] + P[1][3]*SH_MAG[2] + P[1][0]*SK_MX[2] - P[1][16]*SK_MX[1] + P[1][17]*SK_MX[4] - P[1][18]*SK_MX[3]);
             Kfusion[2] = SK_MX[0]*(P[2][19] + P[2][1]*SH_MAG[0] - P[2][2]*SH_MAG[1] + P[2][3]*SH_MAG[2] + P[2][0]*SK_MX[2] - P[2][16]*SK_MX[1] + P[2][17]*SK_MX[4] - P[2][18]*SK_MX[3]);
