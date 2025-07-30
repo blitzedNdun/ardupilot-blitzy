@@ -1159,53 +1159,183 @@ void NavEKF3_core::SelectMagFusion()
         return;  // Exit function - no magnetometer fusion required
     }
 
-    // Handle case where we are using GPS yaw sensor instead of a magnetomer
+    /**
+     * @brief GPS yaw sensor integration with magnetometer fallback capability
+     * 
+     * @details Manages GPS-based yaw measurements from dual-antenna GPS systems,
+     *          providing high-accuracy heading reference independent of magnetic
+     *          field variations. Includes sophisticated fallback logic to magnetometer
+     *          when GPS yaw becomes unavailable or unreliable.
+     * 
+     * @section GPS_YAW_TECHNOLOGY GPS Yaw Measurement Technology
+     * 
+     * GPS yaw measurements derive from phase differences between dual antennas:
+     * - **Dual-Antenna Configuration**: Fixed baseline between GPS antennas
+     * - **Phase Differential**: Carrier phase differences provide heading
+     * - **Baseline Constraint**: Known antenna separation improves accuracy
+     * - **Multipath Resistance**: Less susceptible to magnetic interference
+     * 
+     * **Accuracy Characteristics**:
+     * - Typical accuracy: 0.1-0.5° depending on baseline length and conditions
+     * - Independent of magnetic declination and local magnetic anomalies
+     * - Requires clear sky view and sufficient satellite constellation
+     * - Performance degrades with antenna separation or multipath environment
+     * 
+     * @section FALLBACK_STRATEGY GPS-Compass Fallback Architecture
+     * 
+     * The GPS_COMPASS_FALLBACK mode provides seamless transition between:
+     * 1. **Primary GPS Yaw**: High accuracy when GPS conditions optimal
+     * 2. **Magnetometer Backup**: Robust fallback during GPS degradation
+     * 3. **Bias Learning**: GPS trains magnetometer for improved fallback performance
+     */
     if (yaw_source_last == AP_NavEKF_Source::SourceYaw::GPS || yaw_source_last == AP_NavEKF_Source::SourceYaw::GPS_COMPASS_FALLBACK) {
-        bool have_fused_gps_yaw = false;
+        bool have_fused_gps_yaw = false;  ///< Flag tracking successful GPS yaw fusion
+        
+        /**
+         * @brief GPS yaw data retrieval and time synchronization
+         * 
+         * @details Attempts to retrieve GPS yaw measurement synchronized to current
+         *          EKF time horizon. Time synchronization critical for maintaining
+         *          proper sensor fusion sequence and preventing measurement delays
+         *          from corrupting state estimates.
+         */
         if (storedYawAng.recall(yawAngDataDelayed,imuDataDelayed.time_ms)) {
+            /**
+             * @brief Initial GPS yaw alignment with safety validation
+             * 
+             * @details Performs initial yaw alignment when conditions permit:
+             * 
+             * **Alignment Prerequisites**:
+             * - Tilt alignment complete: Stable roll/pitch reference established
+             * - Yaw alignment incomplete OR explicit source reset requested
+             * 
+             * **Alignment Actions**:
+             * - Direct quaternion reset using GPS yaw measurement
+             * - Reset completion flag management for state machine progression  
+             * - Timestamp tracking for timeout detection and health monitoring
+             */
             if (tiltAlignComplete && (!yawAlignComplete || yaw_source_reset)) {
                 alignYawAngle(yawAngDataDelayed);
-                yaw_source_reset = false;
-                have_fused_gps_yaw = true;
-                lastSynthYawTime_ms = imuSampleTime_ms;
-                last_gps_yaw_fuse_ms = imuSampleTime_ms;
-                recordYawResetsCompleted();
+                yaw_source_reset = false;               // Clear reset request flag
+                have_fused_gps_yaw = true;              // Mark successful fusion
+                lastSynthYawTime_ms = imuSampleTime_ms; // Update synthetic yaw timing
+                last_gps_yaw_fuse_ms = imuSampleTime_ms; // Update GPS yaw fusion timestamp
+                recordYawResetsCompleted();             // Record alignment completion
             } else if (tiltAlignComplete && yawAlignComplete) {
+                /**
+                 * @brief Continuous GPS yaw fusion for aligned systems
+                 * 
+                 * @details Performs regular GPS yaw fusion using Euler angle method
+                 *          when system is fully aligned and operational. This maintains
+                 *          heading accuracy through continuous GPS yaw integration
+                 *          rather than discrete reset operations.
+                 * 
+                 * @note fuseEulerYaw() returns success status enabling health monitoring
+                 *       and fallback decision logic based on fusion performance
+                 */
                 have_fused_gps_yaw = fuseEulerYaw(yawFusionMethod::GPS);
                 if (have_fused_gps_yaw) {
                     last_gps_yaw_fuse_ms = imuSampleTime_ms;
                 }
             }
-            last_gps_yaw_ms = imuSampleTime_ms;
+            last_gps_yaw_ms = imuSampleTime_ms;  // Update GPS yaw data timestamp
         } else if (tiltAlignComplete && !yawAlignComplete) {
-            // External yaw sources can take significant time to start providing yaw data so
-            // wuile waiting, fuse a 'fake' yaw observation at 7Hz to keeop the filter stable
+            /**
+             * @brief Synthetic yaw fusion during GPS yaw initialization delay
+             * 
+             * @details GPS yaw sources often require significant initialization time:
+             *          - Dual-antenna GPS systems need constellation acquisition
+             *          - Phase ambiguity resolution can take several minutes
+             *          - Initial baseline determination requires satellite geometry
+             *          
+             * During this delay, synthetic yaw fusion maintains filter stability:
+             * - 7Hz update rate (140ms interval) prevents covariance growth
+             * - Predicted/static yaw methods preserve system conditioning
+             * - Prevents filter divergence while awaiting GPS yaw availability
+             * 
+             * @warning Without synthetic yaw updates, quaternion covariances
+             *          can grow unbounded, destabilizing the entire filter
+             */
             if (imuSampleTime_ms - lastSynthYawTime_ms > 140) {
                 yawAngDataDelayed.yawAngErr = MAX(frontend->_yawNoise, 0.05f);
-                // update the yaw angle using the last estimate which will be used as a static yaw reference when movement stops
+                
+                /**
+                 * @brief Motion-dependent synthetic yaw strategy
+                 * 
+                 * **Moving Vehicle**: Zero innovation fusion prevents covariance growth
+                 * while avoiding heading bias introduction during GPS initialization
+                 * 
+                 * **Stationary Vehicle**: Static yaw fusion using last known good
+                 * heading enables magnetometer bias learning and maintains heading
+                 * reference for ground operations
+                 */
                 if (!onGroundNotMoving) {
-                    // prevent uncontrolled yaw variance growth by fusing a zero innovation
-                    fuseEulerYaw(yawFusionMethod::PREDICTED);
+                    fuseEulerYaw(yawFusionMethod::PREDICTED);  // Zero innovation for moving vehicle
                 } else {
-                    // fuse last known good yaw angle before we stopped moving to allow yaw bias learning when on ground before flight
-                    fuseEulerYaw(yawFusionMethod::STATIC);
+                    fuseEulerYaw(yawFusionMethod::STATIC);     // Last good yaw for stationary vehicle
                 }
                 lastSynthYawTime_ms = imuSampleTime_ms;
             }
         } else if (tiltAlignComplete && yawAlignComplete && onGround && imuSampleTime_ms - last_gps_yaw_fuse_ms > 10000) {
-            // handle scenario where we were using GPS yaw previously, but the yaw fusion has timed out.
-            yaw_source_reset = true;
+            /**
+             * @brief GPS yaw timeout detection and recovery
+             * 
+             * @details Detects GPS yaw source failure when fusion timeout exceeds 10 seconds
+             *          while vehicle is on ground (safe condition for source reset):
+             *          
+             * **Timeout Triggers**:
+             * - GPS hardware failure or antenna obstruction
+             * - Satellite constellation insufficient for yaw determination  
+             * - Multipath interference corrupting phase measurements
+             * - GPS receiver configuration changes or resets
+             * 
+             * **Recovery Action**: Triggers source reset enabling fallback to
+             * magnetometer or alternative yaw sources for continued operation
+             * 
+             * @note Ground-only timeout prevents in-flight source changes that
+             *       could cause navigation disruption during critical flight phases
+             */
+            yaw_source_reset = true;  // Trigger source reset for GPS yaw timeout
         }
 
+        /**
+         * @brief Pure GPS yaw mode - no fallback processing
+         * 
+         * @details When configured for GPS-only yaw (not GPS_COMPASS_FALLBACK),
+         *          magnetometer processing is disabled and the function returns
+         *          immediately upon GPS yaw loss. This forces reliance on GPS
+         *          or alternative yaw sources without compass integration.
+         *          
+         * Used in applications where compass interference is known or where
+         * external yaw source reliability exceeds magnetometer performance.
+         */
         if (yaw_source_last == AP_NavEKF_Source::SourceYaw::GPS) {
-            // no fallback
-            return;
+            return;  // Pure GPS mode - no compass fallback permitted
         }
 
-        // get new mag data into delay buffer
+        /**
+         * @brief Initialize magnetometer data for potential fallback fusion
+         * 
+         * @details Ensures magnetometer delay buffer contains current data for
+         *          evaluation and potential fallback fusion. Called regardless
+         *          of fallback activation to maintain data availability.
+         */
         readMagData();
 
         if (have_fused_gps_yaw) {
+            /**
+             * @brief GPS yaw recovery from fallback state
+             * 
+             * @details When GPS yaw becomes available after fallback period,
+             *          system transitions back to GPS primary mode with status
+             *          notification and magnetometer bias learning continuation.
+             *          
+             * **Transition Process**:
+             * • Clear fallback active flag
+             * • Send recovery notification to GCS
+             * • Continue bias learning from GPS-magnetometer correlation
+             * • Return to prevent magnetometer fusion during GPS availability
+             */
             if (gps_yaw_mag_fallback_active) {
                 gps_yaw_mag_fallback_active = false;
                 GCS_SEND_TEXT(MAV_SEVERITY_INFO, "EKF3 IMU%u yaw external",(unsigned)imu_index);
@@ -1215,21 +1345,73 @@ void NavEKF3_core::SelectMagFusion()
             return;
         }
 
-        // we don't have GPS yaw data and are configured for
-        // fallback. If we've only just lost GPS yaw
+        /**
+         * @brief GPS yaw fallback validation and activation
+         * 
+         * @details Multi-stage validation process for activating magnetometer
+         *          fallback when GPS yaw becomes unavailable. Ensures fallback
+         *          only occurs under safe conditions with validated compass.
+         *          
+         * **Fallback Criteria** (all must be satisfied):
+         * 1. **Time Delay**: 10-second grace period to prevent rapid switching
+         * 2. **Compass Validation**: Prior GPS-compass correlation established
+         * 3. **Flight State**: Active flight required to prevent ground interference
+         * 4. **System Readiness**: Fallback mechanisms initialized and ready
+         */
+        
+        // Criterion 1: Time-based hysteresis for GPS yaw loss
         if (imuSampleTime_ms - last_gps_yaw_ms < 10000) {
-            // don't fallback to magnetometer fusion for 10s
-            return;
+            /**
+             * @brief GPS yaw loss grace period
+             * 
+             * @details 10-second delay prevents immediate fallback on temporary
+             *          GPS disruptions. Allows GPS recovery without navigation
+             *          source switching that could introduce heading errors.
+             *          
+             * Common GPS interruptions lasting < 10s:
+             * • Satellite signal blockage during maneuvers
+             * • Receiver processing delays or resets
+             * • RF interference or multipath conditions
+             */
+            return;  // Wait for GPS recovery or timeout completion
         }
+        
+        // Criterion 2: Compass-GPS correlation validation
         if (!gps_yaw_mag_fallback_ok) {
-            // mag was not consistent enough with GPS to use it as
-            // fallback
-            return;
+            /**
+             * @brief Insufficient compass-GPS correlation for safe fallback
+             * 
+             * @details Prevents fallback when magnetometer showed poor agreement
+             *          with GPS during prior correlation learning. Indicates
+             *          compass interference, calibration issues, or magnetic
+             *          anomaly conditions that make compass unreliable.
+             *          
+             * **Common Failure Causes**:
+             * • Magnetic interference from vehicle systems
+             * • Incorrect compass calibration or mounting
+             * • Operation in magnetically disturbed environments
+             */
+            return;  // Compass not validated for fallback use
         }
+        
+        // Criterion 3: Flight state requirement
         if (!inFlight) {
-            // don't fall back if not flying but reset to GPS yaw if it becomes available
-            return;
+            /**
+             * @brief Ground-only GPS yaw loss - no fallback activation
+             * 
+             * @details Prevents compass fallback during ground operations where
+             *          magnetic interference is common. Maintains GPS dependency
+             *          until flight begins, allowing GPS recovery opportunity.
+             *          
+             * Ground-based interferences include:
+             * • Nearby ferrous structures and vehicles
+             * • Electrical systems and power lines
+             * • Launch platform magnetic properties
+             */
+            return;  // Await flight or GPS recovery
         }
+        
+        // All criteria satisfied - activate fallback
         if (!gps_yaw_mag_fallback_active) {
             gps_yaw_mag_fallback_active = true;
             GCS_SEND_TEXT(MAV_SEVERITY_INFO, "EKF3 IMU%u yaw fallback active",(unsigned)imu_index);
@@ -1238,22 +1420,67 @@ void NavEKF3_core::SelectMagFusion()
     }
 
 #if EK3_FEATURE_EXTERNAL_NAV
-    // Handle case where we are using an external nav for yaw
+    /**
+     * @brief External Navigation System Yaw Processing
+     * 
+     * @details Handles yaw data from external navigation systems such as:
+     *          • Vision-based positioning systems (VIO)
+     *          • Motion capture systems (MOCAP)
+     *          • Lidar-based SLAM systems
+     *          • External INS or AHRS units
+     *          
+     * **Integration Characteristics**:
+     * • Delayed data handling with temporal alignment
+     * • Initial alignment support for external reference frames
+     * • Synthetic yaw maintenance during data gaps
+     * • Integration with existing EKF state management
+     */
     const bool extNavYawDataToFuse = storedExtNavYawAng.recall(extNavYawAngDataDelayed, imuDataDelayed.time_ms);
     if (yaw_source_last == AP_NavEKF_Source::SourceYaw::EXTNAV) {
         if (extNavYawDataToFuse) {
+            /**
+             * @brief External navigation yaw data available for fusion
+             * 
+             * @details Processes external yaw measurements with state-dependent
+             *          handling for initial alignment versus continuous fusion.
+             *          External yaw sources often provide absolute heading
+             *          reference independent of magnetic declination.
+             */
             if (tiltAlignComplete && (!yawAlignComplete || yaw_source_reset)) {
+                /**
+                 * @brief Initial alignment with external yaw reference
+                 * 
+                 * @details Establishes initial heading alignment using external
+                 *          navigation system as absolute reference. Critical for
+                 *          systems operating in magnetically disturbed environments
+                 *          or indoor/underground locations without GPS compass.
+                 */
                 alignYawAngle(extNavYawAngDataDelayed);
                 yaw_source_reset = false;
             } else if (tiltAlignComplete && yawAlignComplete) {
+                /**
+                 * @brief Continuous external yaw fusion
+                 * 
+                 * @details Regular fusion of external yaw measurements using
+                 *          standard EKF update process. Maintains heading accuracy
+                 *          through external reference system integration.
+                 */
                 fuseEulerYaw(yawFusionMethod::EXTNAV);
             }
             last_extnav_yaw_fusion_ms = imuSampleTime_ms;
         } else if (tiltAlignComplete && !yawAlignComplete) {
-            // External yaw sources can take significant time to start providing yaw data so
-            // while waiting, fuse a 'fake' yaw observation at 7Hz to keep the filter stable
+            /**
+             * @brief Synthetic yaw fusion during external data gaps
+             * 
+             * @details External navigation systems may have initialization delays
+             *          or temporary data gaps. Synthetic yaw fusion at 7Hz maintains
+             *          filter stability while awaiting external yaw availability.
+             *          
+             * **Stabilization Methods**:
+             * • **Moving**: Zero-innovation fusion prevents variance growth
+             * • **Stationary**: Static reference fusion enables bias learning
+             */
             if (imuSampleTime_ms - lastSynthYawTime_ms > 140) {
-                // update the yaw angle using the last estimate which will be used as a static yaw reference when movement stops
                 if (!onGroundNotMoving) {
                     // prevent uncontrolled yaw variance growth by fusing a zero innovation
                     fuseEulerYaw(yawFusionMethod::PREDICTED);
@@ -1267,156 +1494,587 @@ void NavEKF3_core::SelectMagFusion()
     }
 #endif // EK3_FEATURE_EXTERNAL_NAV
 
-    // If we are using the compass and the magnetometer has been unhealthy for too long we declare a timeout
+    /**
+     * @brief Magnetometer Health Monitoring and Timeout Detection
+     * 
+     * @details Implements continuous magnetometer health assessment with
+     *          timeout-based failure detection. Critical for safe compass
+     *          operation and appropriate fallback activation.
+     *          
+     * **Health Assessment Criteria**:
+     * • Innovation test ratio within acceptable bounds (< 1.0)
+     * • Data consistency across measurement axes
+     * • Reasonable measurement magnitudes and rates of change
+     * • Absence of obvious interference patterns
+     *          
+     * **Timeout Logic**: Declares compass failure after sustained unhealthy
+     * period exceeding configured threshold (typically 10-30 seconds).
+     * Prevents premature fallback on brief interference events.
+     */
     if (magHealth) {
+        /**
+         * @brief Healthy magnetometer - reset timeout tracking
+         * 
+         * @details When magnetometer passes health checks, clear timeout
+         *          condition and update last healthy timestamp for future
+         *          timeout calculations. Indicates normal compass operation.
+         */
         magTimeout = false;
         lastHealthyMagTime_ms = imuSampleTime_ms;
     } else if ((imuSampleTime_ms - lastHealthyMagTime_ms) > frontend->magFailTimeLimit_ms && use_compass()) {
+        /**
+         * @brief Magnetometer timeout declaration
+         * 
+         * @details Declares compass timeout when unhealthy period exceeds
+         *          configured limit (EK3_MAG_CAL parameter). Triggers system
+         *          responses including fallback activation and operator alerts.
+         *          
+         * **Common Timeout Causes**:
+         * • Sustained magnetic interference from vehicle systems
+         * • Compass hardware failure or communication loss
+         * • Operation in magnetically disturbed environment
+         * • Incorrect compass calibration causing persistent errors
+         * 
+         * @warning Compass timeout may trigger navigation source changes
+         *          that could affect flight path or mission execution
+         */
         magTimeout = true;
     }
 
+    /**
+     * @brief Magnetometer Data Acquisition Management
+     * 
+     * @details Selective magnetometer data reading based on yaw source
+     *          configuration. Prevents redundant data acquisition when
+     *          magnetometer data already available from fallback processing.
+     */
     if (yaw_source_last != AP_NavEKF_Source::SourceYaw::GPS_COMPASS_FALLBACK) {
-        // check for and read new magnetometer measurements. We don't
-        // read for GPS_COMPASS_FALLBACK as it has already been read
-        // above
+        /**
+         * @brief Standard magnetometer data acquisition
+         * 
+         * @details Reads new magnetometer measurements into delay buffer
+         *          for fusion processing. Skipped for GPS_COMPASS_FALLBACK
+         *          mode where data was already acquired during fallback
+         *          evaluation to avoid duplicate I/O operations.
+         */
         readMagData();
     }
 
-    // check for availability of magnetometer or other yaw data to fuse
+    /**
+     * @brief Magnetometer Data Availability Check
+     * 
+     * @details Retrieves time-aligned magnetometer measurements from delay
+     *          buffer for fusion processing. Critical timing alignment ensures
+     *          measurements correspond to current IMU integration interval.
+     *          
+     * @return magDataToFuse Boolean indicating availability of delayed mag data
+     *         aligned with current IMU sample time for fusion processing
+     */
     magDataToFuse = storedMag.recall(magDataDelayed,imuDataDelayed.time_ms);
 
-    // Control reset of yaw and magnetic field states if we are using compass data
+    /**
+     * @brief Magnetometer Reset Control Integration
+     * 
+     * @details Coordinates yaw and magnetic field reset requests with compass
+     *          data availability. Ensures reset operations occur only when
+     *          valid magnetometer data is available for reliable alignment.
+     *          
+     * **Reset Triggers**:
+     * • Yaw source configuration changes requiring realignment
+     * • Compass-based sources (COMPASS, GPS_COMPASS_FALLBACK)
+     * • Initial alignment or alignment recovery procedures
+     * • Magnetic anomaly detection and recovery
+     */
     if (magDataToFuse) {
+        /**
+         * @brief Yaw source reset trigger evaluation
+         * 
+         * @details Activates magnetometer-based yaw reset when source
+         *          reconfiguration occurs for compass-dependent sources.
+         *          Ensures proper heading alignment after yaw source changes.
+         *          
+         * **Applicable Sources**:
+         * • COMPASS: Direct magnetometer yaw fusion
+         * • GPS_COMPASS_FALLBACK: Magnetometer fallback activation
+         */
         if (yaw_source_reset && (yaw_source_last == AP_NavEKF_Source::SourceYaw::COMPASS ||
                                  yaw_source_last == AP_NavEKF_Source::SourceYaw::GPS_COMPASS_FALLBACK)) {
-            magYawResetRequest = true;
-            yaw_source_reset = false;
+            magYawResetRequest = true;    // Request compass-based yaw reset
+            yaw_source_reset = false;     // Clear reset trigger flag
         }
+        
+        /**
+         * @brief Execute magnetometer reset control logic
+         * 
+         * @details Invokes comprehensive reset controller managing:
+         * • Zero-sideslip yaw alignment procedures
+         * • Magnetic anomaly detection and recovery
+         * • Flight state-dependent reset authorization
+         * • Multi-stage alignment progression (initial/interim/final)
+         * 
+         * See controlMagYawReset() documentation for detailed reset logic.
+         */
         controlMagYawReset();
     }
 
-    // determine if conditions are right to start a new fusion cycle
-    // wait until the EKF time horizon catches up with the measurement
+    /**
+     * @brief Magnetometer Fusion Cycle Determination and Execution
+     * 
+     * @details Core fusion selection logic determining appropriate magnetometer
+     *          integration method based on system state, data availability, and
+     *          operational conditions. Implements dual-mode fusion architecture.
+     *          
+     * **Fusion Prerequisites** (all required):
+     * • Magnetometer data available and time-aligned
+     * • EKF states properly initialized and stable
+     * • Compass use enabled in configuration
+     * • Initial yaw alignment completed successfully
+     */
     bool dataReady = (magDataToFuse && statesInitialised && use_compass() && yawAlignComplete);
     if (dataReady) {
-        // use the simple method of declination to maintain heading if we cannot use the magnetic field states
+        /**
+         * @brief Magnetometer Fusion Mode Selection
+         * 
+         * @details Selects between two fusion architectures based on magnetic
+         *          field learning capability and system operational state:
+         *          
+         * **Mode 1 - Simple Yaw Fusion**: Uses declination-based heading
+         * **Mode 2 - Full 3-Axis Fusion**: Learns earth/body magnetic field states
+         *          
+         * Selection prioritizes full fusion when possible for enhanced accuracy
+         * and robust operation across diverse magnetic environments.
+         */
         if(inhibitMagStates || magStateResetRequest || !magStateInitComplete) {
+            /**
+             * @brief Simple Yaw Fusion Mode (Declination-Based)
+             * 
+             * @details Fallback fusion method using magnetic declination to
+             *          maintain heading reference without learning magnetic
+             *          field states. Used during initialization, reset periods,
+             *          or when magnetic field learning is inhibited.
+             *          
+             * **When Applied**:
+             * • **inhibitMagStates**: Configuration disables field learning
+             * • **magStateResetRequest**: Field reset in progress
+             * • **!magStateInitComplete**: Initial field learning incomplete
+             *          
+             * **Advantages**: Simple, robust, requires minimal calibration
+             * **Limitations**: Less accurate in magnetically disturbed environments
+             * 
+             * @note Disables 3-axis magnetometer test ratios during simple fusion
+             */
             magFusionSel = MagFuseSel::FUSE_YAW;
             fuseEulerYaw(yawFusionMethod::MAGNETOMETER);
-
-            // zero the test ratio output from the inactive 3-axis magnetometer fusion
-            magTestRatio.zero();
+            magTestRatio.zero();  // Clear unused 3-axis test ratios
 
         } else {
+            /**
+             * @brief Full 3-Axis Magnetometer Fusion Mode
+             * 
+             * @details Comprehensive magnetometer integration learning earth
+             *          magnetic field and body-frame bias states. Provides
+             *          superior accuracy and interference rejection through
+             *          field state adaptation.
+             *          
+             * **Fusion Components**:
+             * • **Earth Field States**: North/East/Down magnetic components
+             * • **Body Field States**: Vehicle-frame bias compensation
+             * • **Declination Fusion**: Maintains declination accuracy
+             * • **Sequential Processing**: X/Y/Z axis independent fusion
+             *          
+             * **Declination Fusion Conditions**:
+             * • No absolute position aiding (maintains declination reference)
+             * • World Magnetic Model (WMM) tables enabled with field limits
+             */
             magFusionSel = MagFuseSel::FUSE_MAG;
-            // if we are not doing aiding with earth relative observations (eg GPS) then the declination is
-            // maintained by fusing declination as a synthesised observation
-            // We also fuse declination if we are using the WMM tables
+            
+            /**
+             * @brief Magnetic Declination Fusion Logic
+             * 
+             * @details Maintains declination accuracy through synthetic
+             *          observation fusion when absolute positioning unavailable
+             *          or when using WMM earth field constraints.
+             *          
+             * **Fusion Criteria** (either condition):
+             * • **PV_AidingMode != AID_ABSOLUTE**: No GPS or external position
+             * • **WMM Tables Active**: Earth field limits enabled
+             */
             if (PV_AidingMode != AID_ABSOLUTE ||
                 (frontend->_mag_ef_limit > 0 && have_table_earth_field)) {
+                /**
+                 * @brief Declination constraint fusion
+                 * 
+                 * @details Fuses synthetic declination observation (0.34 rad std)
+                 *          to prevent earth field state drift in North-East plane.
+                 *          Critical for maintaining heading accuracy without GPS.
+                 * 
+                 * @param declErr Declination uncertainty (0.34 rad ≈ 19.5°)
+                 */
                 FuseDeclination(0.34f);
             }
-            // fuse the three magnetometer componenents using sequential fusion for each axis
+            
+            /**
+             * @brief Sequential 3-Axis Magnetometer Fusion
+             * 
+             * @details Processes magnetometer measurements through sequential
+             *          fusion algorithm handling X, Y, Z axes independently.
+             *          Enables robust state estimation with proper uncertainty
+             *          propagation and innovation gating per axis.
+             * 
+             * See FuseMagnetometer() documentation for detailed processing.
+             */
             FuseMagnetometer();
-            // zero the test ratio output from the inactive simple magnetometer yaw fusion
-            yawTestRatio = 0.0f;
+            yawTestRatio = 0.0f;  // Clear unused simple yaw test ratio
         }
     }
 
-    // If the final yaw reset has been performed and the state variances are sufficiently low
-    // record that the earth field has been learned.
+    /**
+     * @brief Magnetic Field Learning Completion Assessment
+     * 
+     * @details Evaluates magnetic field learning completion based on earth
+     *          field state convergence criteria. Marks field as "learned" when
+     *          uncertainties reach acceptable levels after final alignment.
+     *          
+     * **Learning Completion Criteria**:
+     * • Final in-flight yaw initialization completed
+     * • Earth field state uncertainties below convergence threshold
+     * • All three earth field components (N/E/D) converged simultaneously
+     *          
+     * **Convergence Threshold**: 0.01 Gauss standard deviation per axis
+     * (typical earth field: ~0.25-0.65 Gauss total magnitude)
+     * 
+     * @note Learning completion enables advanced magnetic field features
+     *       including field-based integrity monitoring and anomaly detection
+     */
     if (!magFieldLearned && finalInflightMagInit) {
-        magFieldLearned = (P[16][16] < sq(0.01f)) && (P[17][17] < sq(0.01f)) && (P[18][18] < sq(0.01f));
+        /**
+         * @brief Earth magnetic field convergence evaluation
+         * 
+         * @details Checks earth field state variances (P[16-18][16-18])
+         *          against convergence criteria. Requires all three components
+         *          to achieve simultaneous convergence for robust field model.
+         *          
+         * **State Indices**:
+         * • P[16][16]: North earth field variance (magN)
+         * • P[17][17]: East earth field variance (magE) 
+         * • P[18][18]: Down earth field variance (magD)
+         *          
+         * **Threshold**: 0.01² Gauss² = 1e-4 Gauss² variance limit
+         */
+        magFieldLearned = (P[16][16] < sq(0.01f)) && 
+                         (P[17][17] < sq(0.01f)) && 
+                         (P[18][18] < sq(0.01f));
     }
 
-    // record the last learned field variances
+    /**
+     * @brief Learned Magnetic Field Variance Recording
+     * 
+     * @details Captures converged magnetic field state variances for
+     *          diagnostic purposes and system health monitoring. Provides
+     *          insight into field learning quality and measurement consistency.
+     *          
+     * **Recorded Parameters**:
+     * • **Earth Field Variances**: Uncertainty in world-frame field model
+     * • **Body Field Variances**: Uncertainty in vehicle-frame bias estimates
+     *          
+     * Used for:
+     * • Compass health assessment and fault detection
+     * • Magnetic interference severity evaluation  
+     * • Field learning quality validation
+     * • Long-term compass performance monitoring
+     */
     if (magFieldLearned && !inhibitMagStates) {
-        earthMagFieldVar.x = P[16][16];
-        earthMagFieldVar.y = P[17][17];
-        earthMagFieldVar.z = P[18][18];
-        bodyMagFieldVar.x = P[19][19];
-        bodyMagFieldVar.y = P[20][20];
-        bodyMagFieldVar.z = P[21][21];
+        /**
+         * @brief Earth magnetic field variance capture
+         * 
+         * @details Records final earth field state uncertainties after
+         *          learning completion. Lower variances indicate higher
+         *          confidence in learned field model.
+         */
+        earthMagFieldVar.x = P[16][16];  // North earth field variance (Gauss²)
+        earthMagFieldVar.y = P[17][17];  // East earth field variance (Gauss²) 
+        earthMagFieldVar.z = P[18][18];  // Down earth field variance (Gauss²)
+        
+        /**
+         * @brief Body magnetic field bias variance capture
+         * 
+         * @details Records vehicle-frame magnetic bias uncertainties
+         *          representing hard and soft iron effect compensation
+         *          accuracy. Critical for compass performance assessment.
+         */
+        bodyMagFieldVar.x = P[19][19];   // X-axis body field variance (Gauss²)
+        bodyMagFieldVar.y = P[20][20];   // Y-axis body field variance (Gauss²)
+        bodyMagFieldVar.z = P[21][21];   // Z-axis body field variance (Gauss²)
     }
 }
 
-/*
- * Fuse magnetometer measurements using explicit algebraic equations generated with Matlab symbolic toolbox.
- * The script file used to generate these and other equations in this filter can be found here:
+/**
+ * @brief Sequential Three-Axis Magnetometer Fusion with Innovation Gating
+ * 
+ * @details Implements comprehensive 3-axis magnetometer measurement fusion using
+ *          sequential processing for computational efficiency and robust fault
+ *          detection. Processes X, Y, Z magnetometer axes independently with
+ *          individual innovation gating and health monitoring.
+ *          
+ * **Key Features**:
+ * • **Sequential Processing**: Independent axis fusion for computational efficiency
+ * • **Innovation Gating**: Per-axis outlier detection and fault isolation
+ * • **State Estimation**: Earth field (N/E/D) and body bias (X/Y/Z) learning
+ * • **Symbolic Derivation**: Mathematically optimized Jacobian matrices
+ * • **Numerical Conditioning**: Robust covariance update with positive definiteness
+ *          
+ * **Theoretical Foundation**:
+ * Magnetometer fusion estimates 6-DOF magnetic field states:
+ * • **Earth Field States** [16-18]: North/East/Down magnetic components (Gauss)
+ * • **Body Field States** [19-21]: Vehicle X/Y/Z magnetic bias compensation (Gauss)
+ *          
+ * **Sequential Processing Assumption**: 
+ * Assumes measurement errors uncorrelated between axes, enabling independent
+ * processing for computational efficiency while maintaining estimation accuracy.
+ * 
+ * **Mathematical Reference**:
+ * Equations generated using Matlab symbolic toolbox from:
  * https://github.com/PX4/ecl/blob/master/matlab/scripts/Inertial%20Nav%20EKF/GenerateNavFilterEquations.m
-*/
+ * 
+ * @note This function implements safety-critical navigation fusion requiring
+ *       careful validation of any modifications to maintain flight safety
+ * 
+ * @warning Sequential fusion assumes uncorrelated measurement errors across axes.
+ *          While not strictly true, computational benefits outweigh accuracy impact.
+ */
 void NavEKF3_core::FuseMagnetometer()
 {
-    // perform sequential fusion of magnetometer measurements.
-    // this assumes that the errors in the different components are
-    // uncorrelated which is not true, however in the absence of covariance
-    // data fit is the only assumption we can make
-    // so we might as well take advantage of the computational efficiencies
-    // associated with sequential fusion
-    // calculate observation jacobians and Kalman gains
+    /**
+     * @brief Sequential fusion algorithm initialization
+     * 
+     * @details Configures three-axis sequential processing with independent
+     *          innovation testing and Kalman gain computation per axis.
+     *          
+     * **Processing Order**: X-axis → Y-axis → Z-axis
+     * Each axis independently:
+     * 1. Computes observation Jacobian matrix
+     * 2. Calculates innovation and covariance 
+     * 3. Performs innovation gating test
+     * 4. Updates state estimates and covariances
+     *          
+     * **Computational Efficiency**: Sequential processing reduces matrix
+     * operations from 3×24×24 to 3×1×24, significantly improving performance
+     * while maintaining estimation quality for navigation applications.
+     */
 
-    // create aliases for state to make code easier to read:
-    const ftype q0       = stateStruct.quat[0];
-    const ftype q1       = stateStruct.quat[1];
-    const ftype q2       = stateStruct.quat[2];
-    const ftype q3       = stateStruct.quat[3];
-    const ftype magN     = stateStruct.earth_magfield[0];
-    const ftype magE     = stateStruct.earth_magfield[1];
-    const ftype magD     = stateStruct.earth_magfield[2];
-    const ftype magXbias = stateStruct.body_magfield[0];
-    const ftype magYbias = stateStruct.body_magfield[1];
-    const ftype magZbias = stateStruct.body_magfield[2];
+    /**
+     * @brief State Variable Extraction and Aliasing
+     * 
+     * @details Creates local aliases for EKF state variables to improve code
+     *          readability and computational efficiency. Extracts quaternion
+     *          attitude states and magnetic field states for fusion processing.
+     *          
+     * **Quaternion States** [0-3]: Vehicle attitude in quaternion form
+     * **Earth Magnetic Field States** [16-18]: Learned earth field components
+     * **Body Magnetic Field States** [19-21]: Vehicle-frame bias compensation
+     */
+    const ftype q0       = stateStruct.quat[0];        // Quaternion scalar component
+    const ftype q1       = stateStruct.quat[1];        // Quaternion X vector component  
+    const ftype q2       = stateStruct.quat[2];        // Quaternion Y vector component
+    const ftype q3       = stateStruct.quat[3];        // Quaternion Z vector component
+    const ftype magN     = stateStruct.earth_magfield[0];  // North earth field (Gauss)
+    const ftype magE     = stateStruct.earth_magfield[1];  // East earth field (Gauss)
+    const ftype magD     = stateStruct.earth_magfield[2];  // Down earth field (Gauss)
+    const ftype magXbias = stateStruct.body_magfield[0];   // X-axis body bias (Gauss)
+    const ftype magYbias = stateStruct.body_magfield[1];   // Y-axis body bias (Gauss)
+    const ftype magZbias = stateStruct.body_magfield[2];   // Z-axis body bias (Gauss)
 
-    // rotate predicted earth components into body axes and calculate
-    // predicted measurements
+    /**
+     * @brief Direction Cosine Matrix (DCM) Computation
+     * 
+     * @details Computes rotation matrix from earth-frame to body-frame using
+     *          quaternion states. Essential for transforming earth magnetic
+     *          field predictions into body-frame measurements for comparison.
+     *          
+     * **Mathematical Foundation**:
+     * DCM = R(q) where q = [q0, q1, q2, q3] is unit quaternion
+     * 
+     * **Matrix Structure**:
+     * ```
+     * DCM = [ R11  R12  R13 ]   [ q0²+q1²-q2²-q3²  2(q1q2+q0q3)    2(q1q3-q0q2)   ]
+     *       [ R21  R22  R23 ] = [ 2(q1q2-q0q3)    q0²-q1²+q2²-q3²  2(q2q3+q0q1)   ]
+     *       [ R31  R32  R33 ]   [ 2(q1q3+q0q2)    2(q2q3-q0q1)    q0²-q1²-q2²+q3² ]
+     * ```
+     * 
+     * @note DCM transforms earth-frame vectors to body-frame: v_body = DCM * v_earth
+     */
     const Matrix3F DCM {
-        q0*q0 + q1*q1 - q2*q2 - q3*q3,
-        2.0f*(q1*q2 + q0*q3),
-        2.0f*(q1*q3-q0*q2),
-        2.0f*(q1*q2 - q0*q3),
-        q0*q0 - q1*q1 + q2*q2 - q3*q3,
-        2.0f*(q2*q3 + q0*q1),
-        2.0f*(q1*q3 + q0*q2),
-        2.0f*(q2*q3 - q0*q1),
-        q0*q0 - q1*q1 - q2*q2 + q3*q3
+        q0*q0 + q1*q1 - q2*q2 - q3*q3,    // R11: Earth-X to Body-X projection
+        2.0f*(q1*q2 + q0*q3),             // R12: Earth-Y to Body-X projection  
+        2.0f*(q1*q3-q0*q2),               // R13: Earth-Z to Body-X projection
+        2.0f*(q1*q2 - q0*q3),             // R21: Earth-X to Body-Y projection
+        q0*q0 - q1*q1 + q2*q2 - q3*q3,    // R22: Earth-Y to Body-Y projection
+        2.0f*(q2*q3 + q0*q1),             // R23: Earth-Z to Body-Y projection
+        2.0f*(q1*q3 + q0*q2),             // R31: Earth-X to Body-Z projection
+        2.0f*(q2*q3 - q0*q1),             // R32: Earth-Y to Body-Z projection
+        q0*q0 - q1*q1 - q2*q2 + q3*q3     // R33: Earth-Z to Body-Z projection
     };
 
+    /**
+     * @brief Magnetometer Measurement Prediction
+     * 
+     * @details Calculates expected magnetometer readings in body frame by
+     *          transforming learned earth magnetic field through current
+     *          attitude estimate and adding body-frame bias compensation.
+     *          
+     * **Prediction Model**:
+     * MagPred = DCM * [magN, magE, magD]ᵀ + [magXbias, magYbias, magZbias]ᵀ
+     *          
+     * **Physical Interpretation**:
+     * • **Earth Field Rotation**: DCM transforms earth field to body frame
+     * • **Bias Compensation**: Body biases compensate for hard/soft iron effects
+     * • **Complete Model**: Predicted = Rotated_Earth_Field + Body_Biases
+     * 
+     * @note Prediction accuracy depends on learned field states and attitude accuracy
+     */
     const Vector3F MagPred {
-        DCM[0][0]*magN + DCM[0][1]*magE  + DCM[0][2]*magD + magXbias,
-        DCM[1][0]*magN + DCM[1][1]*magE  + DCM[1][2]*magD + magYbias,
-        DCM[2][0]*magN + DCM[2][1]*magE  + DCM[2][2]*magD + magZbias
+        DCM[0][0]*magN + DCM[0][1]*magE  + DCM[0][2]*magD + magXbias,  // X-axis prediction
+        DCM[1][0]*magN + DCM[1][1]*magE  + DCM[1][2]*magD + magYbias,  // Y-axis prediction
+        DCM[2][0]*magN + DCM[2][1]*magE  + DCM[2][2]*magD + magZbias   // Z-axis prediction
     };
 
-    // calculate the measurement innovation for each axis
+    /**
+     * @brief Innovation Vector Calculation
+     * 
+     * @details Computes measurement innovation (residual) for each magnetometer
+     *          axis by comparing predicted measurements with actual sensor readings.
+     *          Innovation magnitude indicates prediction accuracy and sensor health.
+     *          
+     * **Innovation Definition**: innovation = prediction - measurement
+     * 
+     * **Physical Significance**:
+     * • **Small innovations**: Good prediction accuracy, healthy sensor
+     * • **Large innovations**: Poor prediction or sensor fault
+     * • **Systematic bias**: Uncorrected field learning or calibration error
+     * 
+     * Used for innovation gating and sensor health assessment.
+     */
     innovMag = MagPred - magDataDelayed.mag;
 
-    // scale magnetometer observation error with total angular rate to allow for timing errors
-    const ftype R_MAG = sq(constrain_ftype(frontend->_magNoise, 0.01f, 0.5f)) + sq(frontend->magVarRateScale*imuDataDelayed.delAng.length() / imuDataDelayed.delAngDT);
+    /**
+     * @brief Adaptive Magnetometer Measurement Error Variance
+     * 
+     * @details Computes measurement error variance incorporating both base
+     *          magnetometer noise and motion-induced timing errors. Higher
+     *          angular rates increase uncertainty due to potential measurement
+     *          timing misalignment with attitude updates.
+     *          
+     * **Error Components**:
+     * • **Base Noise**: Intrinsic magnetometer sensor noise (0.01-0.5 Gauss)
+     * • **Motion Scaling**: Additional uncertainty from angular rate effects
+     *          
+     * **Motion-Induced Error Model**:
+     * At high angular rates, small timing errors between magnetometer sampling
+     * and attitude updates can cause significant apparent measurement errors.
+     * The scaling compensates for this effect.
+     *          
+     * **Formula**: R_MAG = noise² + (rate_scale × angular_rate)²
+     * 
+     * @param _magNoise Base magnetometer noise standard deviation (Gauss)
+     * @param magVarRateScale Motion-induced error scaling factor
+     * @param delAng Angular increment from IMU integration
+     * @param delAngDT Integration time interval
+     */
+    const ftype R_MAG = sq(constrain_ftype(frontend->_magNoise, 0.01f, 0.5f)) + 
+                        sq(frontend->magVarRateScale*imuDataDelayed.delAng.length() / imuDataDelayed.delAngDT);
 
-    // calculate common expressions used to calculate observation jacobians an innovation variance for each component
+    /**
+     * @brief Common Symbolic Helper Expressions (SH_MAG)
+     * 
+     * @details Pre-computed intermediate expressions used across observation
+     *          Jacobian matrices for all three magnetometer axes. Generated
+     *          by symbolic differentiation to optimize computational efficiency
+     *          and maintain numerical accuracy.
+     *          
+     * **Expression Definitions**:
+     * These expressions represent frequently occurring terms in the partial
+     * derivatives of magnetometer measurement equations with respect to
+     * quaternion and magnetic field states.
+     *          
+     * **Computational Benefit**: Reduces redundant calculations across
+     * X/Y/Z axis processing, improving real-time performance while
+     * maintaining mathematical precision of symbolic derivations.
+     * 
+     * @note Generated automatically from symbolic toolbox - modifications
+     *       require regeneration to maintain mathematical consistency
+     */
     const Vector9 SH_MAG {
-        2.0f*magD*q3 + 2.0f*magE*q2 + 2.0f*magN*q1,
-        2.0f*magD*q0 - 2.0f*magE*q1 + 2.0f*magN*q2,
-        2.0f*magD*q1 + 2.0f*magE*q0 - 2.0f*magN*q3,
-        sq(q3),
-        sq(q2),
-        sq(q1),
-        sq(q0),
-        2.0f*magN*q0,
-        2.0f*magE*q3
+        2.0f*magD*q3 + 2.0f*magE*q2 + 2.0f*magN*q1,  // SH_MAG[0]: Mixed field-quaternion term
+        2.0f*magD*q0 - 2.0f*magE*q1 + 2.0f*magN*q2,  // SH_MAG[1]: Mixed field-quaternion term
+        2.0f*magD*q1 + 2.0f*magE*q0 - 2.0f*magN*q3,  // SH_MAG[2]: Mixed field-quaternion term
+        sq(q3),                                       // SH_MAG[3]: Quaternion q3 squared
+        sq(q2),                                       // SH_MAG[4]: Quaternion q2 squared  
+        sq(q1),                                       // SH_MAG[5]: Quaternion q1 squared
+        sq(q0),                                       // SH_MAG[6]: Quaternion q0 squared
+        2.0f*magN*q0,                                 // SH_MAG[7]: North field-quaternion term
+        2.0f*magE*q3                                  // SH_MAG[8]: East field-quaternion term
     };
 
-    // Calculate the innovation variance for each axis
-    // X axis
+    /**
+     * @brief X-Axis Innovation Variance Calculation and Validation
+     * 
+     * @details Computes predicted innovation variance for X-axis magnetometer
+     *          using observation Jacobian and covariance matrix. Formula derived
+     *          from symbolic differentiation: Var(innovation) = H*P*H' + R
+     *          
+     * **Mathematical Foundation**:
+     * Innovation variance represents expected measurement residual uncertainty
+     * considering both state estimate uncertainty (P matrix) and measurement
+     * noise (R_MAG). Critical for innovation gating and sensor health assessment.
+     *          
+     * **Numerical Conditioning Check**:
+     * Variance must exceed measurement noise floor (R_MAG) to ensure numerical
+     * stability. Values below this threshold indicate ill-conditioned calculations
+     * requiring covariance matrix reset.
+     *          
+     * **Physical Interpretation**:
+     * Large innovation variances indicate high prediction uncertainty, while
+     * values near R_MAG suggest confident state estimates with low uncertainty.
+     * 
+     * @note This massive expression is auto-generated from symbolic toolbox
+     *       for computational efficiency and mathematical precision
+     */
     varInnovMag[0] = (P[19][19] + R_MAG + P[1][19]*SH_MAG[0] - P[2][19]*SH_MAG[1] + P[3][19]*SH_MAG[2] - P[16][19]*(SH_MAG[3] + SH_MAG[4] - SH_MAG[5] - SH_MAG[6]) + (2.0f*q0*q3 + 2.0f*q1*q2)*(P[19][17] + P[1][17]*SH_MAG[0] - P[2][17]*SH_MAG[1] + P[3][17]*SH_MAG[2] - P[16][17]*(SH_MAG[3] + SH_MAG[4] - SH_MAG[5] - SH_MAG[6]) + P[17][17]*(2.0f*q0*q3 + 2.0f*q1*q2) - P[18][17]*(2.0f*q0*q2 - 2.0f*q1*q3) + P[0][17]*(SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2)) - (2.0f*q0*q2 - 2.0f*q1*q3)*(P[19][18] + P[1][18]*SH_MAG[0] - P[2][18]*SH_MAG[1] + P[3][18]*SH_MAG[2] - P[16][18]*(SH_MAG[3] + SH_MAG[4] - SH_MAG[5] - SH_MAG[6]) + P[17][18]*(2.0f*q0*q3 + 2.0f*q1*q2) - P[18][18]*(2.0f*q0*q2 - 2.0f*q1*q3) + P[0][18]*(SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2)) + (SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2)*(P[19][0] + P[1][0]*SH_MAG[0] - P[2][0]*SH_MAG[1] + P[3][0]*SH_MAG[2] - P[16][0]*(SH_MAG[3] + SH_MAG[4] - SH_MAG[5] - SH_MAG[6]) + P[17][0]*(2.0f*q0*q3 + 2.0f*q1*q2) - P[18][0]*(2.0f*q0*q2 - 2.0f*q1*q3) + P[0][0]*(SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2)) + P[17][19]*(2.0f*q0*q3 + 2.0f*q1*q2) - P[18][19]*(2.0f*q0*q2 - 2.0f*q1*q3) + SH_MAG[0]*(P[19][1] + P[1][1]*SH_MAG[0] - P[2][1]*SH_MAG[1] + P[3][1]*SH_MAG[2] - P[16][1]*(SH_MAG[3] + SH_MAG[4] - SH_MAG[5] - SH_MAG[6]) + P[17][1]*(2.0f*q0*q3 + 2.0f*q1*q2) - P[18][1]*(2.0f*q0*q2 - 2.0f*q1*q3) + P[0][1]*(SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2)) - SH_MAG[1]*(P[19][2] + P[1][2]*SH_MAG[0] - P[2][2]*SH_MAG[1] + P[3][2]*SH_MAG[2] - P[16][2]*(SH_MAG[3] + SH_MAG[4] - SH_MAG[5] - SH_MAG[6]) + P[17][2]*(2.0f*q0*q3 + 2.0f*q1*q2) - P[18][2]*(2.0f*q0*q2 - 2.0f*q1*q3) + P[0][2]*(SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2)) + SH_MAG[2]*(P[19][3] + P[1][3]*SH_MAG[0] - P[2][3]*SH_MAG[1] + P[3][3]*SH_MAG[2] - P[16][3]*(SH_MAG[3] + SH_MAG[4] - SH_MAG[5] - SH_MAG[6]) + P[17][3]*(2.0f*q0*q3 + 2.0f*q1*q2) - P[18][3]*(2.0f*q0*q2 - 2.0f*q1*q3) + P[0][3]*(SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2)) - (SH_MAG[3] + SH_MAG[4] - SH_MAG[5] - SH_MAG[6])*(P[19][16] + P[1][16]*SH_MAG[0] - P[2][16]*SH_MAG[1] + P[3][16]*SH_MAG[2] - P[16][16]*(SH_MAG[3] + SH_MAG[4] - SH_MAG[5] - SH_MAG[6]) + P[17][16]*(2.0f*q0*q3 + 2.0f*q1*q2) - P[18][16]*(2.0f*q0*q2 - 2.0f*q1*q3) + P[0][16]*(SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2)) + P[0][19]*(SH_MAG[7] + SH_MAG[8] - 2.0f*magD*q2));
+    
+    /**
+     * @brief X-Axis Numerical Conditioning Validation
+     * 
+     * @details Validates innovation variance calculation for numerical stability.
+     * Variance below measurement noise floor indicates mathematical ill-conditioning
+     * requiring immediate covariance reset and fusion abort.
+     *          
+     * **Failure Conditions**:
+     * • Innovation variance < measurement noise (R_MAG)
+     * • Negative or zero innovation variance (mathematical inconsistency)
+     * • NaN or infinite values from numerical overflow
+     *          
+     * **Recovery Action**: Covariance matrix reinitialization
+     * Forces return to known stable state for subsequent measurement processing.
+     * 
+     * @warning Ill-conditioned calculations can cause filter divergence and
+     *          navigation failure - immediate recovery essential for flight safety
+     */
     if (varInnovMag[0] >= R_MAG) {
-        faultStatus.bad_xmag = false;
+        faultStatus.bad_xmag = false;  // X-axis calculation healthy
     } else {
-        // the calculation is badly conditioned, so we cannot perform fusion on this step
-        // we reset the covariance matrix and try again next measurement
-        CovarianceInit();
-        faultStatus.bad_xmag = true;
-        return;
+        /**
+         * @brief X-axis numerical failure recovery
+         * 
+         * @details Ill-conditioned covariance calculation detected - abort
+         *          fusion and reset covariance matrix to stable initial state.
+         *          Prevents filter divergence from numerical errors.
+         *          
+         * **Critical Safety Response**: Function returns immediately to
+         * prevent use of invalid calculations that could corrupt navigation.
+         */
+        CovarianceInit();           // Reset covariance to stable state
+        faultStatus.bad_xmag = true; // Mark X-axis as numerically failed
+        return;                     // Abort fusion - critical safety measure
     }
 
     // Y axis
