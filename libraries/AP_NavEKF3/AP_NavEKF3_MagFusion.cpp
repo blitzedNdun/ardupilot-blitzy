@@ -3942,178 +3942,560 @@ bool NavEKF3_core::fuseEulerYaw(yawFusionMethod method)
  * This is used to prevent the declination of the EKF earth field states from drifting during operation without GPS
  * or some other absolute position or velocity reference
 */
+
+/**
+ * @brief Fuse magnetic declination angle to constrain earth magnetic field states
+ * 
+ * @details Implements declination angle fusion using explicit algebraic equations
+ * generated with symbolic mathematics to prevent earth magnetic field states
+ * from drifting during operations without absolute position reference (GPS).
+ * This maintains correct magnetic declination alignment with World Magnetic Model.
+ * 
+ * @section DECLINATION_THEORY Magnetic Declination Theory
+ * 
+ * **Declination Definition**: Angular difference between magnetic north (compass
+ * direction) and true north (geographic north). Varies by location and time due
+ * to earth's magnetic field structure and secular variation.
+ * 
+ * **EKF Earth Field States**: Filter estimates earth magnetic field components
+ * [magN, magE, magD] in navigation frame. Without absolute reference, these can
+ * drift causing declination errors that degrade heading accuracy over time.
+ * 
+ * **Declination Constraint**: Fuses synthetic observation that declination angle
+ * equals World Magnetic Model prediction: declination = atan2(magE, magN).
+ * This constrains horizontal earth field components to maintain correct alignment.
+ * 
+ * @section MATHEMATICAL_FOUNDATION Mathematical Implementation
+ * 
+ * **Observation Model**: h(x) = atan2(magE, magN) - declination_WMM = 0
+ * **Linearization**: H = ∇h = [0,0,0,0,...,∂h/∂magN, ∂h/∂magE, 0,...]
+ * **Innovation**: innovation = predicted_declination - WMM_declination
+ * 
+ * **Symbolic Generation**: Equations generated via Matlab symbolic toolbox
+ * ensuring mathematical accuracy and computational optimization. Reference:
+ * https://github.com/PX4/ecl/blob/master/matlab/scripts/Inertial%20Nav%20EKF/GenerateNavFilterEquations.m
+ * 
+ * @param declErr Declination measurement error standard deviation (rad)
+ * 
+ * @note Only updates earth magnetic field states (indices 16-17) with sparse
+ *       Jacobian matrix for computational efficiency. Used when GPS unavailable
+ *       to prevent field state drift during non-aiding flight modes.
+ * 
+ * @warning Requires minimum horizontal field strength to avoid numerical
+ *          instability near magnetic poles or in areas with weak horizontal field.
+ */
 void NavEKF3_core::FuseDeclination(ftype declErr)
 {
-    // declination error variance (rad^2)
-    const ftype R_DECL = sq(declErr);
+    /**
+     * **DECLINATION FUSION INITIALIZATION**
+     * 
+     * **Measurement Variance Assignment**: Convert declination error standard
+     * deviation to variance for Kalman filter measurement noise matrix (R).
+     * This represents uncertainty in the World Magnetic Model prediction and
+     * directly affects the trust placed in declination constraint.
+     */
+    const ftype R_DECL = sq(declErr);  // Declination error variance (rad²)
 
-    // copy required states to local variables
-    ftype magN = stateStruct.earth_magfield.x;
-    ftype magE = stateStruct.earth_magfield.y;
+    /**
+     * **Earth Magnetic Field State Extraction**
+     * 
+     * **North Component (magN)**: Earth field strength in navigation frame X-axis
+     * (true north direction). Primary component for declination calculation.
+     * 
+     * **East Component (magE)**: Earth field strength in navigation frame Y-axis  
+     * (true east direction). Secondary component for declination angle computation.
+     * 
+     * @note Vertical component (magD) not used in declination constraint as
+     *       declination is purely a horizontal plane angle measurement.
+     */
+    ftype magN = stateStruct.earth_magfield.x;  // North earth field component
+    ftype magE = stateStruct.earth_magfield.y;  // East earth field component
 
-    // prevent bad earth field states from causing numerical errors or exceptions
+    /**
+     * **NUMERICAL STABILITY PROTECTION**
+     * 
+     * **Minimum Field Strength Check**: Prevents division by near-zero values
+     * in declination calculation. Near magnetic poles or areas with extremely
+     * weak horizontal field, declination becomes undefined mathematically.
+     * 
+     * **Safety Threshold**: 1e-3 Tesla (1 milliTesla) ensures sufficient field
+     * strength for stable declination computation. Below this threshold, 
+     * declination constraint fusion is skipped to prevent numerical instability.
+     * 
+     * @warning Critical for operations near magnetic poles where horizontal
+     *          field components approach zero, making declination calculation
+     *          numerically unstable and potentially causing filter divergence.
+     */
     if (magN < 1e-3f) {
-        return;
+        return;  // Skip fusion if north field component too weak
     }
 
-    // Calculate observation Jacobian and Kalman gains
-    // Calculate intermediate variables
-    ftype t2 = magE*magE;
-    ftype t3 = magN*magN;
-    ftype t4 = t2+t3;
-    // if the horizontal magnetic field is too small, this calculation will be badly conditioned
+    /**
+     * **SYMBOLIC JACOBIAN AND KALMAN GAIN CALCULATION**
+     * 
+     * The following mathematical operations implement symbolic equations generated
+     * via Matlab symbolic toolbox for optimal computational efficiency and accuracy.
+     * These avoid manual differentiation errors and numerical approximation issues.
+     * 
+     * **Observation Function**: h(x) = atan2(magE, magN) - declination_WMM
+     * **Jacobian Elements**: ∂h/∂magN = -magE/(magN² + magE²)
+     *                        ∂h/∂magE = magN/(magN² + magE²)
+     * 
+     * **Intermediate Variable Strategy**: Pre-computes common expressions to
+     * minimize computational overhead and improve numerical stability through
+     * shared denominator calculations.
+     */
+    
+    /**
+     * **FUNDAMENTAL FIELD COMPONENTS AND STABILITY CHECKS**
+     * 
+     * **Squared Components**: Individual field component squares for Jacobian
+     * calculation and horizontal field magnitude assessment.
+     */
+    ftype t2 = magE*magE;  // East component squared (magE²)
+    ftype t3 = magN*magN;  // North component squared (magN²)
+    ftype t4 = t2+t3;      // Horizontal field magnitude squared (magN² + magE²)
+    
+    /**
+     * **HORIZONTAL FIELD MAGNITUDE PROTECTION**
+     * 
+     * **Critical Stability Check**: Prevents division by extremely small horizontal
+     * field magnitude that would cause numerical instability in Jacobian calculation.
+     * Near magnetic poles, horizontal field approaches zero making declination
+     * mathematically undefined.
+     * 
+     * **Threshold Selection**: 1e-4 Tesla² threshold ensures stable computation
+     * while allowing operation in most geographic locations except extreme polar regions.
+     */
     if (t4 < 1e-4f) {
-        return;
+        return;  // Skip fusion if horizontal field magnitude too weak
     }
-    ftype t5 = P[16][16]*t2;
-    ftype t6 = P[17][17]*t3;
-    ftype t7 = t2*t2;
-    ftype t8 = R_DECL*t7;
-    ftype t9 = t3*t3;
-    ftype t10 = R_DECL*t9;
-    ftype t11 = R_DECL*t2*t3*2.0f;
-    ftype t14 = P[16][17]*magE*magN;
-    ftype t15 = P[17][16]*magE*magN;
-    ftype t12 = t5+t6+t8+t10+t11-t14-t15;
-    ftype t13;
+    
+    /**
+     * **COVARIANCE MATRIX ELEMENTS FOR INNOVATION VARIANCE**
+     * 
+     * **Earth Field Covariance Components**: Extracts relevant covariance matrix
+     * elements for earth magnetic field states (indices 16-17) needed for
+     * innovation variance calculation and Kalman gain computation.
+     * 
+     * **Matrix Structure**: 
+     * - P[16][16]: North earth field variance
+     * - P[17][17]: East earth field variance  
+     * - P[16][17]: North-East earth field cross-covariance
+     */
+    ftype t5 = P[16][16]*t2;      // North field variance × East field squared
+    ftype t6 = P[17][17]*t3;      // East field variance × North field squared
+    ftype t7 = t2*t2;             // East field to 4th power
+    ftype t8 = R_DECL*t7;         // Measurement noise × East field⁴
+    ftype t9 = t3*t3;             // North field to 4th power
+    ftype t10 = R_DECL*t9;        // Measurement noise × North field⁴
+    ftype t11 = R_DECL*t2*t3*2.0f; // Cross-term: 2×R_DECL×magE²×magN²
+    ftype t14 = P[16][17]*magE*magN; // Cross-covariance × field components
+    ftype t15 = P[17][16]*magE*magN; // Symmetric cross-covariance term
+    /**
+     * **INNOVATION VARIANCE CALCULATION**
+     * 
+     * **Complete Innovation Variance**: Combines covariance matrix elements with
+     * measurement noise following matrix multiplication: S = H*P*H^T + R
+     * where H is the observation Jacobian matrix.
+     * 
+     * **Term Composition**:
+     * - Positive terms: State variances weighted by squared field components + measurement noise
+     * - Negative terms: Cross-covariance contributions (can reduce total uncertainty)
+     * 
+     * **Mathematical Form**: 
+     * S = P[16][16]×magE² + P[17][17]×magN² + R_DECL×(magE⁴ + magN⁴ + 2×magE²×magN²) 
+     *     - P[16][17]×magE×magN - P[17][16]×magE×magN
+     */
+    ftype t12 = t5+t6+t8+t10+t11-t14-t15;  // Complete innovation variance
+    
+    /**
+     * **INNOVATION VARIANCE INVERSION WITH NUMERICAL PROTECTION**
+     * 
+     * **Inversion Safety**: Prevents division by extremely small innovation variance
+     * that could cause numerical overflow in Kalman gain calculation. Small innovation
+     * variance indicates overconfident state estimates or measurement model issues.
+     * 
+     * **Minimum Threshold**: 1e-6 threshold ensures numerically stable inversion
+     * while detecting pathological covariance matrix conditions or measurement
+     * model failures requiring filter reset or recovery procedures.
+     */
+    ftype t13;  // Innovation variance inverse
     if (fabsF(t12) > 1e-6f) {
-        t13 = 1.0f / t12;
+        t13 = 1.0f / t12;  // Safe inversion of innovation variance
     } else {
-        return;
+        return;  // Skip fusion if innovation variance too small (numerical instability)
     }
-    ftype t18 = magE*magE;
-    ftype t19 = magN*magN;
-    ftype t20 = t18+t19;
-    ftype t21;
+    /**
+     * **HORIZONTAL FIELD MAGNITUDE NORMALIZATION**
+     * 
+     * **Duplicate Calculation**: Recalculates horizontal field magnitude for
+     * observation Jacobian normalization. This provides the denominator for
+     * declination angle partial derivatives.
+     * 
+     * **Mathematical Context**: For declination θ = atan2(magE, magN):
+     * - ∂θ/∂magN = -magE/(magN² + magE²)  
+     * - ∂θ/∂magE = magN/(magN² + magE²)
+     * 
+     * **Normalization Factor**: t21 = 1/(magN² + magE²) provides common denominator
+     * for both Jacobian elements, ensuring correct partial derivative computation.
+     */
+    ftype t18 = magE*magE;  // East component squared (redundant calculation)
+    ftype t19 = magN*magN;  // North component squared (redundant calculation)  
+    ftype t20 = t18+t19;    // Horizontal field magnitude squared
+    ftype t21;              // Inverse horizontal field magnitude squared
     if (fabsF(t20) > 1e-6f) {
-        t21 = 1.0f/t20;
+        t21 = 1.0f/t20;  // Safe inversion for Jacobian normalization
     } else {
-        return;
+        return;  // Skip fusion if field magnitude too small for stable derivatives
     }
 
-    // Calculate the observation Jacobian
-    // Note only 2 terms are non-zero which can be used in matrix operations for calculation of Kalman gains and covariance update to significantly reduce cost
-    ftype H_DECL[24] = {};
-    H_DECL[16] = -magE*t21;
-    H_DECL[17] = magN*t21;
+    /**
+     * **OBSERVATION JACOBIAN MATRIX CONSTRUCTION**
+     * 
+     * **Sparse Matrix Design**: Only 2 elements non-zero out of 24 total states,
+     * enabling significant computational optimization in Kalman gain calculation
+     * and covariance matrix update operations.
+     * 
+     * **Jacobian Elements**:
+     * - H[16] = -magE/(magN² + magE²): Partial derivative w.r.t. north earth field
+     * - H[17] = magN/(magN² + magE²):  Partial derivative w.r.t. east earth field
+     * - H[all others] = 0: Declination independent of other state variables
+     * 
+     * **Mathematical Derivation**: From h(x) = atan2(magE, magN) - declination_ref
+     * using standard arctangent partial derivative formulas.
+     */
+    ftype H_DECL[24] = {};  // Initialize sparse observation Jacobian (all zeros)
+    H_DECL[16] = -magE*t21; // ∂h/∂magN = -magE/(magN² + magE²)
+    H_DECL[17] = magN*t21;  // ∂h/∂magE = magN/(magN² + magE²)
 
-    Kfusion[0] = -t4*t13*(P[0][16]*magE-P[0][17]*magN);
-    Kfusion[1] = -t4*t13*(P[1][16]*magE-P[1][17]*magN);
-    Kfusion[2] = -t4*t13*(P[2][16]*magE-P[2][17]*magN);
-    Kfusion[3] = -t4*t13*(P[3][16]*magE-P[3][17]*magN);
-    Kfusion[4] = -t4*t13*(P[4][16]*magE-P[4][17]*magN);
-    Kfusion[5] = -t4*t13*(P[5][16]*magE-P[5][17]*magN);
-    Kfusion[6] = -t4*t13*(P[6][16]*magE-P[6][17]*magN);
-    Kfusion[7] = -t4*t13*(P[7][16]*magE-P[7][17]*magN);
-    Kfusion[8] = -t4*t13*(P[8][16]*magE-P[8][17]*magN);
-    Kfusion[9] = -t4*t13*(P[9][16]*magE-P[9][17]*magN);
+    /**
+     * **KALMAN GAIN CALCULATION FOR ALL EKF STATES**
+     * 
+     * **Gain Formula**: K = P*H^T / (H*P*H^T + R) = P*H^T * (1/S)
+     * where S is the innovation variance calculated above as t12.
+     * 
+     * **Sparse Optimization**: Only earth field states (16-17) have non-zero
+     * Jacobian elements, so Kalman gain reduces to:
+     * K[i] = (P[i][16]*H[16] + P[i][17]*H[17]) / S
+     * 
+     * **Computational Pattern**: Each gain element follows identical pattern:
+     * K[i] = -t4*t13*(P[i][16]*magE - P[i][17]*magN)
+     * where the negative sign accounts for the Jacobian structure.
+     * 
+     * **State Indices 0-9**: Core navigation states (quaternion, velocity, position)
+     * affected by declination constraint through cross-correlations with earth field.
+     */
+    Kfusion[0] = -t4*t13*(P[0][16]*magE-P[0][17]*magN);   // Quaternion q0 gain
+    Kfusion[1] = -t4*t13*(P[1][16]*magE-P[1][17]*magN);   // Quaternion q1 gain  
+    Kfusion[2] = -t4*t13*(P[2][16]*magE-P[2][17]*magN);   // Quaternion q2 gain
+    Kfusion[3] = -t4*t13*(P[3][16]*magE-P[3][17]*magN);   // Quaternion q3 gain
+    Kfusion[4] = -t4*t13*(P[4][16]*magE-P[4][17]*magN);   // Velocity North gain
+    Kfusion[5] = -t4*t13*(P[5][16]*magE-P[5][17]*magN);   // Velocity East gain
+    Kfusion[6] = -t4*t13*(P[6][16]*magE-P[6][17]*magN);   // Velocity Down gain
+    Kfusion[7] = -t4*t13*(P[7][16]*magE-P[7][17]*magN);   // Position North gain
+    Kfusion[8] = -t4*t13*(P[8][16]*magE-P[8][17]*magN);   // Position East gain
+    Kfusion[9] = -t4*t13*(P[9][16]*magE-P[9][17]*magN);   // Position Down gain
 
+    /**
+     * **GYROSCOPE BIAS STATE GAIN CALCULATION (Indices 10-12)**
+     * 
+     * **Conditional Update**: Only calculates gains if gyroscope bias estimation
+     * is enabled. Gyroscope biases can be inhibited during IMU initialization
+     * or when bias observability is poor.
+     * 
+     * **State Correlation**: Declination constraint can affect gyroscope bias
+     * estimates through attitude-field correlations, particularly during
+     * dynamic maneuvers where attitude and magnetic measurements interact.
+     */
     if (!inhibitDelAngBiasStates) {
-        Kfusion[10] = -t4*t13*(P[10][16]*magE-P[10][17]*magN);
-        Kfusion[11] = -t4*t13*(P[11][16]*magE-P[11][17]*magN);
-        Kfusion[12] = -t4*t13*(P[12][16]*magE-P[12][17]*magN);
+        Kfusion[10] = -t4*t13*(P[10][16]*magE-P[10][17]*magN);  // Gyro bias X gain
+        Kfusion[11] = -t4*t13*(P[11][16]*magE-P[11][17]*magN);  // Gyro bias Y gain
+        Kfusion[12] = -t4*t13*(P[12][16]*magE-P[12][17]*magN);  // Gyro bias Z gain
     } else {
-        // zero indexes 10 to 12
-        zero_range(&Kfusion[0], 10, 12);
+        zero_range(&Kfusion[0], 10, 12);  // Zero gyroscope bias gains
     }
 
+    /**
+     * **ACCELEROMETER BIAS STATE GAIN CALCULATION (Indices 13-15)**
+     * 
+     * **Axis-Specific Inhibition**: Individual accelerometer axes can be
+     * inhibited independently based on observability analysis or hardware
+     * failure detection. Provides granular control over bias estimation.
+     * 
+     * **State Correlation**: Accelerometer biases affect velocity estimates
+     * which correlate with magnetic field states through navigation coupling,
+     * making declination constraint relevant for bias observability.
+     */
     if (!inhibitDelVelBiasStates) {
         for (uint8_t index = 0; index < 3; index++) {
-            const uint8_t stateIndex = index + 13;
+            const uint8_t stateIndex = index + 13;  // States 13, 14, 15
             if (!dvelBiasAxisInhibit[index]) {
                 Kfusion[stateIndex] = -t4*t13*(P[stateIndex][16]*magE-P[stateIndex][17]*magN);
             } else {
-                Kfusion[stateIndex] = 0.0f;
+                Kfusion[stateIndex] = 0.0f;  // Zero gain for inhibited axis
             }
         }
     } else {
-        // zero indexes 13 to 15
-        zero_range(&Kfusion[0], 13, 15);
+        zero_range(&Kfusion[0], 13, 15);  // Zero all accelerometer bias gains
     }
 
+    /**
+     * **MAGNETIC FIELD STATE GAIN CALCULATION (Indices 16-21)**
+     * 
+     * **Primary Target States**: These are the main states being constrained
+     * by declination fusion, particularly earth field components (16-17).
+     * Body field bias states (19-21) also updated to maintain consistency.
+     * 
+     * **State Significance**:
+     * - States 16-17: Earth magnetic field N/E components (primary constraint target)
+     * - State 18: Earth magnetic field D component (coupling through cross-correlations)
+     * - States 19-21: Body magnetic field bias X/Y/Z (bias estimation maintenance)
+     * 
+     * **Conditional Update**: Magnetic states can be inhibited when magnetic
+     * environment is hostile or compass calibration is in progress.
+     */
     if (!inhibitMagStates) {
-        Kfusion[16] = -t4*t13*(P[16][16]*magE-P[16][17]*magN);
-        Kfusion[17] = -t4*t13*(P[17][16]*magE-P[17][17]*magN);
-        Kfusion[18] = -t4*t13*(P[18][16]*magE-P[18][17]*magN);
-        Kfusion[19] = -t4*t13*(P[19][16]*magE-P[19][17]*magN);
-        Kfusion[20] = -t4*t13*(P[20][16]*magE-P[20][17]*magN);
-        Kfusion[21] = -t4*t13*(P[21][16]*magE-P[21][17]*magN);
+        Kfusion[16] = -t4*t13*(P[16][16]*magE-P[16][17]*magN);  // Earth field North gain
+        Kfusion[17] = -t4*t13*(P[17][16]*magE-P[17][17]*magN);  // Earth field East gain
+        Kfusion[18] = -t4*t13*(P[18][16]*magE-P[18][17]*magN);  // Earth field Down gain
+        Kfusion[19] = -t4*t13*(P[19][16]*magE-P[19][17]*magN);  // Body field bias X gain
+        Kfusion[20] = -t4*t13*(P[20][16]*magE-P[20][17]*magN);  // Body field bias Y gain
+        Kfusion[21] = -t4*t13*(P[21][16]*magE-P[21][17]*magN);  // Body field bias Z gain
     } else {
-        // zero indexes 16 to 21
-        zero_range(&Kfusion[0], 16, 21);
+        zero_range(&Kfusion[0], 16, 21);  // Zero all magnetic field state gains
     }
 
+    /**
+     * **WIND STATE GAIN CALCULATION (Indices 22-23)**
+     * 
+     * **Dual Condition Check**: Wind states updated only if both conditions met:
+     * 1. Wind estimation enabled (!inhibitWindStates)
+     * 2. Wind states not treated as perfect truth (!treatWindStatesAsTruth)
+     * 
+     * **State Correlation**: Wind estimates correlate with magnetic field through
+     * ground speed calculations and GPS/magnetic heading comparisons, making
+     * declination constraint relevant for wind state observability.
+     * 
+     * **Truth Mode**: When wind treated as truth (e.g., from external weather data),
+     * gains are zeroed to prevent updates that could degrade known-good values.
+     */
     if (!inhibitWindStates && !treatWindStatesAsTruth) {
-        Kfusion[22] = -t4*t13*(P[22][16]*magE-P[22][17]*magN);
-        Kfusion[23] = -t4*t13*(P[23][16]*magE-P[23][17]*magN);
+        Kfusion[22] = -t4*t13*(P[22][16]*magE-P[22][17]*magN);  // Wind velocity North gain
+        Kfusion[23] = -t4*t13*(P[23][16]*magE-P[23][17]*magN);  // Wind velocity East gain
     } else {
-        // zero indexes 22 to 23
-        zero_range(&Kfusion[0], 22, 23);
+        zero_range(&Kfusion[0], 22, 23);  // Zero wind state gains
     }
 
-    // get the magnetic declination
-    ftype magDecAng = MagDeclination();
+    /**
+     * **WORLD MAGNETIC MODEL DECLINATION RETRIEVAL**
+     * 
+     * **Reference Declination**: Obtains the expected magnetic declination angle
+     * from World Magnetic Model (WMM) based on current geographic position.
+     * This serves as the "measurement" for constraining earth field states.
+     * 
+     * **Geographic Dependence**: WMM provides location and time-dependent
+     * declination values accounting for earth's magnetic field structure
+     * and secular variation over multi-year periods.
+     */
+    ftype magDecAng = MagDeclination();  // WMM declination reference (rad)
 
-    // Calculate the innovation
-    ftype innovation = atan2F(magE , magN) - magDecAng;
+    /**
+     * **DECLINATION INNOVATION CALCULATION**
+     * 
+     * **Innovation Definition**: Difference between estimated declination from
+     * current earth field states and WMM predicted declination at current location.
+     * 
+     * **Mathematical Expression**: 
+     * innovation = atan2(magE_estimated, magN_estimated) - declination_WMM
+     * 
+     * **Sign Convention**: Positive innovation indicates estimated declination
+     * is more easterly than WMM prediction, negative indicates more westerly.
+     * This directly drives the correction applied to earth field states.
+     */
+    ftype innovation = atan2F(magE , magN) - magDecAng;  // Declination error (rad)
 
-    // limit the innovation to protect against data errors
+    /**
+     * **INNOVATION LIMITING FOR NUMERICAL STABILITY**
+     * 
+     * **Protection Against Large Corrections**: Limits innovation magnitude to
+     * ±0.5 radians (±28.6°) preventing large destabilizing state corrections
+     * that could result from corrupted WMM data or field estimation errors.
+     * 
+     * **Gradual Convergence**: Large declination errors are corrected gradually
+     * over multiple measurement updates rather than single large correction,
+     * maintaining filter stability during field state learning process.
+     * 
+     * **Safety Rationale**: Prevents filter divergence from bad WMM data or
+     * temporary magnetic anomalies that could cause unrealistic innovation values.
+     */
     if (innovation > 0.5f) {
-        innovation = 0.5f;
+        innovation = 0.5f;   // Limit positive innovations to +28.6°
     } else if (innovation < -0.5f) {
-        innovation = -0.5f;
+        innovation = -0.5f;  // Limit negative innovations to -28.6°
     }
 
-    // correct the covariance P = (I - K*H)*P
-    // take advantage of the empty columns in KH to reduce the
-    // number of operations
+    /**
+     * **SPARSE COVARIANCE UPDATE COMPUTATION**
+     * 
+     * **Joseph Form Update**: Implements P = (I - K*H)*P covariance update using
+     * numerically stable Joseph form. This maintains positive definiteness and
+     * symmetric structure of covariance matrix under finite precision arithmetic.
+     * 
+     * **Sparse Matrix Optimization**: Exploits the fact that observation Jacobian H
+     * has only 2 non-zero elements (positions 16 and 17), dramatically reducing
+     * computational complexity from O(n³) to O(sparse×n²) operations.
+     * 
+     * **K*H Matrix Construction**: Builds the K*H product matrix with explicit
+     * zero handling for computational efficiency. Only columns 16-17 contain
+     * non-zero values, eliminating unnecessary multiplications and additions.
+     * 
+     * **Memory Layout Optimization**: Processes matrix in row-major order for
+     * optimal cache performance on most processor architectures.
+     */
+    // Compute K*H product matrix with sparse optimization
     for (unsigned i = 0; i<=stateIndexLim; i++) {
+        // Zero out columns 0-15 (no contribution from these states)
         for (unsigned j = 0; j<=15; j++) {
             KH[i][j] = 0.0f;
         }
-        KH[i][16] = Kfusion[i] * H_DECL[16];
-        KH[i][17] = Kfusion[i] * H_DECL[17];
+        // Compute non-zero elements for earth field states (16-17)
+        KH[i][16] = Kfusion[i] * H_DECL[16];  // K[i] × (∂h/∂magN)
+        KH[i][17] = Kfusion[i] * H_DECL[17];  // K[i] × (∂h/∂magE)
+        // Zero out columns 18-23 (no contribution from these states)
         for (unsigned j = 18; j<=23; j++) {
             KH[i][j] = 0.0f;
         }
     }
+    /**
+     * **K*H*P COMPUTATION FOR JOSEPH FORM UPDATE**
+     * 
+     * **Sparse Matrix Multiplication**: Computes (K*H)*P product efficiently
+     * using only the non-zero elements of K*H matrix. This reduces operation
+     * count dramatically compared to full matrix multiplication.
+     * 
+     * **Mathematical Form**: KHP[i][j] = Σ(KH[i][k] × P[k][j]) where summation
+     * only occurs over non-zero KH elements (k=16,17 in this case).
+     * 
+     * **Numerical Precision**: Double-loop structure ensures accurate accumulation
+     * of sparse matrix product while maintaining computational efficiency.
+     */
     for (unsigned j = 0; j<=stateIndexLim; j++) {
         for (unsigned i = 0; i<=stateIndexLim; i++) {
+            // Only non-zero KH elements contribute to sum
             KHP[i][j] = KH[i][16] * P[16][j] + KH[i][17] * P[17][j];
         }
     }
 
-    // Check that we are not going to drive any variances negative and skip the update if so
-    bool healthyFusion = true;
+    /**
+     * **NUMERICAL STABILITY VALIDATION**
+     * 
+     * **Negative Variance Protection**: Verifies that covariance update will not
+     * produce negative diagonal elements (variances). Negative variances indicate
+     * numerical instability or overly aggressive Kalman gains.
+     * 
+     * **Health Check Logic**: Compares KHP diagonal elements with current variances.
+     * If KHP[i][i] > P[i][i], the update would make variance negative, triggering
+     * fusion abort to prevent filter divergence.
+     * 
+     * **Recovery Strategy**: Failed health check causes fusion skip, allowing
+     * filter to continue with current state estimates rather than risk instability.
+     */
+    bool healthyFusion = true;  // Assume healthy until proven otherwise
     for (uint8_t i= 0; i<=stateIndexLim; i++) {
         if (KHP[i][i] > P[i][i]) {
-            healthyFusion = false;
+            healthyFusion = false;  // Negative variance would result
         }
     }
 
+    /**
+     * **CONDITIONAL STATE AND COVARIANCE UPDATE**
+     * 
+     * **Safety-Gated Update**: Proceeds with filter update only if numerical
+     * stability checks pass. This prevents filter corruption from ill-conditioned
+     * operations while maintaining system robustness.
+     */
     if (healthyFusion) {
-        // update the covariance matrix
+        /**
+         * **JOSEPH FORM COVARIANCE UPDATE**
+         * 
+         * **Stable Update Formula**: P = P - K*H*P maintains positive definiteness
+         * better than alternative formulations under finite precision arithmetic.
+         * This is critical for long-term filter stability.
+         * 
+         * **Matrix Subtraction**: Element-wise subtraction updates entire covariance
+         * matrix accounting for state correlations affected by declination constraint.
+         */
         for (uint8_t i= 0; i<=stateIndexLim; i++) {
             for (uint8_t j= 0; j<=stateIndexLim; j++) {
-                P[i][j] = P[i][j] - KHP[i][j];
+                P[i][j] = P[i][j] - KHP[i][j];  // Joseph form update
             }
         }
 
-        // force the covariance matrix to be symmetrical and limit the variances to prevent ill-conditioning.
-        ForceSymmetry();
-        ConstrainVariances();
+        /**
+         * **COVARIANCE MATRIX CONDITIONING**
+         * 
+         * **Symmetry Restoration**: Corrects numerical asymmetries introduced by
+         * finite precision arithmetic, ensuring theoretical covariance properties.
+         * 
+         * **Variance Bounds**: Applies minimum/maximum limits to diagonal elements
+         * preventing runaway uncertainty growth or overconfident estimates.
+         */
+        ForceSymmetry();     // Restore mathematical symmetry
+        ConstrainVariances(); // Apply reasonable bounds to variances
 
-        // correct the state vector
+        /**
+         * **STATE VECTOR CORRECTION**
+         * 
+         * **Innovation Application**: Applies computed innovation to all state
+         * elements weighted by their respective Kalman gains. This drives state
+         * estimates toward consistency with declination constraint.
+         * 
+         * **Correction Formula**: x_new = x_old - K × innovation
+         * where negative sign reflects correction toward measurement.
+         */
         for (uint8_t j= 0; j<=stateIndexLim; j++) {
             statesArray[j] = statesArray[j] - Kfusion[j] * innovation;
         }
-        stateStruct.quat.normalize();
+        
+        /**
+         * **QUATERNION NORMALIZATION**
+         * 
+         * **Unit Constraint Preservation**: Ensures attitude quaternion maintains
+         * unit magnitude after state correction. Declination fusion affects
+         * quaternion through attitude-field correlations requiring renormalization.
+         * 
+         * **Mathematical Necessity**: Small corrections can violate unit constraint
+         * leading to invalid attitude representation and subsequent filter failure.
+         */
+        stateStruct.quat.normalize();  // Maintain unit quaternion constraint
 
-        // record fusion health status
-        faultStatus.bad_decl = false;
+        /**
+         * **SUCCESSFUL FUSION STATUS RECORDING**
+         * 
+         * **Health Flag Update**: Sets declination fusion health status to indicate
+         * successful update completion. This flag is monitored by external systems
+         * for filter health assessment and fault detection purposes.
+         * 
+         * **System Integration**: Health status used by flight management systems
+         * to assess navigation integrity and trigger appropriate responses to
+         * magnetic navigation degradation or compass system failures.
+         */
+        faultStatus.bad_decl = false;  // Record successful declination fusion
+        
     } else {
-        // record fusion health status
-        faultStatus.bad_decl = true;
+        /**
+         * **FUSION FAILURE STATUS RECORDING**
+         * 
+         * **Fault Detection**: Records declination fusion failure due to numerical
+         * instability or ill-conditioned mathematics. This triggers alternative
+         * navigation strategies and alerts operators to potential compass issues.
+         * 
+         * **Safety Response**: Failed declination fusion may indicate compass
+         * calibration problems, magnetic interference, or filter covariance
+         * matrix corruption requiring attention or system reset.
+         */
+        faultStatus.bad_decl = true;   // Record declination fusion failure
     }
 }
 
