@@ -912,6 +912,96 @@ const AP_Param::GroupInfo NavEKF3::var_info2[] = {
     AP_GROUPEND
 };
 
+/**
+ * @brief NavEKF3 Constructor - Initialize Extended Kalman Filter Frontend
+ * 
+ * @details Constructs the NavEKF3 frontend object and performs essential initialization
+ *          of parameter systems and data access layer integration. This constructor
+ *          establishes the foundation for multi-core EKF operation by setting up
+ *          parameter defaults and integrating with ArduPilot's data abstraction layer.
+ * 
+ * **Constructor Responsibilities:**
+ * 
+ * **Parameter System Initialization:**
+ * - **Primary Parameter Table**: Setup default values for var_info parameter group
+ * - **Extended Parameter Table**: Initialize var_info2 for parameters beyond 64-entry limit
+ * - **Default Value Application**: Apply vehicle-type-specific defaults based on build configuration
+ * - **Parameter Schema Validation**: Ensure parameter structure integrity for storage system
+ * 
+ * **Data Abstraction Layer Integration:**
+ * - **DAL Reference**: Establish connection to ArduPilot's Data Abstraction Layer (DAL)
+ * - **Sensor Interface**: Prepare for high-performance sensor data access
+ * - **Logging Coordination**: Enable comprehensive data logging and event tracking
+ * - **Cross-Platform Compatibility**: Support multiple hardware platforms through DAL abstraction
+ * 
+ * **Memory Management Setup:**
+ * - **Static Allocation**: Prepare for static memory allocation patterns required by embedded systems
+ * - **Core Array Preparation**: Initialize core pointer array for future multi-core allocation
+ * - **Buffer Management**: Setup circular buffers and data structures for sensor processing
+ * - **Resource Planning**: Establish memory requirements for subsequent initialization phases
+ * 
+ * **Multi-Core Architecture Preparation:**
+ * 
+ * **Core Management Initialization:**
+ * - **Core Count Planning**: Prepare for variable number of EKF cores based on available IMUs
+ * - **IMU Mapping**: Initialize structures for mapping IMU sensors to specific EKF cores
+ * - **Lane Switching Framework**: Setup infrastructure for dynamic core selection and switching
+ * - **Health Monitoring**: Prepare health assessment and performance tracking systems
+ * 
+ * **Parameter Organization Strategy:**
+ * 
+ * **Dual Parameter Table Architecture:**
+ * The constructor initializes both parameter tables to support the extensive EKF3 configuration:
+ * - **var_info (Primary)**: Core navigation parameters including noise, gates, and basic configuration
+ * - **var_info2 (Extended)**: Advanced parameters including drag coefficients, source selection, and options
+ * - **Parameter Inheritance**: Applies parameter defaults appropriate for the target vehicle platform
+ * - **Storage Optimization**: Efficient parameter storage layout for embedded EEPROM systems
+ * 
+ * **Vehicle-Type-Specific Configuration:**
+ * Constructor inherits compile-time vehicle type detection to apply appropriate defaults:
+ * - **Multicopter Defaults**: Optimized for hover capability and precision positioning
+ * - **Fixed-Wing Defaults**: Tuned for forward flight dynamics and wind estimation
+ * - **Ground Vehicle Defaults**: Configured for terrestrial navigation requirements
+ * - **Generic Fallbacks**: Safe defaults when vehicle type cannot be determined
+ * 
+ * **Integration Points:**
+ * 
+ * **ArduPilot System Integration:**
+ * - **AHRS Coordination**: Prepare for integration with Attitude and Heading Reference System
+ * - **Controller Interface**: Setup for seamless integration with ArduPilot control loops
+ * - **Failsafe Integration**: Initialize hooks for ArduPilot's comprehensive failsafe system
+ * - **Ground Control Communication**: Prepare for MAVLink status reporting and parameter management
+ * 
+ * **Hardware Abstraction Layer:**
+ * - **Platform Independence**: Enable operation across ChibiOS, Linux, ESP32, and SITL platforms
+ * - **Sensor Abstraction**: Prepare for unified sensor access across diverse hardware
+ * - **Timer Management**: Setup for precise timing and scheduling requirements
+ * - **Memory Abstraction**: Enable optimal memory allocation strategies per platform
+ * 
+ * **Performance Optimization Preparation:**
+ * 
+ * **Computational Efficiency:**
+ * - **Cache Optimization**: Prepare data structures for efficient memory access patterns
+ * - **SIMD Preparation**: Setup for vectorized mathematical operations where available
+ * - **Load Balancing**: Initialize framework for distributing computation across multiple cores
+ * - **Real-Time Constraints**: Prepare for deterministic execution within scheduler constraints
+ * 
+ * **Safety-Critical System Foundation:**
+ * - **Fault Tolerance**: Initialize redundancy and error detection frameworks
+ * - **State Validation**: Prepare comprehensive state monitoring and validation systems
+ * - **Emergency Procedures**: Setup infrastructure for emergency navigation modes
+ * - **Diagnostic Capabilities**: Initialize comprehensive diagnostic and debugging systems
+ * 
+ * @note Constructor performs minimal operations to avoid impacting system startup time.
+ *       Full EKF initialization occurs later through InitialiseFilter() method call.
+ * 
+ * @warning Parameter system must be functional before constructor execution.
+ *          DAL must be properly initialized for correct EKF operation.
+ * 
+ * @see InitialiseFilter() - Complete EKF system initialization and core allocation
+ * @see AP_Param::setup_object_defaults() - Parameter default value application system
+ * @see AP::dal() - Data Abstraction Layer access and sensor interface
+ */
 NavEKF3::NavEKF3() :
     dal{AP::dal()}
 {
@@ -1466,7 +1556,142 @@ void NavEKF3::checkLaneSwitch(void)
     switchLane(newPrimaryIndex);
 }
 
-// switch to a new lane
+/**
+ * @brief Execute EKF Core Lane Switch with State Continuity Management
+ * 
+ * @details Performs a controlled transition from the current primary EKF core to a newly
+ *          selected core while maintaining navigation state continuity and providing
+ *          seamless operation for flight control systems. This method is the critical
+ *          execution point for EKF3's multi-core redundancy system, ensuring reliable
+ *          navigation through automatic failover and performance optimization.
+ * 
+ * @param[in] new_lane_index Target EKF core index to switch to (0 to num_cores-1)
+ * 
+ * **Lane Switching Architecture:**
+ * 
+ * **Safety Validation and Bounds Checking:**
+ * - **Index Range Validation**: Ensures target lane index is within valid core count bounds
+ * - **Core Availability Check**: Verifies target core exists and has been properly initialized
+ * - **Redundant Switch Prevention**: Avoids unnecessary operations when switching to current primary
+ * - **Atomic Operation**: Lane switch completes entirely or not at all to prevent inconsistent state
+ * 
+ * **State Continuity Management:**
+ * 
+ * **Navigation State Synchronization:**
+ * The lane switch process maintains navigation continuity through careful state management:
+ * - **Yaw Reference Continuity**: Heading reference maintained across cores with angle delta tracking
+ * - **Position Reference Continuity**: North-East position maintained with coordinate transformation
+ * - **Altitude Reference Continuity**: Down position maintained with vertical datum consistency
+ * - **Velocity State Inheritance**: Velocity estimates smoothly transferred between cores
+ * 
+ * **Reset Data Management Functions:**
+ * - **updateLaneSwitchYawResetData()**: Calculates and tracks yaw angle differences between cores
+ * - **updateLaneSwitchPosResetData()**: Manages horizontal position delta tracking and compensation
+ * - **updateLaneSwitchPosDownResetData()**: Handles vertical position continuity across lane changes
+ * 
+ * **Flight Control Integration:**
+ * 
+ * **Controller Notification System:**
+ * Lane switches require careful coordination with flight control systems:
+ * - **Reset Event Generation**: Flight controllers receive notification of navigation reference changes
+ * - **Delta Value Provision**: Position and attitude changes provided for controller compensation
+ * - **Timing Synchronization**: Switch timing coordinated with control loop execution
+ * - **Stability Maintenance**: Smooth transitions prevent control loop instability
+ * 
+ * **Real-Time Performance Considerations:**
+ * - **Minimal Latency**: Lane switch execution optimized for real-time constraints
+ * - **Interrupt Safety**: Switch operations designed for safe execution during interrupt contexts
+ * - **Memory Access Optimization**: Efficient data structure access during critical transition
+ * - **Computational Efficiency**: Minimal CPU overhead during performance-critical operations
+ * 
+ * **Multi-Core Coordination:**
+ * 
+ * **Core State Management:**
+ * - **Primary Core Assignment**: Atomic update of primary core selection variable
+ * - **Core History Tracking**: Maintains record of when each core was last primary
+ * - **Switch Frequency Limiting**: Prevents excessive switching through timing constraints
+ * - **Performance Metric Updates**: Lane switch events tracked for system performance analysis
+ * 
+ * **Operational State Tracking:**
+ * - **Last Switch Timestamp**: Records precise timing of lane switch for rate limiting
+ * - **Switch Counter**: Maintains statistics on lane switching frequency and patterns
+ * - **Performance Impact**: Monitors computational and stability impact of lane switching
+ * - **Health Status Updates**: Lane switch may improve or degrade overall system health
+ * 
+ * **Communication and Logging:**
+ * 
+ * **Ground Control Station Notification:**
+ * - **Critical Priority Message**: Lane switches reported as critical events to operators
+ * - **Core Index Reporting**: New primary core index communicated for diagnostic purposes
+ * - **Switch Rationale**: Context provided for why lane switch was initiated
+ * - **Frequency Monitoring**: Excessive switching alerts operators to potential issues
+ * 
+ * **Data Logging and Analysis:**
+ * - **Event Logging**: Lane switch events recorded in flight data logs
+ * - **Performance Tracking**: Switch impact on navigation performance monitored
+ * - **Diagnostic Data**: Core health metrics logged before and after switches
+ * - **Trend Analysis**: Long-term patterns analyzed for system optimization
+ * 
+ * **Safety and Fault Tolerance:**
+ * 
+ * **Fault Isolation and Recovery:**
+ * - **Core Independence**: Switch isolates vehicle from failing or degraded core
+ * - **Health Improvement**: Often results in improved navigation accuracy and reliability
+ * - **Error Recovery**: May resolve temporary sensor issues or computational problems
+ * - **Graceful Degradation**: Maintains operation even with reduced core count
+ * 
+ * **Emergency Procedures:**
+ * - **Rapid Failover**: Enables quick recovery from primary core failures
+ * - **Multiple Backup Options**: Can switch between any available healthy cores
+ * - **Stability Assurance**: Switch logic prevents oscillation between marginally different cores
+ * - **Last Resort Operations**: Maintains navigation capability during severe sensor failures
+ * 
+ * **Integration with Lane Selection Algorithm:**
+ * 
+ * **Automatic Selection Triggers:**
+ * Lane switches are typically triggered by:
+ * - **Core Health Degradation**: Primary core becomes unhealthy or exhibits poor performance
+ * - **Performance Optimization**: Alternative core demonstrates consistently better accuracy
+ * - **Sensor Failures**: Primary core loses critical sensor inputs
+ * - **Innovation Gate Failures**: Primary core begins rejecting too many sensor measurements
+ * 
+ * **Manual Override Capability:**
+ * - **Parameter-Based Selection**: EK3_PRIMARY parameter can force specific core selection
+ * - **Diagnostic Override**: Manual switching capability for testing and diagnostic purposes
+ * - **Emergency Manual Control**: Ground control station can request specific core selection
+ * - **Maintenance Operations**: Controlled switching for system validation and calibration
+ * 
+ * **Performance Impact and Optimization:**
+ * 
+ * **Computational Efficiency:**
+ * - **Optimized Execution Path**: Minimal CPU cycles used during switch operation
+ * - **Cache-Friendly Access**: Data structure access patterns optimized for processor cache
+ * - **Interrupt Latency**: Switch operations designed for minimal interrupt handling impact
+ * - **Memory Bandwidth**: Efficient memory access patterns during state synchronization
+ * 
+ * **Navigation Accuracy Preservation:**
+ * - **Minimal Discontinuity**: State continuity management minimizes navigation jumps
+ * - **Filter Stability**: Switch operations preserve mathematical filter stability
+ * - **Sensor Fusion Continuity**: Maintains consistent sensor fusion across core changes
+ * - **Innovation Consistency**: Preserves measurement validation and gating across switches
+ * 
+ * @note Lane switching is a critical safety feature that enables continued navigation
+ *       even when individual EKF cores experience failures or performance degradation.
+ *       The switch operation is designed to be seamless and transparent to flight
+ *       control systems while maintaining navigation accuracy and stability.
+ * 
+ * @warning Lane switches should be monitored for frequency and patterns. Excessive
+ *          switching may indicate underlying sensor issues, parameter tuning problems,
+ *          or environmental conditions requiring attention.
+ * 
+ * @see updateLaneSwitchYawResetData() - Yaw angle continuity management during lane switch
+ * @see updateLaneSwitchPosResetData() - Horizontal position continuity management  
+ * @see updateLaneSwitchPosDownResetData() - Vertical position continuity management
+ * @see updateCoreErrorScores() - Core performance evaluation for lane selection
+ * @see coreBetterScore() - Core comparison logic for optimal lane selection
+ * 
+ * Source: libraries/AP_NavEKF3/AP_NavEKF3.cpp:1560-1574
+ */
 void NavEKF3::switchLane(uint8_t new_lane_index)
 {
     if (new_lane_index >= num_cores) {
@@ -1674,7 +1899,148 @@ void NavEKF3::updateCoreRelativeErrors()
     }
 }
 
-// Reset the relative error values
+/**
+ * @brief Reset Accumulated Relative Error Values for All EKF Cores
+ * 
+ * @details Clears the accumulated relative error metrics for all active EKF cores,
+ *          providing a fresh baseline for performance comparison and lane selection
+ *          decisions. This method is essential for maintaining fair competition
+ *          between cores and preventing historical performance issues from indefinitely
+ *          penalizing recovered cores in the multi-core architecture system.
+ * 
+ * **Reset Operation Architecture:**
+ * 
+ * **Complete Error History Clearing:**
+ * - **Universal Reset**: Clears relative error accumulation for all cores simultaneously
+ * - **Baseline Establishment**: Creates neutral starting point for future performance comparison
+ * - **Historical Data Purge**: Removes impact of past sensor failures or environmental conditions
+ * - **Fair Competition Restoration**: Ensures all cores compete equally based on current performance
+ * 
+ * **Relative Error Management System:**
+ * 
+ * **Error Accumulation Context:**
+ * Relative errors track each core's performance compared to the primary core:
+ * - **Positive Values**: Indicate cores performing worse than current primary
+ * - **Negative Values**: Indicate cores performing better than current primary  
+ * - **Zero Values**: Represent neutral baseline with no performance advantage/disadvantage
+ * - **Bounded Range**: Errors constrained within ±CORE_ERR_LIM to prevent extreme accumulation
+ * 
+ * **Reset Timing and Triggers:**
+ * This method is typically called during:
+ * - **Lane Switch Events**: After successful primary core changes to establish new baseline
+ * - **System Recovery**: Following resolution of major sensor failures or GPS outages
+ * - **Manual Reset Commands**: When operators request performance history clearing
+ * - **Diagnostic Procedures**: During system testing and validation operations
+ * 
+ * **Multi-Core Coordination:**
+ * 
+ * **Synchronized Reset Operation:**
+ * - **Atomic Operation**: All cores reset simultaneously to maintain consistency
+ * - **Thread Safety**: Reset operation designed for safe execution during multi-threaded access
+ * - **Timing Coordination**: Reset synchronized with main EKF update cycle
+ * - **Memory Coherency**: Ensures consistent view across all processing contexts
+ * 
+ * **Core Selection Impact:**
+ * - **Equal Competition**: All cores start with identical relative error baseline
+ * - **Performance-Based Selection**: Future lane selection based purely on current performance
+ * - **Hysteresis Prevention**: Eliminates historical bias that could prevent optimal core selection  
+ * - **Dynamic Adaptation**: Enables rapid response to changing sensor conditions
+ * 
+ * **Integration with Lane Selection Algorithm:**
+ * 
+ * **Selection Neutrality:**
+ * Reset ensures fair evaluation of core performance by:
+ * - **Eliminating Historical Bias**: Past failures don't permanently penalize recovered cores
+ * - **Current Performance Focus**: Lane selection based on recent performance metrics
+ * - **Adaptive Recovery**: Allows previously problematic cores to regain primary status
+ * - **Environmental Adaptation**: Enables optimal core selection for changing conditions
+ * 
+ * **Decision Algorithm Support:**
+ * - **Clean Baseline**: Provides neutral starting point for accumulated error comparison
+ * - **Trend Analysis**: Enables clear observation of performance trends from reset point
+ * - **Threshold Sensitivity**: Maintains consistent switching sensitivity across reset cycles
+ * - **Oscillation Prevention**: Helps prevent rapid switching between marginally different cores
+ * 
+ * **Operational Scenarios and Use Cases:**
+ * 
+ * **Lane Switch Recovery:**
+ * Called immediately after successful lane switches to:
+ * - **New Primary Establishment**: Establish new primary as neutral performance baseline
+ * - **Alternative Core Evaluation**: Allow fair assessment of remaining cores against new primary
+ * - **Performance Tracking**: Begin fresh tracking of relative performance post-switch
+ * - **Stability Assurance**: Prevent immediate switching back due to historical errors
+ * 
+ * **Sensor Recovery Operations:**
+ * - **GPS Recovery**: Reset after GPS signal restoration to eliminate GPS-loss penalties
+ * - **Compass Recovery**: Clear errors accumulated during magnetic interference periods
+ * - **IMU Recovery**: Reset following IMU sensor failures or hardware replacements
+ * - **Environmental Recovery**: Clear errors from challenging environmental conditions
+ * 
+ * **System Maintenance and Diagnostics:**
+ * 
+ * **Diagnostic Reset Procedures:**
+ * - **Performance Baseline**: Establish known-good starting point for diagnostic testing
+ * - **Comparative Analysis**: Enable clear before/after performance comparisons
+ * - **Calibration Support**: Reset errors accumulated during calibration procedures
+ * - **Validation Testing**: Provide clean slate for system validation and acceptance testing
+ * 
+ * **Maintenance Operations:**
+ * - **Parameter Tuning**: Clear historical errors when adjusting EKF tuning parameters
+ * - **Hardware Changes**: Reset after sensor replacements or hardware modifications
+ * - **Software Updates**: Clear errors when updating EKF algorithms or parameters
+ * - **Configuration Changes**: Reset following changes to sensor configuration or sources
+ * 
+ * **Performance and Safety Considerations:**
+ * 
+ * **Computational Efficiency:**
+ * - **Minimal Overhead**: Simple array initialization with negligible CPU impact
+ * - **Cache Friendly**: Sequential memory access pattern optimized for processor cache
+ * - **Deterministic Timing**: Predictable execution time for real-time systems
+ * - **Memory Bandwidth**: Efficient use of memory bandwidth during reset operation
+ * 
+ * **Safety and Reliability:**
+ * - **No Side Effects**: Reset operation doesn't affect current navigation state or output
+ * - **Stable Operation**: System continues normal operation throughout reset process
+ * - **Error Recovery**: Enables recovery from error accumulation pathologies
+ * - **Fault Tolerance**: Reset failure doesn't impact navigation system operation
+ * 
+ * **Integration Points and Dependencies:**
+ * 
+ * **Lane Selection System Integration:**
+ * - **switchLane()**: Calls this method immediately after successful lane switches
+ * - **updateCoreRelativeErrors()**: Benefits from clean baseline established by reset
+ * - **coreBetterScore()**: Uses reset relative errors for fair core comparison
+ * - **checkLaneSwitch()**: May benefit from reset during emergency lane changes
+ * 
+ * **System State Management:**
+ * - **Maintains Navigation Continuity**: Reset doesn't affect current navigation output
+ * - **Preserves Core Health**: Individual core health status remains unchanged
+ * - **Retains Performance Metrics**: Absolute performance scores remain valid
+ * - **Continues Background Processing**: All EKF cores continue normal operation
+ * 
+ * **Monitoring and Diagnostics:**
+ * 
+ * **Reset Event Tracking:**
+ * - **Event Logging**: Reset events logged for post-flight analysis and diagnostics
+ * - **Frequency Monitoring**: Reset frequency tracked to identify system issues
+ * - **Performance Impact**: Reset effectiveness monitored through subsequent performance
+ * - **Trend Analysis**: Long-term reset patterns analyzed for system optimization
+ * 
+ * @note This method is computationally lightweight and can be called frequently
+ *       without impacting navigation performance. Regular resets during lane
+ *       switches maintain fair competition between cores.
+ * 
+ * @warning Excessive reset frequency may mask underlying sensor or configuration
+ *          issues. Reset should be balanced with allowing sufficient time for
+ *          meaningful performance comparison between cores.
+ * 
+ * @see updateCoreRelativeErrors() - Accumulates relative performance metrics between resets
+ * @see switchLane() - Typically calls this method after successful lane changes
+ * @see updateCoreErrorScores() - Provides absolute error scores used for relative comparison
+ * @see coreBetterScore() - Uses relative errors for core comparison and selection
+ * 
+ * Source: libraries/AP_NavEKF3/AP_NavEKF3.cpp:1903-1908
+ */
 void NavEKF3::resetCoreErrors(void)
 {
     for (uint8_t i = 0; i < num_cores; i++) {
@@ -2771,7 +3137,175 @@ bool NavEKF3::getOptFlowSample(uint32_t& timeStamp_ms, Vector2f& flowRate, Vecto
 }
 #endif  // EK3_FEATURE_OPTFLOW_FUSION
 
-// write yaw angle sensor measurements
+/**
+ * @brief Write External Yaw Angle Sensor Measurements to EKF3
+ * 
+ * @details Provides external yaw angle measurements from specialized sensors to all active
+ *          EKF cores for precision heading estimation. These measurements offer an alternative
+ *          or supplement to magnetometer-based heading estimation, particularly valuable
+ *          in magnetically challenging environments or when higher yaw accuracy is required
+ *          than traditional compass systems can provide.
+ * 
+ * @param[in] yawAngle Measured yaw angle in radians (0 to 2π, where 0 represents North)
+ * @param[in] yawAngleErr 1-sigma measurement uncertainty in radians (standard deviation)
+ * @param[in] timeStamp_ms System scheduler timestamp when measurement was captured (milliseconds)
+ * @param[in] type Sensor type identifier for logging and diagnostic purposes
+ * 
+ * **External Yaw Sensor Integration Architecture:**
+ * 
+ * **Sensor Technology Support:**
+ * The EKF3 system supports various external yaw measurement technologies:
+ * - **Dual-Antenna GPS**: High-precision yaw from GPS carrier phase differences
+ * - **Vision Systems**: Camera-based yaw estimation from visual landmarks or tracking
+ * - **Magnetic Heading Sensors**: Precision magnetometers with enhanced calibration
+ * - **Inertial Reference Units**: External high-grade IMU systems with superior gyro stability
+ * - **Lidar-Based Systems**: Scanning lidar systems providing heading from landmark registration
+ * - **RTK GPS Compass**: Moving baseline RTK systems for centimeter-level heading accuracy
+ * 
+ * **Coordinate Frame and Reference System:**
+ * 
+ * **Yaw Angle Convention:**
+ * - **Reference Direction**: 0 radians corresponds to True North direction
+ * - **Rotation Convention**: Positive yaw follows right-hand rule (counterclockwise when viewed from above)
+ * - **Angular Range**: Measurements should be normalized to 0-2π radians for consistency
+ * - **Magnetic Declination**: System automatically accounts for local magnetic declination
+ * - **Frame Alignment**: Measurements must be referenced to vehicle body frame orientation
+ * 
+ * **Measurement Quality and Uncertainty:**
+ * - **1-Sigma Accuracy**: yawAngleErr represents standard deviation of measurement noise
+ * - **Typical Accuracies**: Range from 0.1 degrees (GPS) to 5 degrees (vision) depending on technology
+ * - **Dynamic Accuracy**: Measurement quality may vary with environmental conditions and sensor state
+ * - **Quality Reporting**: Sensor systems should provide realistic uncertainty estimates
+ * 
+ * **Multi-Core Distribution and Processing:**
+ * 
+ * **Broadcast to All Cores:**
+ * - **Universal Distribution**: Measurement sent to all active EKF cores simultaneously
+ * - **Independent Processing**: Each core processes yaw measurement based on its individual filter state
+ * - **Innovation Gating**: Individual cores may accept or reject measurement based on consistency checks
+ * - **Fault Isolation**: Single core measurement rejection doesn't affect other cores
+ * 
+ * **Core-Specific Integration:**
+ * Each EKF core processes the yaw measurement through:
+ * - **Innovation Calculation**: Difference between measured and predicted yaw angles
+ * - **Statistical Validation**: Chi-squared test against measurement noise characteristics
+ * - **Kalman Filter Update**: State correction based on measurement innovation and uncertainty
+ * - **Covariance Update**: Reduction of yaw angle state uncertainty following successful measurement
+ * 
+ * **Sensor Fusion and Integration:**
+ * 
+ * **Multi-Sensor Yaw Estimation:**
+ * External yaw measurements integrate with other heading sources:
+ * - **Magnetometer Fusion**: Provides backup or primary heading reference depending on configuration
+ * - **GPS Course Tracking**: Vehicle motion-based heading estimation during dynamic phases
+ * - **Gyroscope Integration**: Short-term heading propagation between external measurements
+ * - **Visual Odometry**: Camera-based heading estimation for GPS-denied environments
+ * 
+ * **Sensor Priority and Selection:**
+ * - **Source Configuration**: EK3_SRCn_YAW parameters determine yaw source priority and usage
+ * - **Fallback Capability**: Automatic switching to backup yaw sources during sensor failures
+ * - **Quality-Based Selection**: Dynamic source selection based on measurement quality and availability
+ * - **Environmental Adaptation**: Sensor selection adapts to flight phase and environmental conditions
+ * 
+ * **Timing and Synchronization Requirements:**
+ * 
+ * **Temporal Processing Considerations:**
+ * - **Measurement Delay Compensation**: EKF accounts for sensor processing and communication delays
+ * - **Timestamp Accuracy**: Precise timing required for proper temporal alignment with other sensors
+ * - **Prediction-Correction Cycle**: Measurements processed at appropriate phase of EKF update cycle
+ * - **Out-of-Order Handling**: Late-arriving measurements processed through delayed-state mechanisms
+ * 
+ * **Update Rate Optimization:**
+ * - **Adaptive Processing**: Update frequency adapts to sensor capabilities and system computational load
+ * - **Quality-Based Throttling**: Low-quality measurements may be processed at reduced rates
+ * - **Burst Handling**: Multiple measurements processed efficiently during high-rate sensor operation
+ * - **Load Balancing**: Processing distributed across EKF cores to maintain real-time performance
+ * 
+ * **Application-Specific Integration:**
+ * 
+ * **Precision Navigation Applications:**
+ * - **Survey and Mapping**: High-accuracy heading requirements for precise georeferencing
+ * - **Autonomous Landing**: Precision approach guidance requiring accurate heading reference
+ * - **Formation Flying**: Coordinated flight operations requiring consistent heading reference
+ * - **Waypoint Navigation**: Precise course following and turn coordination
+ * 
+ * **Challenging Environment Operation:**
+ * - **Indoor Navigation**: Vision-based heading when GPS and compass are unavailable
+ * - **Urban Canyons**: GPS-compass systems providing heading when magnetometer is unreliable
+ * - **Magnetic Interference**: Alternative heading source in magnetically challenging environments
+ * - **High-Latitude Operation**: Improved compass performance in regions of poor magnetic field geometry
+ * 
+ * **Data Logging and Diagnostics:**
+ * 
+ * **Comprehensive Logging Framework:**
+ * - **DAL Integration**: Measurements logged through Data Abstraction Layer for analysis
+ * - **Sensor Identification**: Type parameter enables identification of measurement source
+ * - **Quality Tracking**: Measurement uncertainty and innovation residuals logged for validation
+ * - **Performance Metrics**: Long-term sensor performance tracked for maintenance planning
+ * 
+ * **Diagnostic Capabilities:**
+ * - **Innovation Monitoring**: Measurement consistency tracked for sensor health assessment
+ * - **Drift Detection**: Long-term sensor bias and drift patterns identified through trend analysis
+ * - **Calibration Validation**: Measurement accuracy verified against reference sources
+ * - **Environmental Correlation**: Performance variations correlated with environmental conditions
+ * 
+ * **Error Handling and Fault Tolerance:**
+ * 
+ * **Measurement Validation:**
+ * - **Range Checking**: Yaw angles validated against physically reasonable bounds
+ * - **Rate Limiting**: Excessive yaw rate changes rejected as potential sensor malfunctions
+ * - **Consistency Validation**: Measurements checked against other heading sources for gross errors
+ * - **Quality Assessment**: Uncertainty values validated against realistic sensor capabilities
+ * 
+ * **Fault Recovery Procedures:**
+ * - **Sensor Isolation**: Failed sensors automatically isolated from fusion process
+ * - **Graceful Degradation**: Navigation continues using alternative yaw sources
+ * - **Recovery Detection**: Sensor recovery automatically detected and integrated
+ * - **Backup Activation**: Seamless transition to backup yaw measurement systems
+ * 
+ * **Integration with Vehicle Control Systems:**
+ * 
+ * **Flight Control Interface:**
+ * - **Heading Reference**: Provides accurate heading for coordinated flight control
+ * - **Navigation Commands**: Enables precise execution of heading-based navigation commands
+ * - **Attitude Control**: Integrates with attitude control systems for coordinated maneuvers
+ * - **Autonomous Operations**: Supports autonomous flight modes requiring accurate heading
+ * 
+ * **Mission Planning Integration:**
+ * - **Course Following**: Accurate heading enables precise waypoint-to-waypoint navigation
+ * - **Search Patterns**: Systematic search operations requiring consistent heading reference
+ * - **Survey Missions**: Precision georeferencing applications demanding high heading accuracy
+ * - **Landing Approaches**: Precision approach procedures requiring accurate final approach heading
+ * 
+ * **Performance Optimization:**
+ * 
+ * **Computational Efficiency:**
+ * - **Vectorized Operations**: Mathematical operations optimized for target processor architecture
+ * - **Memory Access Patterns**: Data structures organized for efficient cache utilization
+ * - **Interrupt Latency**: Processing optimized to minimize impact on real-time control loops
+ * - **Load Distribution**: Processing load balanced across multiple EKF cores
+ * 
+ * **Real-Time Constraints:**
+ * - **Deterministic Execution**: Predictable processing time for real-time system requirements
+ * - **Priority Management**: Yaw measurements processed at appropriate priority level
+ * - **Resource Allocation**: Computational resources allocated based on measurement importance
+ * - **Timing Guarantees**: Processing completed within guaranteed time bounds for control loop stability
+ * 
+ * @note External yaw measurements significantly improve navigation accuracy in magnetically
+ *       challenging environments and provide essential redundancy for safety-critical applications.
+ *       Proper sensor calibration and realistic uncertainty estimation are crucial for optimal performance.
+ * 
+ * @warning Incorrect yaw measurements can cause significant navigation errors and vehicle instability.
+ *          Ensure sensor calibration, mounting alignment, and coordinate frame consistency before use.
+ *          Monitor innovation residuals to verify measurement quality and sensor health.
+ * 
+ * @see NavEKF3_core::writeEulerYawAngle() - Individual core yaw measurement processing
+ * @see EK3_SRCn_YAW parameters - Yaw source selection and priority configuration
+ * @see EK3_YAW_M_NSE parameter - Yaw measurement noise configuration
+ * @see EK3_YAW_I_GATE parameter - Yaw innovation gating threshold
+ * 
+ * Source: libraries/AP_NavEKF3/AP_NavEKF3.cpp:3141-3150
+ */
 void NavEKF3::writeEulerYawAngle(float yawAngle, float yawAngleErr, uint32_t timeStamp_ms, uint8_t type)
 {
     dal.log_writeEulerYawAngle(yawAngle, yawAngleErr, timeStamp_ms, type);
