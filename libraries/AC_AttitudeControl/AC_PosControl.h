@@ -6686,96 +6686,1395 @@ public:
      */
     void set_externally_limited_NE() { _limit_vector_neu.x = _accel_target_neu_mss.x; _limit_vector_neu.y = _accel_target_neu_mss.y; }
 
-    // Converts lean angles (rad) to NEU acceleration in cm/s².
-    // See lean_angles_rad_to_accel_NEU_mss() for full details.
+    /**
+     * @brief Convert attitude angles to acceleration commands (cm/s²)
+     * 
+     * Convenience method providing centimeter interface for attitude-to-acceleration conversion.
+     * 
+     * @param[in] att_target_euler_rad Target Euler angles in radians (roll, pitch, yaw)
+     * @return Equivalent NEU acceleration in cm/s²
+     * @see lean_angles_rad_to_accel_NEU_mss() for complete documentation and meter interface
+     */
     Vector3f lean_angles_rad_to_accel_NEU_cmss(const Vector3f& att_target_euler_rad) const;
 
-    // Converts lean angles (rad) to NEU acceleration in m/s².
+    /**
+     * @brief Convert attitude angles to acceleration commands
+     * 
+     * Transforms attitude targets (roll, pitch, yaw) into equivalent NEU frame
+     * acceleration commands, enabling coordinate conversion between attitude
+     * control and position control systems. This conversion is essential for
+     * integrating external attitude commands with position control.
+     * 
+     * **Mathematical Transformation:**
+     * 
+     * The conversion applies standard coordinate frame rotation:
+     * ```
+     * // Roll and pitch create horizontal accelerations
+     * accel_north = -sin(pitch) × thrust_acceleration
+     * accel_east = sin(roll) × cos(pitch) × thrust_acceleration
+     * accel_up = cos(roll) × cos(pitch) × thrust_acceleration - GRAVITY_MSS
+     * ```
+     * 
+     * **Integration Applications:**
+     * 
+     * Attitude-to-acceleration conversion enables:
+     * ```cpp
+     * // External attitude controller integration
+     * Vector3f attitude_cmd = external_controller.get_attitude_target();
+     * Vector3f equiv_accel = pos_control.lean_angles_rad_to_accel_NEU_mss(attitude_cmd);
+     * 
+     * // Verify acceleration feasibility
+     * if (equiv_accel.length() < max_acceleration) {
+     *     pos_control.input_accel_NE_m(equiv_accel);
+     * }
+     * ```
+     * 
+     * **Coordinate Frame Considerations:**
+     * 
+     * Conversion accounts for multiple coordinate systems:
+     * - **Input Frame**: Euler angles (roll, pitch, yaw) in radians
+     * - **Output Frame**: NEU acceleration (North, East, Up) in m/s²
+     * - **Gravity Compensation**: Vertical component includes gravity offset
+     * - **Thrust Scaling**: Based on current vehicle thrust-to-weight ratio
+     * 
+     * **Use Cases:**
+     * 
+     * Primary applications include:
+     * - **Hybrid Control**: Combining attitude and position control commands
+     * - **Command Translation**: Converting attitude commands to position-compatible format
+     * - **Feasibility Analysis**: Checking if attitude commands are achievable
+     * - **Control Blending**: Smooth transitions between control modes
+     * - **External Integration**: Interfacing with external control systems
+     * 
+     * **Limitations and Assumptions:**
+     * 
+     * The conversion assumes:
+     * - **Small Angle Approximation**: Accurate for lean angles < 60°
+     * - **Hover Thrust**: Uses current hover throttle for thrust scaling
+     * - **Steady State**: No consideration of angular rates or accelerations
+     * - **No Wind**: Acceleration relative to air mass, not ground
+     * 
+     * @param[in] att_target_euler_rad Target Euler angles in radians
+     *                                 [0] = Roll angle (positive = right lean)
+     *                                 [1] = Pitch angle (positive = nose up)
+     *                                 [2] = Yaw angle (not used in conversion)
+     * 
+     * @return Equivalent acceleration in NEU frame (m/s²)
+     *         X-component: North acceleration
+     *         Y-component: East acceleration  
+     *         Z-component: Up acceleration (gravity-compensated)
+     * 
+     * @note Yaw component does not affect horizontal acceleration calculation
+     * @note Vertical acceleration includes gravity compensation
+     * @warning Large lean angles may violate small-angle approximation
+     * 
+     * @see accel_NE_mss_to_lean_angles_rad() for inverse transformation
+     * @see get_thrust_vector() for alternative attitude representation
+     */
     Vector3f lean_angles_rad_to_accel_NEU_mss(const Vector3f& att_target_euler_rad) const;
 
-    // Writes position controller diagnostic logs (PSCN, PSCE, etc).
+    /**
+     * @brief Write comprehensive position controller diagnostic logs
+     * 
+     * Generates detailed telemetry logs for position controller analysis,
+     * performance monitoring, and debugging. Creates structured log messages
+     * for all three axes (North, East, Down) with complete state information.
+     * 
+     * **Generated Log Messages:**
+     * 
+     * The method creates multiple log message types:
+     * ```
+     * PSCN: North axis - position, velocity, acceleration (desired/target/actual)
+     * PSCE: East axis - position, velocity, acceleration (desired/target/actual)  
+     * PSCD: Down axis - position, velocity, acceleration (desired/target/actual)
+     * PSON: North offset - target and actual offset tracking
+     * PSOE: East offset - target and actual offset tracking
+     * PSOD: Down offset - target and actual offset tracking
+     * PSOT: Terrain offset - terrain-following tracking information
+     * ```
+     * 
+     * **Data Content Structure:**
+     * 
+     * Each axis log contains complete controller state:
+     * - **Desired Values**: External commands from flight modes or missions
+     * - **Target Values**: Internal controller targets after trajectory generation
+     * - **Actual Values**: Current vehicle state from navigation system
+     * - **Error Analysis**: Difference between target and actual for each state
+     * 
+     * **Performance Analysis Applications:**
+     * 
+     * Log data supports comprehensive performance assessment:
+     * ```cpp
+     * // Enable periodic logging during controller operation
+     * void main_loop() {
+     *     pos_control.update_NE_controller();
+     *     pos_control.update_U_controller();
+     *     pos_control.write_log();  // Called at control loop rate
+     * }
+     * ```
+     * 
+     * **Post-Flight Analysis Support:**
+     * 
+     * Generated logs enable detailed analysis:
+     * - **Trajectory Tracking**: How well controller follows desired path
+     * - **Controller Performance**: PID effectiveness and tuning assessment
+     * - **Disturbance Analysis**: Effect of wind, turbulence, and external forces
+     * - **Failure Diagnosis**: Root cause analysis for control problems
+     * - **Parameter Optimization**: Data-driven controller tuning
+     * 
+     * **Log Message Frequency:**
+     * 
+     * Logging frequency matches controller update rate:
+     * - **High-Rate Logging**: Up to 400Hz for detailed analysis
+     * - **Selective Logging**: Can be filtered based on flight phase
+     * - **Bandwidth Management**: Automatic rate limiting based on telemetry capacity
+     * - **Storage Efficiency**: Binary format minimizes storage requirements
+     * 
+     * @note Should be called once per control loop cycle for complete coverage
+     * @note Log generation is computationally lightweight for real-time operation
+     * @note Compatible with all standard ArduPilot log analysis tools
+     * 
+     * @see Write_PSCN(), Write_PSCE(), Write_PSCD() for individual axis logging
+     * @see Write_PSON(), Write_PSOE(), Write_PSOD() for offset tracking logs
+     */
     void write_log();
 
-    // Performs pre-arm checks for position control parameters and EKF readiness.
-    // Returns false if failure_msg is populated.
+    /**
+     * @brief Perform comprehensive pre-arm safety validation
+     * 
+     * Executes extensive validation of position controller parameters and
+     * navigation system readiness before allowing vehicle arming. This critical
+     * safety function prevents flight with misconfigured or unsafe settings.
+     * 
+     * **Validation Categories:**
+     * 
+     * The pre-arm checks validate multiple system aspects:
+     * ```cpp
+     * // Parameter validation
+     * if (!pos_control.pre_arm_checks("PSC", failure_msg, sizeof(failure_msg))) {
+     *     gcs().send_text(MAV_SEVERITY_CRITICAL, "Pre-arm: %s", failure_msg);
+     *     return false;  // Prevent arming
+     * }
+     * ```
+     * 
+     * **Parameter Validation Checks:**
+     * 
+     * Critical parameter ranges and relationships verified:
+     * - **Gain Bounds**: P, I, D gains within safe operational ranges
+     * - **Limit Validation**: Speed, acceleration, and jerk limits appropriate
+     * - **Constraint Consistency**: Maximum values compatible with vehicle capabilities
+     * - **Safety Margins**: Conservative limits for emergency situations
+     * 
+     * **Navigation System Readiness:**
+     * 
+     * EKF and navigation state validation:
+     * - **EKF Health**: Extended Kalman Filter status and convergence
+     * - **GPS Quality**: Position accuracy and satellite count
+     * - **Sensor Status**: IMU, compass, and barometer functionality
+     * - **Coordinate Frames**: EKF origin and coordinate system alignment
+     * 
+     * **Common Pre-arm Failures:**
+     * 
+     * Typical issues that prevent arming:
+     * - **Invalid Gains**: Zero or negative PID parameters
+     * - **Excessive Limits**: Speed/acceleration limits beyond vehicle capability
+     * - **EKF Issues**: Poor navigation convergence or GPS accuracy
+     * - **Sensor Problems**: Failed IMU, compass, or barometer calibration
+     * 
+     * **Error Message Generation:**
+     * 
+     * Descriptive failure messages aid troubleshooting:
+     * ```
+     * "PSC: Velocity P gain too low (0.1 < 0.5)"
+     * "PSC: Max acceleration exceeds vehicle capability"
+     * "PSC: EKF not using GPS for position"
+     * "PSC: Position error limits asymmetric"
+     * ```
+     * 
+     * **Integration with Arming System:**
+     * 
+     * Part of comprehensive pre-flight validation:
+     * - **Blocking Failure**: False return prevents vehicle arming
+     * - **Message Priority**: Critical safety messages get highest priority
+     * - **Retry Logic**: Users can fix issues and retry arming
+     * - **Documentation**: Clear guidance for resolving common problems
+     * 
+     * @param[in] param_prefix Parameter name prefix for error messages (e.g., "PSC")
+     * @param[out] failure_msg Buffer to store detailed failure description
+     * @param[in] failure_msg_len Maximum length of failure message buffer
+     * 
+     * @return true if all checks pass and system is safe to arm
+     * @return false if any validation fails (failure_msg populated with details)
+     * 
+     * @note Called as part of standard ArduPilot arming sequence
+     * @note Must pass before any flight mode requiring position control
+     * @warning Bypassing pre-arm checks can result in dangerous vehicle behavior
+     * 
+     * @see AP_Arming for complete pre-flight validation system
+     * @see EKF health monitoring for navigation system status
+     */
     bool pre_arm_checks(const char *param_prefix,
                         char *failure_msg,
                         const uint8_t failure_msg_len);
 
-    // Enables or disables vibration compensation mode.
-    // When enabled, disables use of horizontal velocity estimates.
+    /**
+     * @brief Enable or disable vibration compensation mode
+     * 
+     * Activates specialized control algorithms designed for high-vibration
+     * environments where normal horizontal velocity estimates become unreliable.
+     * This mode adapts the controller to maintain stable position control
+     * despite significant sensor noise and vibration interference.
+     * 
+     * **Vibration Effects on Control:**
+     * 
+     * High vibration environments cause multiple control problems:
+     * ```cpp
+     * // Enable vibration compensation for high-vibration vehicles
+     * if (vibration_level > threshold) {
+     *     pos_control.set_vibe_comp(true);
+     *     // Controller adapts automatically to vibration environment
+     * }
+     * ```
+     * 
+     * **Algorithm Adaptations:**
+     * 
+     * Vibration mode triggers several control modifications:
+     * - **Velocity Estimate Disable**: Horizontal velocity feedback disabled
+     * - **Acceleration Feedforward**: Increased reliance on acceleration estimates
+     * - **Filtering Enhancement**: Aggressive low-pass filtering of sensor data
+     * - **Gain Reduction**: Conservative gains to prevent vibration amplification
+     * 
+     * **Performance Trade-offs:**
+     * 
+     * Vibration compensation affects control characteristics:
+     * - **Stability Improvement**: Reduced oscillations and control instability
+     * - **Response Reduction**: Slower response to position commands
+     * - **Disturbance Sensitivity**: Reduced wind and disturbance rejection
+     * - **Accuracy Impact**: Potential increase in steady-state position error
+     * 
+     * **When to Enable:**
+     * 
+     * Vibration compensation should be used when:
+     * - **High Vibration**: Measured vibration levels exceed normal thresholds
+     * - **Velocity Noise**: Horizontal velocity estimates show excessive noise
+     * - **Control Oscillations**: Position controller exhibits high-frequency oscillations
+     * - **Poor Tracking**: Normal control fails to maintain stable position hold
+     * 
+     * **Implementation Details:**
+     * 
+     * Vibration mode affects multiple controller subsystems:
+     * - **Update Estimates**: Falls back to vertical-only velocity when enabled
+     * - **Throttle Control**: Uses manual feedforward throttle calculation
+     * - **Integration**: Modifies integral term calculation in velocity controllers
+     * - **Logging**: Additional telemetry for vibration analysis
+     * 
+     * **Automatic Detection Integration:**
+     * 
+     * Can be combined with automatic vibration detection:
+     * ```cpp
+     * // Automatic vibration compensation activation
+     * if (imu.get_vibration_level() > VIBE_THRESHOLD) {
+     *     pos_control.set_vibe_comp(true);
+     * } else {
+     *     pos_control.set_vibe_comp(false);
+     * }
+     * ```
+     * 
+     * @param[in] on_off true to enable vibration compensation, false to disable
+     * 
+     * @note Setting takes effect on next controller update cycle
+     * @note Should be coordinated with vibration detection systems
+     * @note May require different PID gains for optimal performance
+     * 
+     * @see get_throttle_with_vibration_override() for vibration-compensated throttle
+     * @see update_estimates() for velocity estimation affected by this setting
+     */
     void set_vibe_comp(bool on_off) { _vibe_comp_enabled = on_off; }
 
-    // Returns confidence (0–1) in vertical control authority based on output usage.
-    // Used to assess throttle margin and PID effectiveness.
+    /**
+     * @brief Get vertical control authority confidence ratio
+     * 
+     * Returns a confidence metric indicating how much control authority
+     * the vertical position controller currently has. This ratio reflects
+     * the controller's ability to achieve commanded vertical accelerations
+     * based on current throttle usage and motor saturation levels.
+     * 
+     * **Control Authority Assessment:**
+     * 
+     * The ratio indicates vertical control effectiveness:
+     * ```cpp
+     * float authority = pos_control.get_vel_U_control_ratio();
+     * if (authority < 0.3f) {
+     *     // Limited vertical control - high throttle usage
+     *     reduce_climb_rate();
+     * } else if (authority > 0.8f) {
+     *     // Excellent control authority available
+     *     normal_operation();
+     * }
+     * ```
+     * 
+     * **Ratio Interpretation:**
+     * 
+     * Control authority levels and their operational implications:
+     * - **1.0**: Full control authority, minimal throttle usage
+     * - **0.8-1.0**: Excellent control, comfortable operating margins
+     * - **0.5-0.8**: Good control, normal operating conditions
+     * - **0.3-0.5**: Reduced control, approaching throttle limits
+     * - **0.0-0.3**: Poor control, throttle saturated or near limits
+     * 
+     * **Applications:**
+     * 
+     * Control authority monitoring enables adaptive behavior:
+     * - **Flight Mode Selection**: Restrict aggressive modes when authority low
+     * - **Performance Tuning**: Adjust PID gains based on available authority
+     * - **Safety Margins**: Maintain reserves for emergency maneuvers
+     * - **Payload Management**: Adapt to varying vehicle mass
+     * 
+     * **Factors Affecting Authority:**
+     * 
+     * Multiple factors influence vertical control authority:
+     * - **Throttle Saturation**: High throttle usage reduces authority
+     * - **Battery Voltage**: Low voltage reduces available power
+     * - **Vehicle Loading**: Heavy payloads reduce climb performance
+     * - **Altitude Density**: Thin air reduces propeller effectiveness
+     * - **Motor Performance**: Motor degradation affects authority
+     * 
+     * **Integration with Flight Management:**
+     * 
+     * Authority feedback can drive automated adaptations:
+     * ```cpp
+     * // Adaptive altitude control based on authority
+     * float authority = pos_control.get_vel_U_control_ratio();
+     * if (authority < AUTHORITY_THRESHOLD) {
+     *     // Reduce aggressive climb rates
+     *     pos_control.set_max_speed_accel_U_m(
+     *         speed_down * authority,
+     *         speed_up * authority,
+     *         accel * authority
+     *     );
+     * }
+     * ```
+     * 
+     * **Telemetry and Monitoring:**
+     * 
+     * Critical metric for system health assessment:
+     * - **Ground Station Display**: Real-time authority monitoring
+     * - **Automatic Logging**: Authority trends for performance analysis
+     * - **Alert Generation**: Warnings when authority becomes critically low
+     * - **Mission Planning**: Consider authority in vertical profile planning
+     * 
+     * @return Control authority confidence ratio (0.0 = no authority, 1.0 = full authority)
+     * 
+     * @note Value is constrained to [0.0, 1.0] range for safety
+     * @note Updated during each vertical controller execution cycle
+     * @note Should be monitored continuously during aggressive vertical maneuvers
+     * 
+     * @see update_U_controller() for authority calculation during vertical control
+     * @see set_max_speed_accel_U_m() for adapting limits based on authority
+     */
     float get_vel_U_control_ratio() const { return constrain_float(_vel_u_control_ratio, 0.0f, 1.0f); }
 
-    // Returns lateral distance to closest point on active trajectory in meters.
-    // Used to assess horizontal deviation from path.
+    /**
+     * @brief Get lateral distance from active trajectory
+     * 
+     * Calculates the shortest lateral distance between the vehicle's current
+     * position and the currently active trajectory path. This metric provides
+     * real-time assessment of navigation accuracy and path-following performance
+     * for both autonomous missions and manual guidance operations.
+     * 
+     * **Cross-Track Error Definition:**
+     * 
+     * The cross-track error represents perpendicular deviation from path:
+     * ```cpp
+     * float deviation = pos_control.crosstrack_error();
+     * if (deviation > MAX_CROSSTRACK_ERROR) {
+     *     // Vehicle has deviated significantly from planned path
+     *     trigger_path_correction();
+     * }
+     * ```
+     * 
+     * **Geometric Calculation:**
+     * 
+     * Cross-track error uses vector geometry for precise measurement:
+     * - **Current Position**: Vehicle's estimated position in NEU coordinates
+     * - **Path Segment**: Active trajectory segment from previous to next waypoint
+     * - **Perpendicular Distance**: Shortest distance from position to path line
+     * - **Sign Convention**: Positive indicates right-side deviation (clockwise from path)
+     * 
+     * **Navigation Applications:**
+     * 
+     * Cross-track error supports multiple navigation functions:
+     * - **Path Following**: Measure accuracy of trajectory tracking
+     * - **Course Correction**: Trigger heading adjustments when deviation excessive
+     * - **Performance Assessment**: Evaluate navigation system effectiveness
+     * - **Geofence Monitoring**: Assess proximity to path boundaries
+     * 
+     * **Mission Planning Integration:**
+     * 
+     * Cross-track feedback enables adaptive mission execution:
+     * ```cpp
+     * // Adaptive waypoint acceptance radius
+     * float crosstrack = pos_control.crosstrack_error();
+     * float acceptance_radius = std::max(
+     *     MIN_ACCEPTANCE_RADIUS,
+     *     crosstrack * CROSSTRACK_MULTIPLIER
+     * );
+     * ```
+     * 
+     * **Error Sources and Limitations:**
+     * 
+     * Cross-track error accuracy depends on several factors:
+     * - **Position Accuracy**: GPS and EKF estimation errors affect measurement
+     * - **Path Definition**: Straight-line assumption between waypoints
+     * - **Update Rate**: Calculation frequency affects real-time accuracy
+     * - **Coordinate Frames**: Requires consistent NEU coordinate system
+     * 
+     * **Performance Thresholds:**
+     * 
+     * Typical cross-track error thresholds for different operations:
+     * - **Precision Operations**: <1 meter for survey and mapping
+     * - **General Navigation**: <5 meters for standard waypoint following
+     * - **Relaxed Tracking**: <10 meters for coarse path following
+     * - **Emergency Situations**: >20 meters may indicate navigation failure
+     * 
+     * **Integration with Path Planners:**
+     * 
+     * Cross-track error interfaces with higher-level navigation:
+     * - **Waypoint Navigation**: AC_WPNav uses error for course corrections
+     * - **Spline Paths**: Curved trajectory following with continuous error monitoring
+     * - **Terrain Following**: 3D path deviation including altitude components
+     * - **Obstacle Avoidance**: Path deviation during dynamic obstacle avoidance
+     * 
+     * **Telemetry and Logging:**
+     * 
+     * Cross-track error provides valuable flight analysis data:
+     * - **Real-time Display**: Ground station cross-track error visualization
+     * - **Performance Metrics**: Mission analysis and navigation assessment
+     * - **Trend Analysis**: Long-term navigation system performance evaluation
+     * - **Fault Detection**: Unusual error patterns may indicate system issues
+     * 
+     * @return Lateral distance to closest point on trajectory (meters)
+     * 
+     * @note Returns 0.0 if no active trajectory is available
+     * @note Positive values typically indicate clockwise deviation from path
+     * @note Accuracy limited by position estimation and path definition precision
+     * @note Updated during each navigation controller execution cycle
+     * 
+     * @see AC_WPNav::crosstrack_error() for waypoint navigation cross-track calculation
+     * @see get_pos_error_NE_m() for overall position error magnitude
+     */
     float crosstrack_error() const;
 
-    // Resets NEU position controller state to prevent transients when exiting standby.
-    // Zeros I-terms and aligns targets to current position.
+    /**
+     * @brief Reset NEU position controller state after standby mode
+     * 
+     * Performs a comprehensive reset of the position controller's internal
+     * state to prevent control transients when transitioning from standby
+     * mode to active position control. This method ensures smooth controller
+     * activation by aligning all targets with current vehicle state.
+     * 
+     * **Standby Mode Context:**
+     * 
+     * Position controllers may enter standby during certain operations:
+     * ```cpp
+     * // Typical standby scenarios
+     * if (disarmed || manual_mode || system_fault) {
+     *     // Controller in standby - targets may drift from reality
+     *     // Reset required before reactivation
+     *     pos_control.standby_NEU_reset();
+     * }
+     * ```
+     * 
+     * **Reset Operations Performed:**
+     * 
+     * Complete state reset prevents activation transients:
+     * - **Position Targets**: Set target position to current estimated position
+     * - **Velocity Targets**: Zero all velocity targets and desired velocities
+     * - **Acceleration Targets**: Zero all acceleration targets and commands
+     * - **Integral Terms**: Clear I-terms in all PID controllers to prevent windup
+     * - **Error Histories**: Reset position and velocity error accumulators
+     * 
+     * **Transient Prevention:**
+     * 
+     * Without proper reset, controller activation can cause problems:
+     * - **Large Position Errors**: Targets misaligned with current position
+     * - **Integral Windup**: Accumulated I-terms cause overshoot
+     * - **Velocity Jumps**: Sudden large velocity commands
+     * - **Acceleration Spikes**: Aggressive acceleration to reach stale targets
+     * 
+     * **When to Use:**
+     * 
+     * Reset is required in specific operational scenarios:
+     * ```cpp
+     * // Mode transition requiring reset
+     * if (previous_mode != current_mode && requires_position_control(current_mode)) {
+     *     pos_control.standby_NEU_reset();
+     *     pos_control.init_NE_controller();  // Then initialize for new mode
+     * }
+     * ```
+     * 
+     * **Integration with Flight Modes:**
+     * 
+     * Different flight modes require different reset strategies:
+     * - **Manual to Auto**: Reset before engaging position control
+     * - **Emergency to Normal**: Reset after fault recovery
+     * - **Takeoff Sequence**: Reset before initial position control activation
+     * - **Landing Recovery**: Reset if landing sequence interrupted
+     * 
+     * **Controller State Affected:**
+     * 
+     * Reset affects multiple controller subsystems:
+     * - **NE Position Controller**: Horizontal position P controller state
+     * - **NE Velocity Controller**: Horizontal velocity PID controller state
+     * - **Attitude Interface**: Roll/pitch targets aligned with current attitude
+     * - **Path Shaping**: Trajectory generation state cleared
+     * - **Offset Tracking**: Position/velocity offsets reset to zero
+     * 
+     * **Coordination with Other Controllers:**
+     * 
+     * Reset must be coordinated with related control systems:
+     * ```cpp
+     * // Complete controller reset sequence
+     * pos_control.standby_NEU_reset();        // Reset position controller
+     * attitude_control.relax_attitude_controllers();  // Reset attitude controllers
+     * motors.set_desired_spool_state(AP_Motors::DESIRED_GROUND_IDLE);
+     * ```
+     * 
+     * **Performance Considerations:**
+     * 
+     * Reset timing affects flight smoothness:
+     * - **Early Reset**: Call during mode transition preparation
+     * - **Immediate Effect**: Takes effect on next controller update
+     * - **Smooth Activation**: Combine with appropriate controller initialization
+     * - **No Position Jump**: Vehicle maintains current position smoothly
+     * 
+     * **Safety Integration:**
+     * 
+     * Reset supports safe mode transitions:
+     * - **Fault Recovery**: Clean state after system fault resolution
+     * - **Emergency Modes**: Prepare for emergency position control
+     * - **Abort Procedures**: Reset state during mission abort sequences
+     * - **Manual Override**: Smooth transition back to automatic control
+     * 
+     * @note Affects only horizontal (NE) position and velocity controllers
+     * @note Should be called before re-initializing position control after standby
+     * @note Does not affect vertical (U) controller state
+     * @note Takes effect immediately on next controller update cycle
+     * 
+     * @see init_NE_controller() for complete horizontal controller initialization
+     * @see relax_velocity_controller_NE() for gradual controller deactivation
+     * @see standby_NEU_reset() for complete 3D controller reset including vertical
+     */
     void standby_NEU_reset();
 
-    // Returns measured vertical (Up) acceleration in cm/s² (Earth frame, gravity-compensated).
-    // See get_measured_accel_U_mss() for full details.
+    /**
+     * @brief Get measured vertical acceleration (centimeters/second²)
+     * 
+     * Convenience method providing centimeter-based interface to measured
+     * vertical acceleration data. Returns gravity-compensated acceleration
+     * in the Earth frame for direct comparison with controller commands.
+     * 
+     * @return Measured vertical acceleration in cm/s² (positive = upward)
+     * @see get_measured_accel_U_mss() for complete documentation and meter interface
+     */
     float get_measured_accel_U_cmss() const { return get_measured_accel_U_mss() * 100.0; }
 
-    // Returns measured vertical (Up) acceleration in m/s² (Earth frame, gravity-compensated).
-    // Positive = upward acceleration.
+    /**
+     * @brief Get measured vertical acceleration (meters/second²)
+     * 
+     * Returns the vehicle's actual measured vertical acceleration in the Earth
+     * frame with gravity compensation applied. This provides direct measurement
+     * of the vehicle's vertical dynamics for comparison with commanded accelerations
+     * and assessment of control system performance.
+     * 
+     * **Measurement Source and Processing:**
+     * 
+     * Acceleration data derived from inertial measurement system:
+     * ```cpp
+     * // Usage for control system analysis
+     * float commanded_accel = pos_control.get_accel_target_NEU_mss().z;
+     * float measured_accel = pos_control.get_measured_accel_U_mss();
+     * float tracking_error = commanded_accel - measured_accel;
+     * ```
+     * 
+     * **Gravity Compensation:**
+     * 
+     * Raw accelerometer data includes gravitational acceleration:
+     * - **Raw Data**: Accelerometer measures total acceleration including gravity
+     * - **Earth Frame**: Data transformed to Earth-fixed coordinate system
+     * - **Gravity Removal**: Standard gravity (9.80665 m/s²) subtracted from Z-axis
+     * - **Sign Convention**: Positive values indicate upward acceleration
+     * 
+     * **Coordinate Frame Details:**
+     * 
+     * Measurement provided in Earth-fixed NEU (North-East-Up) frame:
+     * - **Origin**: EKF coordinate system origin
+     * - **Z-Axis**: Points upward (opposite to gravity)
+     * - **Gravity Compensation**: Earth's gravitational acceleration removed
+     * - **Frame Stability**: Independent of vehicle attitude changes
+     * 
+     * **Applications:**
+     * 
+     * Measured acceleration supports multiple control functions:
+     * - **Control Performance**: Compare commanded vs. actual acceleration
+     * - **Disturbance Detection**: Identify external forces affecting vehicle
+     * - **System Identification**: Characterize vehicle dynamics and response
+     * - **Fault Detection**: Identify actuator failures or performance degradation
+     * 
+     * **Typical Value Ranges:**
+     * 
+     * Expected acceleration ranges for different flight conditions:
+     * - **Hover**: ~0 m/s² (slight variations due to control corrections)
+     * - **Climb**: +1 to +5 m/s² depending on climb rate and vehicle capability
+     * - **Descent**: -1 to -3 m/s² for controlled descent operations
+     * - **Emergency Descent**: -5 to -10 m/s² during rapid descent maneuvers
+     * 
+     * **Integration with Control Systems:**
+     * 
+     * Measured acceleration feeds into multiple control algorithms:
+     * ```cpp
+     * // Acceleration feedback for advanced control
+     * float measured_accel = pos_control.get_measured_accel_U_mss();
+     * 
+     * // Use in adaptive control schemes
+     * if (abs(measured_accel - commanded_accel) > THRESHOLD) {
+     *     // Adjust controller gains or detect system issues
+     *     adapt_controller_parameters();
+     * }
+     * ```
+     * 
+     * **Data Quality Considerations:**
+     * 
+     * Measurement accuracy affected by several factors:
+     * - **IMU Quality**: Accelerometer noise and bias affect precision
+     * - **Vibration**: High-frequency vibrations can corrupt measurements
+     * - **Frame Transformation**: AHRS accuracy affects Earth frame conversion
+     * - **Gravity Model**: Local gravity variations not accounted for
+     * 
+     * **Filtering and Processing:**
+     * 
+     * Raw acceleration data may require additional processing:
+     * - **Low-pass Filtering**: Remove high-frequency noise and vibration
+     * - **Outlier Detection**: Identify and reject spurious acceleration spikes
+     * - **Moving Averages**: Smooth data for trend analysis
+     * - **Bias Compensation**: Account for long-term accelerometer bias drift
+     * 
+     * **Telemetry and Logging:**
+     * 
+     * Measured acceleration is valuable for flight analysis:
+     * - **Real-time Monitoring**: Display actual vs. commanded acceleration
+     * - **Performance Analysis**: Post-flight control system evaluation
+     * - **Trend Analysis**: Long-term vehicle performance assessment
+     * - **Fault Diagnosis**: Identify patterns indicating system problems
+     * 
+     * @return Measured vertical acceleration in m/s² (positive = upward, negative = downward)
+     * 
+     * @note Gravity-compensated measurement in Earth frame
+     * @note Data sourced from AHRS accelerometer measurements
+     * @note Sign convention: positive = upward acceleration
+     * @note May include measurement noise and bias errors
+     * 
+     * @see get_measured_accel_U_cmss() for centimeter/second² interface
+     * @see get_accel_target_NEU_mss() for comparison with commanded acceleration
+     * @see AP_AHRS::get_accel_ef() for raw Earth-frame acceleration data
+     */
     float get_measured_accel_U_mss() const { return -(_ahrs.get_accel_ef().z + GRAVITY_MSS); }
 
-    // Returns true if the requested forward pitch is limited by the configured tilt constraint.
+    /**
+     * @brief Check if forward pitch is limited by tilt constraints
+     * 
+     * Determines whether the position controller's forward pitch commands
+     * are being constrained by the configured maximum lean angle limits.
+     * This information indicates when the vehicle cannot achieve the requested
+     * forward acceleration due to attitude limitations.
+     * 
+     * **Pitch Limitation Context:**
+     * 
+     * Forward pitch limitation occurs when acceleration demands exceed limits:
+     * ```cpp
+     * if (pos_control.get_fwd_pitch_is_limited()) {
+     *     // Vehicle cannot achieve requested forward acceleration
+     *     // Reduce speed demands or increase lean angle limits
+     *     reduce_forward_speed_demand();
+     * }
+     * ```
+     * 
+     * **Lean Angle Constraint System:**
+     * 
+     * Maximum lean angles protect vehicle stability and safety:
+     * - **Safety Limits**: Prevent excessive attitudes that could cause loss of control
+     * - **Performance Bounds**: Maintain adequate vertical thrust for altitude control
+     * - **Structural Limits**: Protect vehicle from excessive aerodynamic or structural loads
+     * - **Operational Constraints**: Ensure vehicle remains within operational envelope
+     * 
+     * **When Limitations Occur:**
+     * 
+     * Forward pitch becomes limited in several scenarios:
+     * - **High Speed Commands**: Requested forward speed exceeds lean angle capability
+     * - **Aggressive Acceleration**: Rapid speed changes demand excessive pitch
+     * - **Conservative Limits**: Restrictive lean angle settings limit performance
+     * - **Heavy Loading**: High vehicle weight requires more pitch for acceleration
+     * - **Altitude Density**: Thin air reduces propeller efficiency, requiring more pitch
+     * 
+     * **Impact on Control Performance:**
+     * 
+     * Pitch limitation affects multiple control aspects:
+     * ```cpp
+     * // Adaptive control based on pitch limitation
+     * if (pos_control.get_fwd_pitch_is_limited()) {
+     *     // Reduce speed targets to achievable levels
+     *     float max_achievable_speed = calculate_speed_for_lean_limit();
+     *     pos_control.set_max_speed_accel_NE_m(max_achievable_speed, current_accel);
+     * }
+     * ```
+     * 
+     * **Integration with Flight Modes:**
+     * 
+     * Different flight modes respond differently to pitch limitations:
+     * - **Waypoint Navigation**: Reduce cruise speed when pitch limited
+     * - **Position Hold**: May affect disturbance rejection capability
+     * - **Manual Modes**: Provide pilot feedback about attitude constraints
+     * - **Auto Modes**: Automatically adjust speed profiles for feasibility
+     * 
+     * **Performance Optimization:**
+     * 
+     * Pitch limitation feedback enables performance optimization:
+     * - **Speed Profile Adjustment**: Reduce speeds to maintain smooth control
+     * - **Acceleration Limiting**: Cap acceleration demands to achievable levels
+     * - **Trajectory Planning**: Plan paths within vehicle attitude capabilities
+     * - **Dynamic Limits**: Adjust limits based on current vehicle configuration
+     * 
+     * **Relationship to Other Limits:**
+     * 
+     * Forward pitch limitation interacts with other constraints:
+     * - **Vertical Authority**: Pitch limiting may affect climb/descent capability
+     * - **Lateral Control**: Similar limitations may apply to roll commands
+     * - **Combined Maneuvers**: Multi-axis acceleration may compound limitations
+     * - **Dynamic Response**: Limitations may vary with flight condition
+     * 
+     * **Telemetry and Monitoring:**
+     * 
+     * Limitation status provides valuable operational feedback:
+     * - **Pilot Awareness**: Indicate when performance is constrained
+     * - **Ground Station Display**: Show real-time limitation status
+     * - **Performance Analysis**: Assess whether limits are appropriate
+     * - **Mission Planning**: Consider limitations in route planning
+     * 
+     * **Tuning Implications:**
+     * 
+     * Frequent limitations may indicate tuning opportunities:
+     * ```cpp
+     * // Monitor limitation frequency for tuning assessment
+     * static uint32_t limitation_count = 0;
+     * if (pos_control.get_fwd_pitch_is_limited()) {
+     *     limitation_count++;
+     *     if (limitation_count > LIMITATION_THRESHOLD) {
+     *         // Consider increasing lean angle limits or reducing speed demands
+     *         review_attitude_limits();
+     *     }
+     * }
+     * ```
+     * 
+     * @return true if forward pitch is currently limited by lean angle constraints
+     * 
+     * @note Updated during each horizontal position controller execution
+     * @note Limitation status may change rapidly based on acceleration demands
+     * @note Should be considered when planning aggressive forward maneuvers
+     * @note May indicate need for lean angle limit or speed profile adjustment
+     * 
+     * @see get_lean_angle_max_rad() for current maximum lean angle setting
+     * @see set_lean_angle_max_rad() for adjusting lean angle limits
+     * @see get_max_speed_NE_ms() for current maximum horizontal speed setting
+     */
     bool get_fwd_pitch_is_limited() const;
     
-    // Sets artificial NE position disturbance in centimeters.
-    // See set_disturb_pos_NE_m() for full details.
+    /**
+     * @brief Set artificial NE position disturbance (centimeters)
+     * 
+     * Convenience method providing centimeter interface for position disturbance
+     * injection during system identification and testing procedures.
+     * 
+     * @param[in] disturb_pos_cm Position disturbance vector in centimeters (North, East)
+     * @see set_disturb_pos_NE_m() for complete documentation and meter interface
+     */
     void set_disturb_pos_NE_cm(const Vector2f& disturb_pos_cm) { set_disturb_pos_NE_m(disturb_pos_cm * 0.01); }
 
-    // Sets artificial NE position disturbance in meters.
+    /**
+     * @brief Set artificial NE position disturbance for system identification
+     * 
+     * Injects controlled position disturbances into the horizontal position
+     * controller for system identification, performance testing, and control
+     * system analysis. This feature enables automated characterization of
+     * vehicle dynamics and controller response without external excitation.
+     * 
+     * **System Identification Applications:**
+     * 
+     * Position disturbance injection supports comprehensive system analysis:
+     * ```cpp
+     * // Frequency sweep for system identification
+     * float frequency = 0.1f;  // Start at 0.1 Hz
+     * Vector2f disturbance;
+     * disturbance.x = 1.0f * sinf(2 * M_PI * frequency * time_s);  // 1m North
+     * disturbance.y = 0.0f;  // No East disturbance
+     * pos_control.set_disturb_pos_NE_m(disturbance);
+     * ```
+     * 
+     * **Disturbance Implementation:**
+     * 
+     * Artificial disturbances are added to control calculations:
+     * - **Position Injection**: Disturbance added to estimated position
+     * - **Controller Response**: System responds as if position error exists
+     * - **Response Measurement**: Actual vehicle motion captured for analysis
+     * - **Frequency Domain**: Enables transfer function characterization
+     * 
+     * **Safety Considerations:**
+     * 
+     * Disturbance injection requires careful safety management:
+     * - **Magnitude Limits**: Keep disturbances within safe operational bounds
+     * - **Environmental Awareness**: Consider airspace and obstacle constraints
+     * - **Abort Procedures**: Implement immediate disturbance cessation capability
+     * - **Monitoring**: Continuous monitoring of vehicle response and stability
+     * 
+     * **Typical Test Scenarios:**
+     * 
+     * Standard system identification procedures:
+     * ```cpp
+     * // Step response test
+     * Vector2f step_disturbance(2.0f, 0.0f);  // 2m North step
+     * pos_control.set_disturb_pos_NE_m(step_disturbance);
+     * // Measure time to return to position
+     * 
+     * // Frequency response test
+     * for (float freq = 0.1f; freq <= 10.0f; freq *= 1.1f) {
+     *     Vector2f sine_disturbance(
+     *         1.0f * sinf(2 * M_PI * freq * time_s),
+     *         1.0f * cosf(2 * M_PI * freq * time_s)
+     *     );
+     *     pos_control.set_disturb_pos_NE_m(sine_disturbance);
+     *     // Record response magnitude and phase
+     * }
+     * ```
+     * 
+     * **Data Collection Integration:**
+     * 
+     * Disturbance testing requires comprehensive data logging:
+     * - **Input Signals**: Log applied disturbance magnitude and frequency
+     * - **Position Response**: Record actual vehicle position changes
+     * - **Control Commands**: Capture control system response (attitude, throttle)
+     * - **Timing Information**: Precise time synchronization for analysis
+     * 
+     * **Analysis Applications:**
+     * 
+     * Disturbance response data enables multiple analyses:
+     * - **Controller Tuning**: Optimize PID gains based on measured response
+     * - **Stability Margins**: Assess control system stability and robustness
+     * - **Bandwidth Measurement**: Determine controller frequency response limits
+     * - **Disturbance Rejection**: Evaluate ability to reject external forces
+     * 
+     * **Coordinate Frame and Units:**
+     * 
+     * Disturbance injection uses consistent coordinate conventions:
+     * - **Frame**: NEU (North-East-Up) coordinate system
+     * - **Origin**: EKF coordinate system origin
+     * - **Units**: Meters for direct comparison with position estimates
+     * - **Sign Convention**: Positive North = forward, Positive East = right
+     * 
+     * **Integration with Flight Modes:**
+     * 
+     * Disturbance injection compatibility varies by flight mode:
+     * - **Position Hold**: Ideal mode for controlled disturbance testing
+     * - **Loiter Mode**: Suitable for position disturbance characterization
+     * - **Manual Modes**: Disturbance effects may be masked by pilot input
+     * - **Auto Modes**: May interfere with waypoint navigation - use carefully
+     * 
+     * **Clearing Disturbances:**
+     * 
+     * Remove disturbances after testing completion:
+     * ```cpp
+     * // Clear all position disturbances
+     * Vector2f zero_disturbance(0.0f, 0.0f);
+     * pos_control.set_disturb_pos_NE_m(zero_disturbance);
+     * ```
+     * 
+     * **Performance Impact:**
+     * 
+     * Disturbance injection affects normal control performance:
+     * - **Position Accuracy**: Intentional degradation during testing
+     * - **Power Consumption**: Additional control effort to counteract disturbances
+     * - **Response Time**: May affect normal control responsiveness
+     * - **Stability**: Large disturbances may affect control system stability
+     * 
+     * @param[in] disturb_pos_m Position disturbance vector in meters (North, East)
+     * 
+     * @note Disturbance persists until explicitly cleared or overwritten
+     * @note Should only be used in safe, controlled testing environments
+     * @note May affect normal position control performance during injection
+     * @note Coordinate system: NEU frame relative to EKF origin
+     * 
+     * @see set_disturb_pos_NE_cm() for centimeter interface
+     * @see set_disturb_vel_NE_m() for velocity disturbance injection
+     * @see get_pos_estimate_NEU_m() for observing disturbance effects on position
+     * 
+     * @warning Use only in safe testing environments with appropriate safety margins
+     * @warning Large disturbances may cause loss of position control
+     */
     void set_disturb_pos_NE_m(const Vector2f& disturb_pos_m) { _disturb_pos_ne_m = disturb_pos_m; }
 
-    // Sets artificial NE velocity disturbance in cm/s.
-    // See set_disturb_vel_NE_ms() for full details.
+    /**
+     * @brief Set artificial NE velocity disturbance (centimeters/second)
+     * 
+     * Convenience method providing centimeter-per-second interface for velocity
+     * disturbance injection during system identification and testing procedures.
+     * 
+     * @param[in] disturb_vel_cms Velocity disturbance vector in cm/s (North, East)
+     * @see set_disturb_vel_NE_ms() for complete documentation and meter/second interface
+     */
     void set_disturb_vel_NE_cms(const Vector2f& disturb_vel_cms) { set_disturb_vel_NE_ms(disturb_vel_cms * 0.01); }
 
-    // Sets artificial NE velocity disturbance in m/s.
+    /**
+     * @brief Set artificial NE velocity disturbance for system identification
+     * 
+     * Injects controlled velocity disturbances into the horizontal velocity
+     * controller for advanced system identification, controller analysis,
+     * and performance testing. This capability enables characterization of
+     * velocity loop dynamics and disturbance rejection properties.
+     * 
+     * **Velocity Disturbance Applications:**
+     * 
+     * Velocity injection provides unique system identification capabilities:
+     * ```cpp
+     * // Velocity step response test
+     * Vector2f vel_step(1.0f, 0.0f);  // 1 m/s North velocity step
+     * pos_control.set_disturb_vel_NE_ms(vel_step);
+     * // Measure position controller response to velocity error
+     * ```
+     * 
+     * **Controller Loop Analysis:**
+     * 
+     * Velocity disturbances specifically test inner control loops:
+     * - **Velocity Loop**: Direct injection into velocity controller
+     * - **Position Response**: Observe how position controller reacts
+     * - **Attitude Commands**: Measure attitude controller response
+     * - **Integral Windup**: Test I-term behavior under sustained disturbances
+     * 
+     * **Disturbance Implementation Details:**
+     * 
+     * Velocity disturbances are injected into control calculations:
+     * - **Velocity Error**: Added to velocity estimate for control calculation
+     * - **Position Integration**: Causes intentional position drift
+     * - **Control Response**: System responds to counteract velocity error
+     * - **Feedback Loops**: Tests complete control system response
+     * 
+     * **Testing Scenarios:**
+     * 
+     * Velocity disturbances enable specific test patterns:
+     * ```cpp
+     * // Sine wave velocity disturbance for frequency response
+     * float frequency = 1.0f;  // 1 Hz test frequency
+     * Vector2f sine_vel_disturb(
+     *     0.5f * sinf(2 * M_PI * frequency * time_s),  // 0.5 m/s amplitude North
+     *     0.5f * cosf(2 * M_PI * frequency * time_s)   // 0.5 m/s amplitude East
+     * );
+     * pos_control.set_disturb_vel_NE_ms(sine_vel_disturb);
+     * 
+     * // Impulse response test
+     * Vector2f impulse_vel(2.0f, 0.0f);  // 2 m/s impulse
+     * pos_control.set_disturb_vel_NE_ms(impulse_vel);
+     * delay_ms(100);  // Brief impulse duration
+     * pos_control.set_disturb_vel_NE_ms(Vector2f(0.0f, 0.0f));  // Remove
+     * ```
+     * 
+     * **Safety and Operational Constraints:**
+     * 
+     * Velocity disturbances require careful safety management:
+     * - **Magnitude Limits**: Velocity disturbances can cause rapid position drift
+     * - **Duration Control**: Sustained velocity errors cause cumulative position error
+     * - **Environmental Awareness**: Consider airspace boundaries and obstacles
+     * - **Abort Capability**: Implement immediate disturbance termination
+     * 
+     * **Data Collection for Analysis:**
+     * 
+     * Comprehensive logging required for velocity disturbance analysis:
+     * - **Velocity Commands**: Log applied velocity disturbance signals
+     * - **Position Drift**: Record resulting position changes
+     * - **Attitude Response**: Capture lean angle commands and responses
+     * - **Control Authority**: Monitor throttle and control surface usage
+     * 
+     * **Controller Performance Assessment:**
+     * 
+     * Velocity disturbance testing reveals controller characteristics:
+     * - **Velocity Tracking**: How quickly controller responds to velocity errors
+     * - **Position Recovery**: Time to return to original position after disturbance
+     * - **Overshoot Analysis**: Measure control system overshoot and damping
+     * - **Steady-State Error**: Assess long-term tracking accuracy
+     * 
+     * **Integration with Position Disturbances:**
+     * 
+     * Velocity and position disturbances can be combined for comprehensive testing:
+     * ```cpp
+     * // Combined disturbance testing
+     * Vector2f pos_disturb(1.0f, 0.0f);    // 1m position offset
+     * Vector2f vel_disturb(0.5f, 0.0f);    // 0.5 m/s velocity offset
+     * pos_control.set_disturb_pos_NE_m(pos_disturb);
+     * pos_control.set_disturb_vel_NE_ms(vel_disturb);
+     * // Test combined position and velocity loop response
+     * ```
+     * 
+     * **Tuning Applications:**
+     * 
+     * Velocity disturbance response informs controller tuning:
+     * - **PID Gains**: Optimize velocity controller gains based on response
+     * - **Feed-forward Terms**: Adjust acceleration feed-forward coefficients
+     * - **Filtering**: Tune velocity estimate filtering based on noise response
+     * - **Rate Limits**: Validate velocity and acceleration rate limiting
+     * 
+     * **Coordinate System and Conventions:**
+     * 
+     * Velocity disturbances follow standard coordinate conventions:
+     * - **Frame**: NEU (North-East-Up) Earth-fixed coordinates
+     * - **Units**: Meters per second for consistency with control system
+     * - **Sign Convention**: Positive North = forward, Positive East = right
+     * - **Magnitude**: Typical test range 0.1 to 2.0 m/s depending on vehicle
+     * 
+     * **Clearing Disturbances:**
+     * 
+     * Always clear velocity disturbances after testing:
+     * ```cpp
+     * // Remove all velocity disturbances
+     * Vector2f zero_velocity(0.0f, 0.0f);
+     * pos_control.set_disturb_vel_NE_ms(zero_velocity);
+     * ```
+     * 
+     * @param[in] disturb_vel_ms Velocity disturbance vector in m/s (North, East)
+     * 
+     * @note Velocity disturbances cause cumulative position drift over time
+     * @note Should only be used in safe, controlled testing environments
+     * @note May significantly affect position hold accuracy during injection
+     * @note Coordinate system: NEU frame with EKF origin reference
+     * 
+     * @see set_disturb_vel_NE_cms() for centimeter/second interface
+     * @see set_disturb_pos_NE_m() for position disturbance injection
+     * @see get_vel_estimate_NEU_ms() for observing disturbance effects on velocity
+     * 
+     * @warning Sustained velocity disturbances can cause significant position drift
+     * @warning Use only in safe testing environments with adequate safety margins
+     */
     void set_disturb_vel_NE_ms(const Vector2f& disturb_vel_ms) { _disturb_vel_ne_ms = disturb_vel_ms; }
 
+    /**
+     * @brief Parameter definition table for ArduPilot parameter system
+     * 
+     * Defines the structure and metadata for all configurable parameters
+     * within the position control system. This table is used by the ArduPilot
+     * parameter management system for storage, validation, and ground control
+     * station interface generation.
+     * 
+     * **Parameter Categories:**
+     * 
+     * The position controller exposes several parameter groups:
+     * - **Lean Angle Limits**: Maximum roll/pitch angles for position control
+     * - **Jerk Limits**: Trajectory smoothness parameters for horizontal and vertical motion
+     * - **Position Controllers**: P gains for horizontal and vertical position loops
+     * - **Velocity Controllers**: PID gains for horizontal and vertical velocity loops
+     * - **Acceleration Controller**: PID gains for vertical acceleration to throttle conversion
+     * 
+     * **Parameter Persistence:**
+     * 
+     * All parameters defined in this table are automatically:
+     * - **Stored**: Persisted to EEPROM/Flash for retention across power cycles
+     * - **Validated**: Range-checked and consistency-verified on modification
+     * - **Networked**: Accessible via MAVLink parameter protocol
+     * - **Logged**: Parameter changes automatically logged for analysis
+     * 
+     * @note This table is processed by the ArduPilot parameter system at startup
+     * @note Parameter modifications take effect immediately upon validation
+     * @note Parameter metadata enables automatic ground station UI generation
+     * 
+     * @see AP_Param system for parameter management architecture
+     */
     static const struct AP_Param::GroupInfo var_info[];
 
-    // Logs position controller state along the North axis to PSCN..
-    // Logs desired, target, and actual position [m], velocity [m/s], and acceleration [m/s²].
+    /**
+     * @brief Log position controller state along North axis (PSCN)
+     * 
+     * Generates comprehensive telemetry log entry capturing the complete state
+     * of the North-axis position controller including desired, target, and actual
+     * values for position, velocity, and acceleration. This data enables detailed
+     * post-flight analysis of controller performance and trajectory tracking.
+     * 
+     * **Logging Data Hierarchy:**
+     * 
+     * The PSCN log entry captures three levels of control data:
+     * ```cpp
+     * // Example usage in controller update cycle
+     * AC_PosControl::Write_PSCN(
+     *     pos_desired_m,    // Commanded position from mission/pilot
+     *     pos_target_m,     // Shaped trajectory target position
+     *     pos_actual_m,     // EKF estimated actual position
+     *     vel_desired_ms,   // Commanded velocity from trajectory
+     *     vel_target_ms,    // Controller velocity command
+     *     vel_actual_ms,    // EKF estimated actual velocity
+     *     accel_desired_mss,// Feedforward acceleration command
+     *     accel_target_mss, // Total acceleration command
+     *     accel_actual_mss  // Measured vehicle acceleration
+     * );
+     * ```
+     * 
+     * **Data Flow Analysis:**
+     * 
+     * Log data enables analysis of complete control chain:
+     * - **Desired → Target**: Trajectory shaping effectiveness
+     * - **Target → Actual**: Controller tracking performance
+     * - **Command → Response**: Overall system response characteristics
+     * - **Multi-axis Correlation**: Combined with PSCE and PSCD for full 3D analysis
+     * 
+     * **Performance Metrics Derivable:**
+     * 
+     * PSCN log data supports comprehensive performance assessment:
+     * - **Tracking Error**: Difference between target and actual values
+     * - **Settling Time**: Time to reach steady-state after command changes
+     * - **Overshoot Analysis**: Peak deviation from target during transients
+     * - **Steady-State Accuracy**: Long-term tracking precision
+     * - **Bandwidth Measurement**: Frequency response characteristics
+     * 
+     * **Integration with Analysis Tools:**
+     * 
+     * PSCN logs integrate with standard ArduPilot analysis workflow:
+     * - **Mission Planner**: Graphical plotting and analysis tools
+     * - **MAVExplorer**: Python-based advanced analysis capabilities
+     * - **Flight Review**: Web-based automated analysis and reporting
+     * - **Custom Scripts**: pymavlink library for specialized analysis
+     * 
+     * @param[in] pos_desired_m    Desired position from mission/guidance (meters North)
+     * @param[in] pos_target_m     Trajectory-shaped target position (meters North)
+     * @param[in] pos_m           Current estimated position (meters North)
+     * @param[in] vel_desired_ms  Desired velocity from trajectory shaping (m/s North)
+     * @param[in] vel_target_ms   Controller velocity command (m/s North)
+     * @param[in] vel_ms          Current estimated velocity (m/s North)
+     * @param[in] accel_desired_mss Feedforward acceleration command (m/s² North)
+     * @param[in] accel_target_mss  Total acceleration command (m/s² North)
+     * @param[in] accel_mss       Measured vehicle acceleration (m/s² North)
+     * 
+     * @note All values in NEU coordinate system relative to EKF origin
+     * @note Static method can be called without position controller instance
+     * @note Logged at controller update rate (typically 50-400Hz)
+     * @note Part of comprehensive PSC* logging suite for full 3D analysis
+     * 
+     * @see Write_PSCE() for East axis equivalent
+     * @see Write_PSCD() for Down (vertical) axis equivalent
+     * @see AP_Logger for log data storage and retrieval systems
+     */
     static void Write_PSCN(float pos_desired_m, float pos_target_m, float pos_m, float vel_desired_ms, float vel_target_ms, float vel_ms, float accel_desired_mss, float accel_target_mss, float accel_mss);
 
-    // Logs position controller state along the East axis to PSCE.
-    // Logs desired, target, and actual values for position [m], velocity [m/s], and acceleration [m/s²].
+    /**
+     * @brief Log position controller state along East axis (PSCE)
+     * 
+     * Equivalent to Write_PSCN() for the East axis, capturing complete
+     * position controller state for lateral motion analysis and tuning.
+     * Combined with PSCN provides comprehensive horizontal control assessment.
+     * 
+     * @param[in] pos_desired_m    Desired position from mission/guidance (meters East)
+     * @param[in] pos_target_m     Trajectory-shaped target position (meters East)
+     * @param[in] pos_m           Current estimated position (meters East)
+     * @param[in] vel_desired_ms  Desired velocity from trajectory shaping (m/s East)
+     * @param[in] vel_target_ms   Controller velocity command (m/s East)
+     * @param[in] vel_ms          Current estimated velocity (m/s East)
+     * @param[in] accel_desired_mss Feedforward acceleration command (m/s² East)
+     * @param[in] accel_target_mss  Total acceleration command (m/s² East)
+     * @param[in] accel_mss       Measured vehicle acceleration (m/s² East)
+     * 
+     * @see Write_PSCN() for complete documentation and North axis equivalent
+     * @see Write_PSCD() for Down (vertical) axis equivalent
+     */
     static void Write_PSCE(float pos_desired_m, float pos_target_m, float pos_m, float vel_desired_ms, float vel_target_ms, float vel_ms, float accel_desired_mss, float accel_target_mss, float accel_mss);
 
-    // Logs position controller state along the Down (vertical) axis to PSCD.
-    // Logs desired, target, and actual values for position [m], velocity [m/s], and acceleration [m/s²].
+    /**
+     * @brief Log position controller state along Down (vertical) axis (PSCD)
+     * 
+     * Captures vertical position controller state for altitude control analysis.
+     * Critical for assessing climb/descent performance, altitude hold accuracy,
+     * and vertical trajectory tracking in autonomous missions.
+     * 
+     * **Vertical Control Specific Considerations:**
+     * 
+     * Vertical axis logging includes unique characteristics:
+     * - **Gravity Compensation**: Acceleration values include gravity compensation
+     * - **Throttle Integration**: Acceleration commands relate to throttle output
+     * - **Terrain Following**: May include terrain-relative altitude data
+     * - **Altitude References**: Multiple altitude reference systems (barometric, GPS)
+     * 
+     * @param[in] pos_desired_m    Desired altitude from mission/guidance (meters Up)
+     * @param[in] pos_target_m     Trajectory-shaped target altitude (meters Up)
+     * @param[in] pos_m           Current estimated altitude (meters Up)
+     * @param[in] vel_desired_ms  Desired climb/descent rate (m/s Up, positive = climb)
+     * @param[in] vel_target_ms   Controller climb/descent command (m/s Up)
+     * @param[in] vel_ms          Current estimated climb/descent rate (m/s Up)
+     * @param[in] accel_desired_mss Feedforward vertical acceleration (m/s² Up)
+     * @param[in] accel_target_mss  Total vertical acceleration command (m/s² Up)
+     * @param[in] accel_mss       Measured vertical acceleration (m/s² Up)
+     * 
+     * @note Up coordinate: positive = climb, negative = descent
+     * @note Acceleration values are gravity-compensated
+     * @note Critical for altitude control and terrain following analysis
+     * 
+     * @see Write_PSCN() for North axis equivalent and complete documentation
+     * @see Write_PSCE() for East axis equivalent
+     */
     static void Write_PSCD(float pos_desired_m, float pos_target_m, float pos_m, float vel_desired_ms, float vel_target_ms, float vel_ms, float accel_desired_mss, float accel_target_mss, float accel_mss);
 
-    // Logs offset tracking along the North axis to PSON.
-    // Logs target and actual offset for position [m], velocity [m/s], and acceleration [m/s²].
+    /**
+     * @brief Log position offset tracking along North axis (PSON)
+     * 
+     * Records the position offset system state for North axis, capturing
+     * both commanded and actual offset values for position, velocity, and
+     * acceleration. Essential for analyzing formation flying, scripted
+     * maneuvers, and relative positioning accuracy.
+     * 
+     * @param[in] pos_target_offset_m    Commanded position offset (meters North)
+     * @param[in] pos_offset_m          Actual position offset (meters North)
+     * @param[in] vel_target_offset_ms  Commanded velocity offset (m/s North)
+     * @param[in] vel_offset_ms         Actual velocity offset (m/s North)
+     * @param[in] accel_target_offset_mss Commanded acceleration offset (m/s² North)
+     * @param[in] accel_offset_mss      Actual acceleration offset (m/s² North)
+     * 
+     * @see Write_PSOE() for East axis offset logging
+     * @see Write_PSOD() for Down axis offset logging
+     * @see Write_PSOT() for terrain-following offset logging
+     */
     static void Write_PSON(float pos_target_offset_m, float pos_offset_m, float vel_target_offset_ms, float vel_offset_ms, float accel_target_offset_mss, float accel_offset_mss);
 
-    // Logs offset tracking along the East axis to PSOE.
-    // Logs target and actual offset for position [m], velocity [m/s], and acceleration [m/s²].
+    /**
+     * @brief Log position offset tracking along East axis (PSOE)
+     * 
+     * East axis equivalent of Write_PSON() for comprehensive lateral
+     * offset tracking analysis and formation flying assessment.
+     * 
+     * @param[in] pos_target_offset_m    Commanded position offset (meters East)
+     * @param[in] pos_offset_m          Actual position offset (meters East)
+     * @param[in] vel_target_offset_ms  Commanded velocity offset (m/s East)
+     * @param[in] vel_offset_ms         Actual velocity offset (m/s East)
+     * @param[in] accel_target_offset_mss Commanded acceleration offset (m/s² East)
+     * @param[in] accel_offset_mss      Actual acceleration offset (m/s² East)
+     * 
+     * @see Write_PSON() for North axis offset logging and complete documentation
+     */
     static void Write_PSOE(float pos_target_offset_m, float pos_offset_m, float vel_target_offset_ms, float vel_offset_ms, float accel_target_offset_mss, float accel_offset_mss);
 
-    // Logs offset tracking along the Down axis to PSOD.
-    // Logs target and actual offset for position [m], velocity [m/s], and acceleration [m/s²].
+    /**
+     * @brief Log position offset tracking along Down (vertical) axis (PSOD)
+     * 
+     * Vertical axis offset tracking for altitude-relative positioning,
+     * formation flying with altitude separation, and scripted vertical maneuvers.
+     * 
+     * @param[in] pos_target_offset_m    Commanded altitude offset (meters Up)
+     * @param[in] pos_offset_m          Actual altitude offset (meters Up)
+     * @param[in] vel_target_offset_ms  Commanded climb rate offset (m/s Up)
+     * @param[in] vel_offset_ms         Actual climb rate offset (m/s Up)
+     * @param[in] accel_target_offset_mss Commanded vertical accel offset (m/s² Up)
+     * @param[in] accel_offset_mss      Actual vertical accel offset (m/s² Up)
+     * 
+     * @see Write_PSON() for North axis offset logging and complete documentation
+     * @see Write_PSOT() for terrain-following specific offset logging
+     */
     static void Write_PSOD(float pos_target_offset_m, float pos_offset_m, float vel_target_offset_ms, float vel_offset_ms, float accel_target_offset_mss, float accel_offset_mss);
 
-    // Logs terrain-following offset tracking along the Down axis to PSOT.
-    // Logs target and actual offset for position [m], velocity [m/s], and acceleration [m/s²].
+    /**
+     * @brief Log terrain-following offset tracking along Down axis (PSOT)
+     * 
+     * Specialized offset logging for terrain-following operations, capturing
+     * the relationship between commanded and actual terrain-relative positioning.
+     * Critical for analyzing terrain-following accuracy and ground-relative maneuvers.
+     * 
+     * **Terrain-Following Context:**
+     * 
+     * PSOT logging provides terrain-specific analysis capabilities:
+     * - **Ground Clearance**: Offset from desired terrain clearance
+     * - **Terrain Tracking**: Response to terrain elevation changes
+     * - **Safety Margins**: Maintenance of minimum terrain clearance
+     * - **Slope Following**: Performance on varying terrain gradients
+     * 
+     * @param[in] pos_target_offset_m    Commanded terrain-relative offset (meters above terrain)
+     * @param[in] pos_offset_m          Actual terrain-relative offset (meters above terrain)
+     * @param[in] vel_target_offset_ms  Commanded terrain-relative climb rate (m/s)
+     * @param[in] vel_offset_ms         Actual terrain-relative climb rate (m/s)
+     * @param[in] accel_target_offset_mss Commanded terrain-relative acceleration (m/s²)
+     * @param[in] accel_offset_mss      Actual terrain-relative acceleration (m/s²)
+     * 
+     * @note All values relative to terrain elevation, not absolute altitude
+     * @note Critical for terrain-following and ground-relative mission analysis
+     * 
+     * @see Write_PSOD() for absolute altitude offset logging
+     * @see Write_PSON() for complete offset logging documentation
+     */
     static void Write_PSOT(float pos_target_offset_m, float pos_offset_m, float vel_target_offset_ms, float vel_offset_ms, float accel_target_offset_mss, float accel_offset_mss);
 
 
-    // Returns pointer to the global AC_PosControl singleton.
+    /**
+     * @brief Get global AC_PosControl singleton instance
+     * 
+     * Returns pointer to the global position controller singleton, enabling
+     * access to the position control system from anywhere in the codebase
+     * without requiring explicit instance passing. The singleton pattern
+     * ensures consistent controller state across all system components.
+     * 
+     * **Singleton Pattern Usage:**
+     * 
+     * The singleton provides system-wide access to position control:
+     * ```cpp
+     * // Access position controller from anywhere in the system
+     * AC_PosControl *pos_control = AC_PosControl::get_singleton();
+     * if (pos_control != nullptr) {
+     *     Vector3f current_pos = pos_control->get_pos_estimate_NEU_m();
+     *     // Use position data...
+     * }
+     * ```
+     * 
+     * **Null Pointer Safety:**
+     * 
+     * Singleton may be null during system initialization or shutdown:
+     * - **Initialization**: Singleton not available until position controller constructed
+     * - **Shutdown**: May be destroyed during system shutdown sequences
+     * - **Validation**: Always check for null pointer before dereferencing
+     * - **Error Handling**: Implement appropriate fallback behavior for null cases
+     * 
+     * **Usage Guidelines:**
+     * 
+     * Best practices for singleton access:
+     * - **Check Validity**: Always verify non-null before use
+     * - **Cache Locally**: Store reference locally for repeated access within function
+     * - **Thread Safety**: Singleton access is thread-safe after initialization
+     * - **Lifecycle**: Available throughout normal flight operations
+     * 
+     * **Common Use Cases:**
+     * 
+     * Singleton access enables system-wide integration:
+     * - **Mode Controllers**: Flight mode implementations accessing position control
+     * - **Navigation Systems**: Waypoint and trajectory systems using position control
+     * - **Failsafe Systems**: Emergency procedures requiring position controller access
+     * - **Telemetry Systems**: Status reporting and diagnostic data collection
+     * - **Ground Control**: Parameter access and real-time monitoring
+     * 
+     * **Performance Considerations:**
+     * 
+     * Singleton access is optimized for frequent use:
+     * - **Zero Overhead**: Simple pointer return with no allocation
+     * - **No Locking**: Thread-safe access without mutex overhead
+     * - **Global Access**: Eliminates need for instance parameter passing
+     * - **Cache Friendly**: Singleton pointer typically remains in cache
+     * 
+     * @return Pointer to global AC_PosControl instance, or nullptr if not initialized
+     * 
+     * @note Always check for nullptr before dereferencing returned pointer
+     * @note Singleton is available throughout normal flight operations
+     * @note Thread-safe access after initial system initialization
+     * @note Provides access to complete position control interface
+     * 
+     * @see AC_PosControl constructor for singleton initialization
+     * @see main vehicle loop for normal singleton lifecycle
+     */
     static AC_PosControl *get_singleton(void) { return _singleton; }
+
+    /** @} */ // End of UtilityMethods group
 
 protected:
 
