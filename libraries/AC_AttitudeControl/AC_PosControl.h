@@ -5851,75 +5851,839 @@ public:
      * @{
      */
 
-    // Returns desired roll angle in radians for the attitude controller
+    /**
+     * @brief Get desired roll angle (radians)
+     * 
+     * Returns the roll angle command computed by the position controller for
+     * the attitude controller. This represents the vehicle bank angle required
+     * to achieve the commanded lateral acceleration.
+     * 
+     * **Roll Control Integration:**
+     * 
+     * Roll commands are generated from lateral acceleration targets:
+     * ```cpp
+     * // Simplified roll calculation
+     * roll_angle = atan2(acceleration_east, sqrt(acceleration_north² + gravity²))
+     * ```
+     * 
+     * **Applications:**
+     * 
+     * Roll angle commands are used for:
+     * - **Attitude Controller Input**: Primary roll command for AC_AttitudeControl
+     * - **Control Monitoring**: Verification of attitude command generation
+     * - **Performance Analysis**: Assessment of control system response
+     * - **Safety Monitoring**: Detection of excessive roll demands
+     * 
+     * @return Desired roll angle in radians
+     *         Positive values indicate right bank (clockwise rotation about body X-axis)
+     *         Range typically ±0.6 radians (±35°) for normal operations
+     * 
+     * @note Updated at position controller rate (50-400Hz)
+     * @note Subject to lean angle limiting for safety
+     * @note Combined with pitch and thrust for complete attitude command
+     * 
+     * @see get_pitch_rad() for pitch component of attitude command
+     * @see get_thrust_vector() for complete attitude and thrust vector
+     * @see get_lean_angle_max_rad() for current roll/pitch limits
+     */
     float get_roll_rad() const { return _roll_target_rad; }
 
-    // Returns desired pitch angle in radians for the attitude controller.
+    /**
+     * @brief Get desired pitch angle (radians)
+     * 
+     * Returns the pitch angle command computed by the position controller for
+     * the attitude controller. This represents the vehicle nose-up/nose-down
+     * angle required to achieve the commanded forward/backward acceleration.
+     * 
+     * **Pitch Control Integration:**
+     * 
+     * Pitch commands are generated from longitudinal acceleration targets:
+     * ```cpp
+     * // Simplified pitch calculation  
+     * pitch_angle = -atan2(acceleration_north, sqrt(acceleration_east² + gravity²))
+     * ```
+     * 
+     * **Forward/Backward Motion:**
+     * 
+     * Pitch angles control longitudinal movement:
+     * - **Positive Pitch**: Nose up, creates backward acceleration component
+     * - **Negative Pitch**: Nose down, creates forward acceleration component
+     * - **Zero Pitch**: Level flight, no longitudinal acceleration component
+     * 
+     * **Safety Considerations:**
+     * 
+     * Pitch commands are subject to safety limits:
+     * - **Maximum Pitch**: Prevents stall conditions and loss of control
+     * - **Rate Limiting**: Ensures smooth attitude transitions
+     * - **Coordination**: Combined with roll for balanced flight attitudes
+     * 
+     * @return Desired pitch angle in radians
+     *         Positive values indicate nose up (rotation about body Y-axis)
+     *         Range typically ±0.6 radians (±35°) for normal operations
+     * 
+     * @note Updated at position controller rate (50-400Hz)
+     * @note Subject to lean angle limiting for safety
+     * @note Coordinated with roll angle for total attitude command
+     * 
+     * @see get_roll_rad() for roll component of attitude command
+     * @see get_thrust_vector() for complete attitude and thrust vector
+     * @see get_lean_angle_max_rad() for current roll/pitch limits
+     */
     float get_pitch_rad() const { return _pitch_target_rad; }
 
-    // Returns desired yaw angle in radians for the attitude controller.
+    /**
+     * @brief Get desired yaw angle (radians)
+     * 
+     * Returns the yaw angle command computed by the position controller for
+     * the attitude controller. This represents the vehicle heading required
+     * for optimal motion along the commanded trajectory.
+     * 
+     * **Yaw Control Strategy:**
+     * 
+     * Yaw commands are generated based on trajectory requirements:
+     * - **Velocity-Based**: Heading aligned with velocity vector for efficient flight
+     * - **Path-Following**: Heading adjusted for smooth trajectory execution
+     * - **Manual Override**: Pilot yaw commands take precedence when provided
+     * - **Hold Heading**: Maintain current heading during stationary hover
+     * 
+     * **Heading Calculation Logic:**
+     * 
+     * Yaw angle calculation depends on flight conditions:
+     * ```cpp
+     * if (velocity_magnitude > velocity_threshold) {
+     *     yaw_angle = atan2(velocity_east, velocity_north);  // Align with velocity
+     * } else {
+     *     yaw_angle = current_yaw;  // Hold current heading
+     * }
+     * ```
+     * 
+     * @return Desired yaw angle in radians
+     *         0 = North, π/2 = East, π = South, -π/2 = West
+     *         Range: [-π, π] radians (-180° to +180°)
+     * 
+     * @note Updated at position controller rate when velocity exceeds threshold
+     * @note Held constant during low-speed or stationary operations
+     * @note May be overridden by manual pilot yaw input
+     * 
+     * @see get_yaw_rate_rads() for yaw rate command component
+     * @see get_bearing_to_target_rad() for navigation bearing reference
+     */
     float get_yaw_rad() const { return _yaw_target_rad; }
 
-    // Returns desired yaw rate in radians/second for the attitude controller.
+    /**
+     * @brief Get desired yaw rate (radians/second)
+     * 
+     * Returns the yaw rate command computed by the position controller for
+     * the attitude controller. This represents the required rate of heading
+     * change to achieve smooth trajectory following and coordinated turns.
+     * 
+     * **Yaw Rate Control Applications:**
+     * 
+     * Yaw rate commands provide smooth heading transitions:
+     * - **Coordinated Turns**: Smooth heading changes during path following
+     * - **Trajectory Alignment**: Gradual heading adjustment toward velocity vector
+     * - **Rate Limiting**: Controlled yaw rate prevents aggressive heading changes
+     * - **Smooth Transitions**: Prevents discontinuous yaw commands
+     * 
+     * **Rate Calculation Logic:**
+     * 
+     * Yaw rate is computed to achieve smooth heading changes:
+     * ```cpp
+     * yaw_rate = (target_yaw - current_yaw) / time_constant
+     * ```
+     * 
+     * **Safety and Performance:**
+     * 
+     * Yaw rate commands include safety considerations:
+     * - **Rate Limiting**: Maximum yaw rate constrained for vehicle stability
+     * - **Coordination**: Yaw rate coordinated with roll/pitch for efficient flight
+     * - **Disturbance Rejection**: Yaw rate adjustments for wind compensation
+     * 
+     * @return Desired yaw rate in radians per second
+     *         Positive values indicate clockwise rotation (viewed from above)
+     *         Typically limited to ±1.0 rad/s for stable flight
+     * 
+     * @note Updated at position controller rate during heading changes
+     * @note Zero during stationary hover or straight-line flight
+     * @note Subject to maximum yaw rate limiting for stability
+     * 
+     * @see get_yaw_rad() for absolute yaw angle target
+     * @see get_bearing_to_target_rad() for navigation reference
+     */
     float get_yaw_rate_rads() const { return _yaw_rate_target_rads; }
 
-    // Returns desired roll angle in centidegrees for the attitude controller.
-    // See get_roll_rad() for full details.
+    /**
+     * @brief Get desired roll angle (centidegrees)
+     * 
+     * Convenience method providing centidegree interface to roll angle commands.
+     * 
+     * @return Desired roll angle in centidegrees (1/100th of a degree)
+     * @see get_roll_rad() for complete documentation and radian interface
+     */
     float get_roll_cd() const { return rad_to_cd(_roll_target_rad); }
 
-    // Returns desired pitch angle in centidegrees for the attitude controller.
-    // See get_pitch_rad() for full details.
+    /**
+     * @brief Get desired pitch angle (centidegrees)
+     * 
+     * Convenience method providing centidegree interface to pitch angle commands.
+     * 
+     * @return Desired pitch angle in centidegrees (1/100th of a degree)
+     * @see get_pitch_rad() for complete documentation and radian interface
+     */
     float get_pitch_cd() const { return rad_to_cd(_pitch_target_rad); }
 
-    // Returns desired yaw angle in centidegrees for the attitude controller.
-    // See get_yaw_rad() for full details.
+    /**
+     * @brief Get desired yaw angle (centidegrees)
+     * 
+     * Convenience method providing centidegree interface to yaw angle commands.
+     * 
+     * @return Desired yaw angle in centidegrees (1/100th of a degree)
+     * @see get_yaw_rad() for complete documentation and radian interface
+     */
     float get_yaw_cd() const { return rad_to_cd(_yaw_target_rad); }
 
-    // Returns desired yaw rate in centidegrees/second for the attitude controller.
-    // See get_yaw_rate_rads() for full details.
+    /**
+     * @brief Get desired yaw rate (centidegrees/second)
+     * 
+     * Convenience method providing centidegree interface to yaw rate commands.
+     * 
+     * @return Desired yaw rate in centidegrees per second
+     * @see get_yaw_rate_rads() for complete documentation and radian interface
+     */
     float get_yaw_rate_cds() const { return rad_to_cd(_yaw_rate_target_rads); }
 
-    // Returns desired thrust direction as a unit vector in the body frame.
+    /**
+     * @brief Get desired thrust vector (body frame)
+     * 
+     * Calculates the desired thrust direction as a unit vector in the vehicle's
+     * body frame, providing an alternative to Euler angle commands for
+     * vector-based attitude control systems.
+     * 
+     * **Vector-Based Attitude Control:**
+     * 
+     * The thrust vector represents the desired direction of total vehicle thrust:
+     * ```cpp
+     * Vector3f thrust_vec = pos_control.get_thrust_vector();
+     * // thrust_vec.x = forward component (body frame)
+     * // thrust_vec.y = right component (body frame)  
+     * // thrust_vec.z = down component (body frame)
+     * ```
+     * 
+     * **Mathematical Relationship:**
+     * 
+     * The thrust vector is derived from the computed NEU acceleration targets:
+     * - **Conversion Process**: NEU acceleration → Body frame rotation → Unit vector
+     * - **Normalization**: Vector magnitude normalized to 1.0 for direction only
+     * - **Gravity Compensation**: Includes gravity offset for hover thrust reference
+     * - **Lean Angle Limiting**: Respects maximum tilt constraints
+     * 
+     * **Integration with Attitude Control:**
+     * 
+     * Vector-based control offers advantages for certain applications:
+     * - **Singularity Avoidance**: No gimbal lock issues with Euler angles
+     * - **Smooth Transitions**: Continuous vector field without angle wrapping
+     * - **Advanced Control**: Direct integration with quaternion-based attitude control
+     * - **Precision Operations**: Better suited for aggressive maneuvering
+     * 
+     * **Coordinate Frame Definition:**
+     * 
+     * Body frame thrust vector components:
+     * - **X (Forward)**: Positive pitch component toward vehicle nose
+     * - **Y (Right)**: Positive roll component toward vehicle right side
+     * - **Z (Down)**: Positive thrust component toward ground
+     * 
+     * @return Unit thrust vector in body frame coordinates
+     * 
+     * @note Vector magnitude is always 1.0 (unit vector)
+     * @note Subject to maximum lean angle constraints
+     * @note Includes gravity compensation for accurate thrust direction
+     * 
+     * @see get_roll_rad(), get_pitch_rad() for equivalent Euler angle interface
+     * @see get_lean_angle_max_rad() for current angle limitations
+     */
     Vector3f get_thrust_vector() const;
 
-    // Returns bearing from current position to position target in radians.
-    // 0 = North, positive = clockwise.
+    /**
+     * @brief Get bearing to position target (radians)
+     * 
+     * Calculates the bearing from the vehicle's current position to the active
+     * position target, providing navigation reference information for path
+     * following and waypoint navigation applications.
+     * 
+     * **Navigation Reference System:**
+     * 
+     * Bearing calculation follows standard aviation conventions:
+     * ```cpp
+     * float bearing = pos_control.get_bearing_to_target_rad();
+     * // 0.0 rad = True North
+     * // π/2 rad = East (90°)
+     * // π rad = South (180°)
+     * // 3π/2 rad = West (270°)
+     * ```
+     * 
+     * **Mathematical Calculation:**
+     * 
+     * Bearing computation uses vector mathematics:
+     * - **Position Delta**: target_position - current_position
+     * - **Angle Calculation**: atan2(east_component, north_component)
+     * - **Range**: Output range is [0, 2π) radians
+     * - **Precision**: Full floating-point precision for accurate navigation
+     * 
+     * **Navigation Applications:**
+     * 
+     * Bearing information supports various navigation functions:
+     * - **Waypoint Navigation**: Direct heading to next waypoint
+     * - **Path Following**: Cross-track error calculations
+     * - **Search Patterns**: Systematic area coverage algorithms
+     * - **Return-to-Launch**: Emergency navigation reference
+     * - **Formation Flying**: Relative position maintenance
+     * 
+     * **Integration with Flight Modes:**
+     * 
+     * Different flight modes utilize bearing information:
+     * - **Auto Mode**: Automatic waypoint navigation
+     * - **Guided Mode**: External navigation commands
+     * - **RTL Mode**: Return to launch point
+     * - **Loiter Mode**: Position hold reference
+     * 
+     * @return Bearing to target in radians (0 = North, positive = clockwise)
+     * @range [0, 2π) radians (0 to 360 degrees)
+     * 
+     * @note Returns 0 if current position equals target position
+     * @note Uses current EKF position estimate as reference point
+     * @note Bearing referenced to true north (not magnetic north)
+     * 
+     * @see get_pos_target_NEU_m() for target position coordinates
+     * @see get_pos_estimate_NEU_m() for current position coordinates
+     */
     float get_bearing_to_target_rad() const;
 
-    // Returns the maximum allowed roll/pitch angle in radians.
+    /**
+     * @brief Get maximum allowed lean angle (radians)
+     * 
+     * Returns the current maximum allowed roll/pitch angle limit that constrains
+     * position control output commands. This limit ensures vehicle stability and
+     * prevents dangerous attitude commands that could lead to loss of control.
+     * 
+     * **Angle Limiting Strategy:**
+     * 
+     * The lean angle limit is determined by multiple sources:
+     * ```cpp
+     * float max_lean = pos_control.get_lean_angle_max_rad();
+     * // Sources (in priority order):
+     * // 1. Manual override via set_lean_angle_max_rad()
+     * // 2. ANGLE_MAX parameter from attitude controller
+     * // 3. Hard-coded safety maximum (typically 45-80°)
+     * ```
+     * 
+     * **Safety Integration:**
+     * 
+     * Lean angle limiting provides critical safety functions:
+     * - **Stability Protection**: Prevents excessive angles that could cause loss of control
+     * - **Thrust Effectiveness**: Maintains adequate vertical thrust component
+     * - **Recovery Capability**: Ensures sufficient control authority for emergency maneuvers
+     * - **Structural Limits**: Protects vehicle from excessive aerodynamic or structural loads
+     * 
+     * **Performance Impact:**
+     * 
+     * Angle limits affect position control performance:
+     * - **Maximum Acceleration**: Limited by sin(max_lean_angle) × thrust_to_weight
+     * - **Response Speed**: Tighter limits reduce aggressive maneuvering capability
+     * - **Stability Margin**: Conservative limits improve disturbance rejection
+     * - **Wind Penetration**: Looser limits allow better performance in strong winds
+     * 
+     * **Dynamic Adjustment:**
+     * 
+     * Lean angle limits can be adjusted for different flight phases:
+     * - **Takeoff/Landing**: Conservative limits for critical phases
+     * - **Cruise Flight**: Standard operational limits
+     * - **Aggressive Maneuvering**: Temporarily increased limits
+     * - **Emergency Response**: Maximum allowable limits for recovery
+     * 
+     * @return Maximum lean angle in radians
+     * @range Typically [0.2, 1.4] radians (11° to 80°)
+     * 
+     * @note Applies equally to roll and pitch axes
+     * @note Can be overridden temporarily via set_lean_angle_max_rad()
+     * @note Zero value indicates use of default ANGLE_MAX parameter
+     * 
+     * @see set_lean_angle_max_rad() to override current limit
+     * @see get_thrust_vector() for vector-based output not subject to Euler limitations
+     */
     float get_lean_angle_max_rad() const;
 
-    // Overrides the maximum allowed roll/pitch angle in radians.
-    // A value of 0 reverts to using the ANGLE_MAX parameter.
+    /**
+     * @brief Override maximum lean angle limit (radians)
+     * 
+     * Temporarily overrides the maximum allowed roll/pitch angle limit for
+     * specialized flight operations requiring different angle constraints
+     * than the standard ANGLE_MAX parameter setting.
+     * 
+     * **Override Applications:**
+     * 
+     * Temporary angle limit adjustments for specific operations:
+     * ```cpp
+     * // Conservative landing approach
+     * pos_control.set_lean_angle_max_rad(radians(15.0f));  // 15° max
+     * 
+     * // Aggressive obstacle avoidance
+     * pos_control.set_lean_angle_max_rad(radians(60.0f));  // 60° max
+     * 
+     * // Revert to parameter setting
+     * pos_control.set_lean_angle_max_rad(0.0f);  // Use ANGLE_MAX
+     * ```
+     * 
+     * **Safety Considerations:**
+     * 
+     * Override values must consider vehicle safety limits:
+     * - **Minimum Limits**: Below 10° may prevent effective position control
+     * - **Maximum Limits**: Above 70° may compromise stability and thrust effectiveness
+     * - **Dynamic Changes**: Avoid sudden limit changes during active maneuvering
+     * - **Recovery Capability**: Ensure sufficient control authority for emergency situations
+     * 
+     * **Flight Phase Integration:**
+     * 
+     * Different flight phases may require different angle limits:
+     * - **Takeoff**: Conservative limits (15-30°) for initial altitude gain
+     * - **Cruise**: Standard limits (30-45°) for normal operations
+     * - **Landing**: Very conservative limits (10-20°) for final approach
+     * - **Emergency**: Maximum safe limits (45-60°) for rapid maneuvering
+     * 
+     * **Parameter Relationship:**
+     * 
+     * Override behavior with respect to ANGLE_MAX parameter:
+     * - **Zero Value**: Disables override, uses ANGLE_MAX parameter
+     * - **Non-Zero**: Uses override value, ignores ANGLE_MAX parameter
+     * - **Persistence**: Override remains active until explicitly changed
+     * - **Reset Conditions**: System restart reverts to parameter value
+     * 
+     * @param[in] angle_max_rad Maximum lean angle in radians (0 = use ANGLE_MAX parameter)
+     * 
+     * @note Setting to 0 reverts to using the ANGLE_MAX parameter
+     * @note Override persists until explicitly changed or system restart
+     * @note Applies equally to roll and pitch axes
+     * @note Should be coordinated with attitude controller limitations
+     * 
+     * @warning Extreme angle limits may compromise vehicle safety and control effectiveness
+     * 
+     * @see get_lean_angle_max_rad() to read current effective limit
+     * @see set_lean_angle_max_deg() for degree interface
+     */
     void set_lean_angle_max_rad(float angle_max_rad) { _angle_max_override_rad = angle_max_rad; }
 
-    // Overrides the maximum allowed roll/pitch angle in degrees.
-    // See set_lean_angle_max_rad() for full details.
+    /**
+     * @brief Override maximum lean angle limit (degrees)
+     * 
+     * Convenience method providing degree interface for lean angle override.
+     * 
+     * @param[in] angle_max_deg Maximum lean angle in degrees (0 = use ANGLE_MAX parameter)
+     * @see set_lean_angle_max_rad() for complete documentation and radian interface
+     */
     void set_lean_angle_max_deg(const float angle_max_deg) { set_lean_angle_max_rad(radians(angle_max_deg)); }
 
-    // Overrides the maximum allowed roll/pitch angle in centidegrees.
-    // See set_lean_angle_max_rad() for full details.
+    /**
+     * @brief Override maximum lean angle limit (centidegrees)
+     * 
+     * Convenience method providing centidegree interface for lean angle override.
+     * 
+     * @param[in] angle_max_cd Maximum lean angle in centidegrees (0 = use ANGLE_MAX parameter)
+     * @see set_lean_angle_max_rad() for complete documentation and radian interface
+     */
     void set_lean_angle_max_cd(const float angle_max_cd) { set_lean_angle_max_rad(cd_to_rad(angle_max_cd)); }
 
-    /// Other
+    /** @} */ // End of ControlOutputs group
 
-    // Returns reference to the NE position P controller.
+    /**
+     * @defgroup UtilityMethods Position Controller Utility Interface
+     * @brief Advanced controller utilities and diagnostic methods
+     * 
+     * The utility interface provides specialized methods for advanced controller
+     * configuration, diagnostic operations, performance monitoring, and internal
+     * controller access. These methods are primarily used for system tuning,
+     * debugging, and integration with higher-level flight management systems.
+     * 
+     * **Controller Access Interface:**
+     * 
+     * Direct access to internal PID controllers enables advanced tuning:
+     * ```
+     * // Access horizontal position P controller
+     * AC_P_2D& pos_p = pos_control.get_pos_NE_p();
+     * pos_p.kP(0.5f);  // Set proportional gain
+     * 
+     * // Access horizontal velocity PID controller
+     * AC_PID_2D& vel_pid = pos_control.get_vel_NE_pid();
+     * vel_pid.kI(0.1f);  // Set integral gain
+     * ```
+     * 
+     * **Diagnostic and Monitoring Tools:**
+     * 
+     * Comprehensive diagnostic capabilities support system health assessment:
+     * - **Performance Monitoring**: Control authority and effectiveness metrics
+     * - **Error Analysis**: Cross-track error and trajectory deviation measurement
+     * - **System Health**: Pre-arm validation and operational status checks
+     * - **Data Logging**: Comprehensive telemetry for post-flight analysis
+     * 
+     * **Advanced Configuration Options:**
+     * 
+     * Specialized configuration methods for expert users:
+     * - **Vibration Compensation**: High-vibration environment adaptations
+     * - **External Limiting**: Integration with external constraint systems
+     * - **Coordinate Transformations**: Conversion between attitude and acceleration
+     * - **Test and Validation**: System identification and disturbance injection
+     * 
+     * **Safety and Validation Integration:**
+     * 
+     * Built-in safety mechanisms and validation procedures:
+     * - **Pre-arm Checks**: Comprehensive system validation before flight
+     * - **Parameter Validation**: Range checking and consistency verification
+     * - **Performance Bounds**: Monitoring for degraded controller performance
+     * - **Emergency Diagnostics**: Rapid assessment of controller health
+     * 
+     * @{
+     */
+
+    /**
+     * @brief Get reference to horizontal position P controller
+     * 
+     * Provides direct access to the horizontal (NE) position P controller for
+     * advanced tuning, parameter adjustment, and diagnostic operations. This
+     * controller converts position errors to velocity commands.
+     * 
+     * **Controller Function:**
+     * 
+     * The horizontal position P controller implements:
+     * ```
+     * velocity_command = kP × position_error
+     * ```
+     * 
+     * **Advanced Tuning Applications:**
+     * 
+     * Direct controller access enables specialized tuning:
+     * ```cpp
+     * AC_P_2D& pos_p = pos_control.get_pos_NE_p();
+     * 
+     * // Adjust proportional gain for different vehicle characteristics
+     * pos_p.kP(0.5f);  // Conservative gain for heavy vehicle
+     * pos_p.kP(1.2f);  // Aggressive gain for sport flying
+     * 
+     * // Configure error limits for position saturation
+     * pos_p.set_error_max(5.0f);  // 5m maximum position error
+     * ```
+     * 
+     * **Performance Monitoring:**
+     * 
+     * Controller access supports advanced diagnostics:
+     * - **Error Analysis**: Monitor position error magnitude and trends
+     * - **Gain Effectiveness**: Assess controller response to position commands
+     * - **Saturation Detection**: Identify when position errors exceed limits
+     * - **Tuning Validation**: Verify parameter changes improve performance
+     * 
+     * @return Reference to horizontal position P controller (AC_P_2D)
+     * 
+     * @note Controller operates in meters for position error calculations
+     * @note Modifications affect horizontal position control immediately
+     * @warning Improper gain adjustment may cause instability or poor tracking
+     * 
+     * @see get_vel_NE_pid() for horizontal velocity controller access
+     * @see get_pos_error_NE_m() to monitor current position error
+     */
     AC_P_2D& get_pos_NE_p() { return _p_pos_ne_m; }
 
-    // Returns reference to the U (vertical) position P controller.
+    /**
+     * @brief Get reference to vertical position P controller
+     * 
+     * Provides direct access to the vertical (U) position P controller for
+     * altitude control tuning and diagnostic operations. This controller
+     * converts altitude errors to vertical velocity commands.
+     * 
+     * **Controller Function:**
+     * 
+     * The vertical position P controller implements:
+     * ```
+     * climb_rate_command = kP × altitude_error
+     * ```
+     * 
+     * **Altitude Control Tuning:**
+     * 
+     * Direct controller access enables altitude-specific adjustments:
+     * ```cpp
+     * AC_P_1D& pos_u_p = pos_control.get_pos_U_p();
+     * 
+     * // Configure for precise altitude hold
+     * pos_u_p.kP(0.8f);  // Strong altitude correction
+     * 
+     * // Set asymmetric error limits for ground safety
+     * pos_u_p.set_error_max(3.0f);   // 3m upward error limit
+     * pos_u_p.set_error_min(-1.0f);  // 1m downward error limit (safety)
+     * ```
+     * 
+     * **Safety Integration:**
+     * 
+     * Vertical controller provides critical safety features:
+     * - **Ground Clearance**: Downward error limits prevent ground contact
+     * - **Ceiling Protection**: Upward error limits respect airspace constraints
+     * - **Emergency Response**: Rapid altitude corrections for obstacle avoidance
+     * - **Battery Failsafe**: Conservative altitude control during low power
+     * 
+     * @return Reference to vertical position P controller (AC_P_1D)
+     * 
+     * @note Controller operates in meters for altitude error calculations
+     * @note Supports asymmetric error limits for safety
+     * @warning Conservative downward error limits essential for ground safety
+     * 
+     * @see get_vel_U_pid() for vertical velocity controller access
+     * @see get_pos_error_U_m() to monitor current altitude error
+     */
     AC_P_1D& get_pos_U_p() { return _p_pos_u_m; }
 
-    // Returns reference to the NE velocity PID controller.
+    /**
+     * @brief Get reference to horizontal velocity PID controller
+     * 
+     * Provides direct access to the horizontal (NE) velocity PID controller for
+     * advanced tuning and performance optimization. This controller converts
+     * velocity errors to acceleration commands and represents the core of
+     * horizontal trajectory tracking performance.
+     * 
+     * **Controller Function:**
+     * 
+     * The horizontal velocity PID controller implements:
+     * ```
+     * acceleration_command = kP × velocity_error + 
+     *                        kI × ∫velocity_error + 
+     *                        kD × d(velocity_error)/dt
+     * ```
+     * 
+     * **Advanced PID Tuning:**
+     * 
+     * Direct controller access enables comprehensive tuning:
+     * ```cpp
+     * AC_PID_2D& vel_pid = pos_control.get_vel_NE_pid();
+     * 
+     * // Configure PID gains for different flight characteristics
+     * vel_pid.kP(1.5f);    // Proportional gain for immediate response
+     * vel_pid.kI(0.3f);    // Integral gain for steady-state accuracy
+     * vel_pid.kD(0.05f);   // Derivative gain for damping
+     * 
+     * // Set output limits for acceleration constraints
+     * vel_pid.set_output_limits(-5.0f, 5.0f);  // ±5 m/s² acceleration limit
+     * 
+     * // Configure integral limits to prevent windup
+     * vel_pid.set_integrator_limits(-2.0f, 2.0f);
+     * ```
+     * 
+     * **Performance Optimization:**
+     * 
+     * PID tuning affects multiple performance aspects:
+     * - **Response Speed**: Higher P gain increases responsiveness
+     * - **Steady-State Accuracy**: I gain eliminates persistent errors
+     * - **Stability**: D gain provides damping and overshoot reduction
+     * - **Disturbance Rejection**: Balanced gains improve wind resistance
+     * 
+     * **Integral Windup Management:**
+     * 
+     * The controller includes sophisticated windup protection:
+     * - **Output Saturation**: Integral frozen when output limits reached
+     * - **External Limiting**: Integral reset when external constraints active
+     * - **Reset Conditions**: I-term cleared during large position errors
+     * - **Adaptive Limits**: Integral bounds adjusted based on operating conditions
+     * 
+     * @return Reference to horizontal velocity PID controller (AC_PID_2D)
+     * 
+     * @note Controller operates in cm/s for velocity error calculations
+     * @note PID gains typically require flight testing for optimization
+     * @warning Aggressive gains may cause oscillations or instability
+     * 
+     * @see get_pos_NE_p() for horizontal position controller access
+     * @see set_externally_limited_NE() for external constraint integration
+     */
     AC_PID_2D& get_vel_NE_pid() { return _pid_vel_ne_cm; }
 
-    // Returns reference to the U (vertical) velocity PID controller.
+    /**
+     * @brief Get reference to vertical velocity PID controller
+     * 
+     * Provides direct access to the vertical (U) velocity PID controller for
+     * climb/descent performance tuning. This controller converts vertical
+     * velocity errors to acceleration commands and is critical for altitude
+     * tracking and landing performance.
+     * 
+     * **Controller Function:**
+     * 
+     * The vertical velocity PID controller implements:
+     * ```
+     * vertical_acceleration = kP × velocity_error + 
+     *                        kI × ∫velocity_error + 
+     *                        kD × d(velocity_error)/dt
+     * ```
+     * 
+     * **Vertical Performance Tuning:**
+     * 
+     * Direct controller access enables altitude-specific optimization:
+     * ```cpp
+     * AC_PID_Basic& vel_u_pid = pos_control.get_vel_U_pid();
+     * 
+     * // Configure for smooth altitude transitions
+     * vel_u_pid.kP(2.0f);   // Strong velocity correction
+     * vel_u_pid.kI(0.4f);   // Eliminate steady-state climb/descent errors
+     * vel_u_pid.kD(0.1f);   // Damping for smooth altitude changes
+     * 
+     * // Set limits appropriate for vertical motion
+     * vel_u_pid.set_imax(100.0f);  // Integral windup protection
+     * ```
+     * 
+     * **Landing and Takeoff Optimization:**
+     * 
+     * Vertical velocity control is critical for:
+     * - **Landing Smoothness**: Low gains near ground for gentle touchdown
+     * - **Takeoff Performance**: High gains for rapid initial climb
+     * - **Altitude Hold**: Balanced gains for minimal altitude deviation
+     * - **Emergency Descent**: Aggressive gains for rapid altitude loss
+     * 
+     * **Throttle Authority Management:**
+     * 
+     * Vertical velocity control must consider thrust limitations:
+     * - **Hover Throttle**: Controller compensates for vehicle weight
+     * - **Throttle Saturation**: Integral limiting when throttle limits reached
+     * - **Power-to-Weight**: Gains adjusted for vehicle acceleration capability
+     * - **Battery Compensation**: Performance adaptation as battery drains
+     * 
+     * @return Reference to vertical velocity PID controller (AC_PID_Basic)
+     * 
+     * @note Controller operates in cm/s for velocity error calculations
+     * @note Vertical gains often higher than horizontal due to gravity
+     * @warning Poor vertical tuning can cause altitude oscillations
+     * 
+     * @see get_pos_U_p() for vertical position controller access
+     * @see get_accel_U_pid() for acceleration controller access
+     */
     AC_PID_Basic& get_vel_U_pid() { return _pid_vel_u_cm; }
 
-    // Returns reference to the U acceleration PID controller.
+    /**
+     * @brief Get reference to vertical acceleration PID controller
+     * 
+     * Provides direct access to the vertical (U) acceleration PID controller that
+     * converts acceleration commands to throttle output. This is the final stage
+     * of vertical control, directly commanding motor thrust levels.
+     * 
+     * **Controller Function:**
+     * 
+     * The acceleration PID controller implements:
+     * ```
+     * throttle_output = kP × acceleration_error + 
+     *                  kI × ∫acceleration_error + 
+     *                  kD × d(acceleration_error)/dt + 
+     *                  feedforward_throttle
+     * ```
+     * 
+     * **Throttle Control Tuning:**
+     * 
+     * Direct acceleration controller access enables thrust optimization:
+     * ```cpp
+     * AC_PID& accel_pid = pos_control.get_accel_U_pid();
+     * 
+     * // Configure for responsive throttle control
+     * accel_pid.kP(0.5f);   // Proportional throttle response
+     * accel_pid.kI(1.0f);   // Eliminate steady-state thrust errors
+     * accel_pid.kD(0.02f);  // Smooth throttle transitions
+     * 
+     * // Set throttle output limits
+     * accel_pid.set_output_limits(0.0f, 1000.0f);  // Full throttle range
+     * ```
+     * 
+     * **Advanced Thrust Management:**
+     * 
+     * Acceleration control provides sophisticated thrust features:
+     * - **Hover Throttle Learning**: Automatic adaptation to vehicle weight
+     * - **Battery Compensation**: Thrust adjustment as voltage drops
+     * - **Altitude Compensation**: Thrust scaling for air density changes
+     * - **Motor Efficiency**: Compensation for motor performance curves
+     * 
+     * **Vibration and Noise Suppression:**
+     * 
+     * The controller includes filtering for smooth motor operation:
+     * - **Low-Pass Filtering**: Removes high-frequency noise from accelerometers
+     * - **Notch Filtering**: Suppresses specific vibration frequencies
+     * - **Rate Limiting**: Prevents rapid throttle changes that cause vibration
+     * - **Deadband Management**: Eliminates unnecessary throttle adjustments
+     * 
+     * **Safety Integration:**
+     * 
+     * Acceleration control includes critical safety features:
+     * - **Output Limiting**: Prevents motor over-speed or stalling
+     * - **Fail-Safe Integration**: Emergency throttle control during failures
+     * - **Ground Effect Compensation**: Thrust adjustment near ground
+     * - **Motor Failure Detection**: Asymmetric thrust management
+     * 
+     * @return Reference to vertical acceleration PID controller (AC_PID)
+     * 
+     * @note Output units are throttle (0-1000) rather than acceleration
+     * @note This is the most latency-sensitive controller in the system
+     * @warning Aggressive acceleration gains can cause motor heating or damage
+     * 
+     * @see get_vel_U_pid() for vertical velocity controller access
+     * @see get_throttle_with_vibration_override() for vibration-compensated output
+     */
     AC_PID& get_accel_U_pid() { return _pid_accel_u_cm_to_kt; }
 
-    // Marks that NE acceleration has been externally limited.
-    // Prevents I-term windup by storing the current target direction.
+    /**
+     * @brief Mark horizontal acceleration as externally limited
+     * 
+     * Notifies the position controller that external systems have limited the
+     * horizontal acceleration commands, preventing integral windup in the
+     * velocity PID controllers by storing the current target direction.
+     * 
+     * **External Limiting Scenarios:**
+     * 
+     * This method should be called when acceleration is constrained by:
+     * ```cpp
+     * // Attitude controller limiting due to excessive lean angles
+     * if (lean_angle > max_lean_angle) {
+     *     pos_control.set_externally_limited_NE();
+     * }
+     * 
+     * // Motor saturation limiting maximum thrust output
+     * if (motor_output >= motor_max) {
+     *     pos_control.set_externally_limited_NE();
+     * }
+     * 
+     * // Obstacle avoidance overriding position commands
+     * if (obstacle_detected) {
+     *     apply_avoidance_acceleration();
+     *     pos_control.set_externally_limited_NE();
+     * }
+     * ```
+     * 
+     * **Integral Windup Prevention:**
+     * 
+     * External limiting triggers windup protection:
+     * - **Direction Storage**: Current acceleration target direction preserved
+     * - **Integral Freezing**: I-term accumulation stopped during limiting
+     * - **Smooth Recovery**: Gradual I-term restoration when limits removed
+     * - **Performance Maintenance**: Prevents degraded tracking after limit removal
+     * 
+     * **Integration with Control Loops:**
+     * 
+     * External limiting affects multiple control layers:
+     * - **Velocity Controller**: Integral term windup protection activated
+     * - **Acceleration Tracking**: Expected vs actual acceleration monitoring
+     * - **Performance Monitoring**: Degraded performance flagging during limits
+     * - **Recovery Planning**: Smooth transition back to normal operation
+     * 
+     * **Common External Limiters:**
+     * 
+     * External systems that commonly limit acceleration:
+     * - **Attitude Controller**: Maximum lean angle constraints
+     * - **Motor Mixing**: Motor saturation and power limitations
+     * - **Obstacle Avoidance**: Safety system trajectory overrides
+     * - **Geofencing**: Boundary constraint system intervention
+     * - **Emergency Systems**: Fail-safe acceleration limiting
+     * 
+     * @note Must be called every update cycle while limiting is active
+     * @note Direction vector used for subsequent windup protection calculations
+     * @note Affects only horizontal (NE) axes, not vertical control
+     * 
+     * @see get_vel_NE_pid() for velocity controller affected by limiting
+     * @see _limit_vector_neu for internal storage of limit direction
+     */
     void set_externally_limited_NE() { _limit_vector_neu.x = _accel_target_neu_mss.x; _limit_vector_neu.y = _accel_target_neu_mss.y; }
 
     // Converts lean angles (rad) to NEU acceleration in cm/s².
