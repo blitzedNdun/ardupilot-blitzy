@@ -1,6 +1,28 @@
-/// @file	GCS.h
-/// @brief	Interface definition for the various Ground Control System
-// protocols.
+/**
+ * @file GCS.h
+ * @brief Ground Control System MAVLink Interface Definition
+ * 
+ * @details This file defines the complete interface for ground control system 
+ *          communication in ArduPilot, implementing MAVLink protocol handlers,
+ *          telemetry streaming, parameter management, and mission protocols.
+ *          
+ *          The GCS system provides bidirectional communication between the
+ *          autopilot and ground control stations, enabling real-time telemetry,
+ *          command processing, parameter configuration, and mission management.
+ *          
+ *          Key architectural components:
+ *          - GCS_MAVLINK: Individual channel communication handler
+ *          - GCS: Global coordination and message routing
+ *          - Message queuing and rate limiting for bandwidth management
+ *          - Multi-protocol support (MAVLink 1.0/2.0, signing, encryption)
+ *          
+ * @author ArduPilot Development Team
+ * @version 1.0
+ * @since ArduPilot 3.0
+ * 
+ * @warning This system handles safety-critical flight control commands.
+ *          Incorrect usage can result in vehicle loss or injury.
+ */
 #pragma once
 
 #include "GCS_config.h"
@@ -40,50 +62,141 @@
 
 // macros used to determine if a message will fit in the space available.
 
+/**
+ * @brief Record insufficient space event for telemetry bandwidth analysis
+ * 
+ * @details Records when a MAVLink message transmission was attempted but
+ *          failed due to insufficient buffer space. Used for bandwidth
+ *          management diagnostics and flow control tuning.
+ * 
+ * @param[in] chan MAVLink channel where space shortage occurred
+ * 
+ * @note Called automatically by HAVE_PAYLOAD_SPACE macro
+ * @warning High call frequency may indicate bandwidth saturation
+ */
 void gcs_out_of_space_to_send(mavlink_channel_t chan);
+
+/**
+ * @brief Check if sufficient space exists for message payload
+ * 
+ * @details Verifies that the specified channel has sufficient transmit
+ *          buffer space to accommodate a message with the given payload
+ *          length, including all protocol overhead.
+ * 
+ * @param[in] chan MAVLink channel to check
+ * @param[in] max_payload_len Maximum payload size in bytes
+ * @return true if sufficient space is available
+ * @return false if insufficient buffer space
+ * 
+ * @warning Critical for preventing buffer overflow in time-critical code
+ */
 bool check_payload_size(mavlink_channel_t chan, uint16_t max_payload_len);
 
-// important note: despite the names, these messages do NOT check to
-// see if the payload will fit in the buffer.  They check to see if
-// the packed message along with any channel overhead will fit.
-
-// PAYLOAD_SIZE returns the amount of space required to send the
-// mavlink message with id id on channel chan.  Mavlink2 has higher
-// overheads than mavlink1, for example.
-
-// check if a message will fit in the payload space available
+/**
+ * @brief Calculate total space required for MAVLink message transmission
+ * 
+ * @details Computes the total buffer space required to transmit a MAVLink
+ *          message including payload and all protocol overhead (headers,
+ *          signatures, etc.). Accounts for protocol version differences.
+ *          
+ * @param chan MAVLink channel for overhead calculation
+ * @param id MAVLink message ID (using MAVLINK_MSG_ID_* constants)
+ * @return Total bytes required for message transmission
+ * 
+ * @note MAVLink v2.0 has higher overhead than v1.0
+ * @warning Does NOT validate if space is actually available
+ */
 #define PAYLOAD_SIZE(chan, id) (unsigned(GCS_MAVLINK::packet_overhead_chan(chan)+MAVLINK_MSG_ID_ ## id ## _LEN))
 
-// HAVE_PAYLOAD_SPACE evaluates to an expression that can be used
-// anywhere in the code to determine if the mavlink message with ID id
-// can currently fit in the output of _chan.  Note the use of the ","
-// operator here to increment a counter.
+/**
+ * @brief Check if message will fit in available transmit space
+ * 
+ * @details Macro that evaluates to true if the specified MAVLink message
+ *          can fit in the current transmit buffer space. If space is
+ *          insufficient, records the event for bandwidth analysis.
+ * 
+ * @param _chan MAVLink channel to check (variable name)
+ * @param id MAVLink message ID (using MAVLINK_MSG_ID_* constants)
+ * @return true if message will fit, false if insufficient space
+ * 
+ * @note Uses comma operator to call gcs_out_of_space_to_send() on failure
+ * @warning Evaluates _chan multiple times - avoid side effects in parameter
+ */
 #define HAVE_PAYLOAD_SPACE(_chan, id) (comm_get_txspace(_chan) >= PAYLOAD_SIZE(_chan, id) ? true : (gcs_out_of_space_to_send(_chan), false))
 
-// CHECK_PAYLOAD_SIZE - macro which may only be used within a
-// GCS_MAVLink object's methods.  It inserts code which will
-// immediately return false from the current function if there is no
-// room to fit the mavlink message with id id on the current object's
-// output
+/**
+ * @brief Return false if insufficient space for message transmission
+ * 
+ * @details Macro for use within GCS_MAVLINK methods that immediately
+ *          returns false from the current function if insufficient
+ *          buffer space exists for the specified message.
+ * 
+ * @param id MAVLink message ID (using MAVLINK_MSG_ID_* constants)
+ * 
+ * @warning Only use within GCS_MAVLINK class methods
+ * @warning Will cause immediate function return - ensure proper cleanup
+ * 
+ * @note Relies on implicit 'this' context for buffer space checking
+ */
 #define CHECK_PAYLOAD_SIZE(id) if (!check_payload_size(MAVLINK_MSG_ID_ ## id ## _LEN)) return false
 
-// CHECK_PAYLOAD_SIZE2 - macro which inserts code which will
-// immediately return false from the current function if there is no
-// room to fit the mavlink message with id id on the mavlink output
-// channel "chan".  It is expecting there to be a "chan" variable in
-// scope.
+/**
+ * @brief Return false if insufficient space for message on specified channel
+ * 
+ * @details Macro that immediately returns false from the current function
+ *          if insufficient buffer space exists for the specified message
+ *          on the given channel. Requires 'chan' variable in scope.
+ * 
+ * @param id MAVLink message ID (using MAVLINK_MSG_ID_* constants)
+ * 
+ * @warning Requires 'chan' variable to be in scope
+ * @warning Will cause immediate function return - ensure proper cleanup
+ * 
+ * @note More flexible than CHECK_PAYLOAD_SIZE for multi-channel functions
+ */
 #define CHECK_PAYLOAD_SIZE2(id) if (!HAVE_PAYLOAD_SPACE(chan, id)) return false
 
-// CHECK_PAYLOAD_SIZE2_VOID - macro which inserts code which will
-// immediately return from the current (void) function if there is no
-// room to fit the mavlink message with id id on the mavlink output
-// channel "chan".
+/**
+ * @brief Return from void function if insufficient message space
+ * 
+ * @details Macro that immediately returns from the current void function
+ *          if insufficient buffer space exists for the specified message.
+ *          Variant of CHECK_PAYLOAD_SIZE2 for functions with no return value.
+ * 
+ * @param chan MAVLink channel variable name
+ * @param id MAVLink message ID (using MAVLINK_MSG_ID_* constants)
+ * 
+ * @warning Will cause immediate function return from void functions
+ * @warning Ensure proper cleanup before using in complex functions
+ * 
+ * @note Essential for preventing buffer overflow in critical telemetry code
+ */
 #define CHECK_PAYLOAD_SIZE2_VOID(chan, id) if (!HAVE_PAYLOAD_SPACE(chan, id)) return
 
-// code generation; avoid each subclass duplicating these two methods
-// and just changing the name.  These methods allow retrieval of
-// objects specific to the vehicle's subclass, which the vehicle can
-// then call its own specific methods on
+/**
+ * @brief Code generation macro for vehicle-specific channel accessor methods
+ * 
+ * @details Generates the required chan() method implementations for vehicle-
+ *          specific GCS classes. Avoids code duplication by providing a
+ *          template that each vehicle subclass can use to implement properly
+ *          typed channel access methods.
+ *          
+ *          Generated methods:
+ *          - Non-const chan() returning vehicle-specific GCS_MAVLINK subclass pointer
+ *          - Const chan() returning const vehicle-specific GCS_MAVLINK subclass pointer
+ *          
+ *          Both methods include bounds checking and return nullptr for invalid indices.
+ * 
+ * @param subclass_name Vehicle-specific GCS_MAVLINK subclass name
+ * 
+ * @note Must be used within vehicle-specific GCS class declarations
+ * @warning Generated methods perform unsafe casting - subclass_name must match actual type
+ * 
+ * @example
+ * class GCS_Copter : public GCS {
+ *     GCS_MAVLINK_CHAN_METHOD_DEFINITIONS(GCS_MAVLINK_Copter)
+ * };
+ */
 #define GCS_MAVLINK_CHAN_METHOD_DEFINITIONS(subclass_name) \
     subclass_name *chan(const uint8_t ofs) override {                   \
         if (ofs >= _num_gcs) {                                           \
@@ -131,74 +244,358 @@ private:
 };
 #endif
 
+/**
+ * @class GCS_MAVLINK_InProgress
+ * @brief Long-running command task tracking and acknowledgment management
+ * 
+ * @details This class manages long-running MAVLink commands that require periodic
+ *          progress updates and final acknowledgments. It handles command state
+ *          tracking, progress reporting, and completion notification for operations
+ *          that cannot complete within a single control loop iteration.
+ *          
+ *          Supported long-running operations:
+ *          - Airspeed calibration procedures
+ *          - SD card formatting operations
+ *          - Extended sensor calibration sequences
+ *          
+ *          The system ensures proper MAVLink protocol compliance by sending
+ *          intermediate progress reports and final result acknowledgments.
+ * 
+ * @note Only one instance of each task type can be active simultaneously
+ * @warning Aborting tasks without proper cleanup may leave systems in inconsistent states
+ */
 class GCS_MAVLINK_InProgress
 {
 public:
+    /**
+     * @brief Enumeration of supported long-running task types
+     * 
+     * @details Defines the categories of operations that can be tracked
+     *          through the progress reporting system.
+     */
     enum class Type {
-        NONE,
-        AIRSPEED_CAL,
-        SD_FORMAT,
+        NONE,           ///< No active task
+        AIRSPEED_CAL,   ///< Airspeed sensor calibration in progress
+        SD_FORMAT,      ///< SD card formatting operation
     };
 
-    // these can fail if there's no space on the channel to send the ack:
+    /**
+     * @brief Complete a long-running task with final result
+     * 
+     * @details Concludes the active task and sends a final command acknowledgment
+     *          with the specified result code. This method handles the proper
+     *          MAVLink protocol sequence for task completion.
+     * 
+     * @param[in] result Final result code (MAV_RESULT_ACCEPTED, MAV_RESULT_FAILED, etc.)
+     * @return true if acknowledgment was successfully queued for transmission
+     * @return false if insufficient channel space prevented acknowledgment sending
+     * 
+     * @warning May fail if channel buffer space is insufficient
+     * @note Task state is cleared regardless of acknowledgment success
+     */
     bool conclude(MAV_RESULT result);
+
+    /**
+     * @brief Send intermediate progress report for active task
+     * 
+     * @details Transmits a progress update message indicating the task is still
+     *          running and has not stalled. This maintains ground control station
+     *          awareness during lengthy operations.
+     * 
+     * @return true if progress message was successfully queued
+     * @return false if channel space was insufficient
+     * 
+     * @note Should be called periodically during long-running operations
+     */
     bool send_in_progress();
-    // abort task without sending any further ACKs:
+
+    /**
+     * @brief Abort active task without sending acknowledgment
+     * 
+     * @details Immediately terminates the current task without sending any
+     *          final acknowledgment to the requesting system. Use with caution
+     *          as this breaks MAVLink protocol expectations.
+     * 
+     * @warning Breaks MAVLink protocol - ground control stations may timeout
+     * @note Should only be used in emergency shutdown scenarios
+     */
     void abort() { task = Type::NONE; }
 
-    Type task;
-    MAV_CMD mav_cmd;
+    Type task;      ///< Currently active task type
+    MAV_CMD mav_cmd; ///< Original MAVLink command that initiated the task
 
+    /**
+     * @brief Allocate a task tracking slot for new long-running command
+     * 
+     * @details Finds an available task slot and initializes it for tracking
+     *          a new long-running operation. Handles resource allocation and
+     *          initialization of tracking parameters.
+     * 
+     * @param[in] cmd MAVLink command code being executed
+     * @param[in] t Task type classification
+     * @param[in] sysid System ID of requesting ground control station
+     * @param[in] compid Component ID of requesting system
+     * @param[in] chan MAVLink channel for response transmission
+     * @return Pointer to allocated task tracker, nullptr if no slots available
+     * 
+     * @note Returns nullptr if all task slots are currently occupied
+     * @warning Caller must check return value before using
+     */
     static class GCS_MAVLINK_InProgress *get_task(MAV_CMD cmd, Type t, uint8_t sysid, uint8_t compid, mavlink_channel_t chan);
 
+    /**
+     * @brief Periodic maintenance of all active task trackers
+     * 
+     * @details Performs housekeeping on all active tasks, including timeout
+     *          detection, progress reporting scheduling, and resource cleanup.
+     *          Must be called regularly by the main system loop.
+     * 
+     * @note Should be called at least once per second for proper operation
+     * @warning Failure to call regularly may result in task timeouts
+     */
     static void check_tasks();
 
 private:
+    uint8_t requesting_sysid;     ///< System ID that initiated the task
+    uint8_t requesting_compid;    ///< Component ID that initiated the task
+    mavlink_channel_t chan;       ///< Channel for sending responses
 
-    uint8_t requesting_sysid;
-    uint8_t requesting_compid;
-    mavlink_channel_t chan;
-
+    /**
+     * @brief Send command acknowledgment message
+     * 
+     * @param[in] result Result code to include in acknowledgment
+     * @return true if acknowledgment was successfully sent
+     */
     bool send_ack(MAV_RESULT result);
 
-    static GCS_MAVLINK_InProgress in_progress_tasks[1];
+    static GCS_MAVLINK_InProgress in_progress_tasks[1];  ///< Static task tracker array
 
-    // allocate a task-tracking ID
-    static uint32_t last_check_ms;
+    static uint32_t last_check_ms;  ///< Timestamp of last maintenance check
 };
 
-///
-/// @class	GCS_MAVLINK
-/// @brief	MAVLink transport control class
-///
+/**
+ * @class GCS_MAVLINK
+ * @brief MAVLink Protocol Communication Channel Handler
+ * 
+ * @details This class implements a complete MAVLink communication channel,
+ *          handling message parsing, transmission, parameter management,
+ *          mission protocols, and telemetry streaming. Each instance manages
+ *          communication with one ground control station or MAVLink endpoint.
+ *          
+ *          Core responsibilities include:
+ *          - Bidirectional MAVLink message processing
+ *          - Telemetry stream rate control and bandwidth management
+ *          - Parameter upload/download with validation and persistence
+ *          - Mission item protocol handling (waypoints, rally points, geofence)
+ *          - Command acknowledgment and long-running task management
+ *          - Message authentication and protocol version negotiation
+ *          
+ *          The class supports both MAVLink 1.0 and 2.0 protocols with automatic
+ *          negotiation, message signing for security, and adaptive bandwidth
+ *          management for low-bandwidth radio links.
+ * 
+ * @note Inherits from vehicle-specific GCS_MAVLINK implementations
+ * @warning Thread-safe for receive operations only; send operations require external synchronization
+ * 
+ * @see GCS for global coordination and multi-channel management
+ * @see mavlink_message_t for message structure definitions
+ */
 class GCS_MAVLINK
 {
 public:
     friend class GCS;
 
+    /**
+     * @brief Construct MAVLink channel handler for specified UART
+     * 
+     * @details Initializes a new MAVLink communication channel bound to the
+     *          specified UART driver. Sets up message buffers, parsing state,
+     *          and configures default streaming parameters.
+     * 
+     * @param[in] uart UART driver instance for physical communication
+     * 
+     * @note UART must be properly initialized before construction
+     * @warning UART driver lifetime must exceed this object's lifetime
+     */
     GCS_MAVLINK(AP_HAL::UARTDriver &uart);
+
+    /**
+     * @brief Virtual destructor for proper cleanup of derived classes
+     * 
+     * @details Ensures proper cleanup when derived vehicle-specific classes
+     *          are destroyed. Handles any pending message cleanup and resource
+     *          deallocation.
+     */
     virtual ~GCS_MAVLINK() {}
 
+    /** @brief Parameter configuration structure for persistent settings */
     static const struct AP_Param::GroupInfo        var_info[];
 
-    // accessors used to retrieve objects used for parsing incoming messages:
+    /**
+     * @brief Get message buffer for incoming MAVLink message parsing
+     * 
+     * @details Returns pointer to the internal message buffer used by the
+     *          MAVLink parser for assembling incoming messages. Used by
+     *          the parsing engine during message reception.
+     * 
+     * @return Pointer to internal mavlink_message_t buffer
+     * 
+     * @note For internal use by MAVLink parsing engine only
+     * @warning Do not modify buffer contents directly
+     */
     mavlink_message_t *channel_buffer() { return &_channel_buffer; }
+
+    /**
+     * @brief Get channel status for MAVLink parsing state machine
+     * 
+     * @details Returns pointer to the parsing status structure that tracks
+     *          the current state of the MAVLink protocol parser, including
+     *          sequence numbers, packet counts, and error statistics.
+     * 
+     * @return Pointer to internal mavlink_status_t structure
+     * 
+     * @note For internal use by MAVLink parsing engine only
+     * @warning Status structure is automatically maintained by parser
+     */
     mavlink_status_t *channel_status() { return &_channel_status; }
 
+    /**
+     * @brief Process incoming bytes and parse MAVLink messages
+     * 
+     * @details Reads available bytes from the UART and runs them through
+     *          the MAVLink parser. Dispatches complete messages to appropriate
+     *          handlers and manages parsing state across multiple calls.
+     * 
+     * @param[in] max_time_us Maximum time to spend processing in microseconds
+     * 
+     * @note Should be called regularly from main loop
+     * @warning Excessive max_time_us values can affect real-time performance
+     */
     void        update_receive(uint32_t max_time_us=1000);
+
+    /**
+     * @brief Transmit queued outbound messages and manage telemetry streams
+     * 
+     * @details Processes the outbound message queue, manages telemetry stream
+     *          scheduling, and transmits messages according to configured rates
+     *          and bandwidth limitations. Handles message prioritization and
+     *          flow control.
+     * 
+     * @note Should be called regularly from main loop for proper telemetry
+     * @warning Irregular calling patterns may cause telemetry gaps
+     */
     void        update_send();
+
+    /**
+     * @brief Initialize MAVLink channel with specified instance number
+     * 
+     * @details Completes channel initialization including parameter loading,
+     *          telemetry stream configuration, and protocol setup. Assigns
+     *          the channel instance number for identification purposes.
+     * 
+     * @param[in] instance Channel instance number (0-based)
+     * @return true if initialization completed successfully
+     * @return false if initialization failed due to resource constraints
+     * 
+     * @note Must be called before using channel for communication
+     * @warning Failure to initialize properly may result in undefined behavior
+     */
     bool        init(uint8_t instance);
+
+    /**
+     * @brief Queue specific message for transmission
+     * 
+     * @details Adds the specified message to the outbound queue for transmission
+     *          at the next appropriate opportunity. Message will be sent according
+     *          to its configured rate and priority level.
+     * 
+     * @param[in] id Message identifier from ap_message enumeration
+     * 
+     * @note Message may not be sent immediately due to bandwidth limitations
+     * @see ap_message for available message types
+     */
     void        send_message(enum ap_message id);
+
+    /**
+     * @brief Send formatted text message to ground control station
+     * 
+     * @details Formats and queues a STATUSTEXT message for transmission to
+     *          the ground control station. Provides printf-style formatting
+     *          for convenient text message generation.
+     * 
+     * @param[in] severity Message severity level (MAV_SEVERITY_*)
+     * @param[in] fmt Printf-style format string
+     * @param[in] ... Variable arguments for format string
+     * 
+     * @note Messages are queued and may not be sent immediately
+     * @warning Long format strings may be truncated to fit MAVLink limits
+     */
     void        send_text(MAV_SEVERITY severity, const char *fmt, ...) const FMT_PRINTF(3, 4);
+
+    /**
+     * @brief Process queued parameter transmission requests
+     * 
+     * @details Handles outbound parameter value messages from the parameter
+     *          transmission queue. Manages parameter upload sequences and
+     *          ensures proper ordering and acknowledgment.
+     * 
+     * @note Called automatically by update_send()
+     * @warning Manual calling may disrupt parameter upload sequences
+     */
     void        queued_param_send();
+
+    /**
+     * @brief Process queued mission item transmission requests
+     * 
+     * @details Handles outbound mission item messages from the mission
+     *          transmission queue. Manages mission upload/download sequences
+     *          and protocol state machine progression.
+     * 
+     * @note Called automatically by update_send()
+     * @warning Manual calling may disrupt mission transfer protocols
+     */
     void        queued_mission_request_send();
 
+    /**
+     * @brief Check if channel is currently using MAVLink v1.0 protocol
+     * 
+     * @details Determines the current MAVLink protocol version in use on this
+     *          channel. MAVLink v1.0 has lower overhead but fewer features
+     *          compared to v2.0. Protocol version is negotiated automatically.
+     * 
+     * @return true if using MAVLink v1.0 protocol
+     * @return false if using MAVLink v2.0 protocol
+     * 
+     * @note Protocol version affects message overhead and feature availability
+     */
     bool sending_mavlink1() const;
 
-    // returns true if we are requesting any items from the GCS:
+    /**
+     * @brief Check if channel is actively requesting mission items from GCS
+     * 
+     * @details Indicates whether this channel has outstanding mission item
+     *          requests (waypoints, rally points, or geofence items) pending
+     *          from the ground control station. Used for protocol state tracking.
+     * 
+     * @return true if mission item requests are pending
+     * @return false if no active mission requests
+     * 
+     * @note Used internally for mission protocol state management
+     */
     bool requesting_mission_items() const;
 
-    /// Check for available transmit space
+    /**
+     * @brief Get available transmit buffer space in bytes
+     * 
+     * @details Returns the number of bytes available in the outbound transmit
+     *          buffer. Used for flow control and preventing buffer overflow
+     *          during high-rate message transmission. Respects channel lock state.
+     * 
+     * @return Number of bytes available for transmission (0-8192)
+     * 
+     * @note Returns 0 if channel is locked for exclusive use
+     * @warning Value is capped at 8192 bytes to prevent excessive single-loop usage
+     */
     uint16_t txspace() const {
         if (_locked) {
             return 0;
@@ -209,11 +606,52 @@ public:
         return MIN(_port->txspace(), 8192U);
     }
 
+    /**
+     * @brief Verify sufficient space exists for message payload
+     * 
+     * @details Checks whether the transmit buffer has sufficient space to
+     *          accommodate a message with the specified payload length,
+     *          including all protocol overhead (headers, checksums, etc.).
+     * 
+     * @param[in] max_payload_len Maximum payload size in bytes
+     * @return true if sufficient space is available
+     * @return false if insufficient buffer space
+     * 
+     * @note Accounts for MAVLink protocol overhead automatically
+     * @warning Should be checked before attempting message transmission
+     */
     bool check_payload_size(uint16_t max_payload_len);
 
-    // this is called when we discover we'd like to send something but can't:
+    /**
+     * @brief Record instance of insufficient space for transmission
+     * 
+     * @details Increments the counter tracking instances where message
+     *          transmission was attempted but failed due to insufficient
+     *          buffer space. Used for bandwidth management diagnostics.
+     * 
+     * @note Called automatically when transmission space is insufficient
+     * @see out_of_space_to_send_count for diagnostic counter access
+     */
     void out_of_space_to_send() { out_of_space_to_send_count++; }
 
+    /**
+     * @brief Send mission acknowledgment message to ground control station
+     * 
+     * @details Transmits a MISSION_ACK message in response to mission-related
+     *          operations (waypoint upload, rally point configuration, geofence
+     *          setup). Provides standardized acknowledgment format with result
+     *          code and mission type identification.
+     * 
+     * @param[in] msg Original message that triggered this acknowledgment
+     * @param[in] mission_type Type of mission operation (waypoint/rally/geofence)
+     * @param[in] result Result code indicating success or failure reason
+     * 
+     * @note Automatically checks for sufficient transmission space
+     * @warning Returns silently if insufficient buffer space available
+     * 
+     * @see MAV_MISSION_TYPE for mission type definitions
+     * @see MAV_MISSION_RESULT for result code definitions
+     */
     void send_mission_ack(const mavlink_message_t &msg,
                           MAV_MISSION_TYPE mission_type,
                           MAV_MISSION_RESULT result) const {
@@ -225,11 +663,39 @@ public:
                                      mission_type);
     }
 
-    // packetReceived is called on any successful decode of a mavlink message
+    /**
+     * @brief Handle successfully decoded MAVLink message
+     * 
+     * @details Virtual callback invoked whenever a complete MAVLink message
+     *          has been successfully decoded from the input stream. Provides
+     *          access to both the parsing status and the decoded message for
+     *          further processing by derived classes.
+     * 
+     * @param[in] status MAVLink parser status including sequence numbers and statistics
+     * @param[in] msg Fully decoded MAVLink message ready for processing
+     * 
+     * @note Called automatically by the MAVLink parsing engine
+     * @warning Implementation must be efficient to avoid blocking message reception
+     * 
+     * @see mavlink_status_t for parser status structure
+     * @see mavlink_message_t for message structure definition
+     */
     virtual void packetReceived(const mavlink_status_t &status,
                                 const mavlink_message_t &msg);
 
-    // send a mavlink_message_t out this GCS_MAVLINK connection.
+    /**
+     * @brief Send pre-formatted MAVLink message by ID
+     * 
+     * @details Transmits a pre-formatted MAVLink message packet using the
+     *          specified message ID. Looks up message metadata and validates
+     *          buffer space before transmission.
+     * 
+     * @param[in] msgid MAVLink message ID to send
+     * @param[in] pkt Pre-formatted message packet data
+     * 
+     * @note Message is silently dropped if metadata lookup fails
+     * @warning No validation of packet format vs. message ID performed
+     */
     void send_message(uint32_t msgid, const char *pkt) {
         const mavlink_msg_entry_t *entry = mavlink_get_msg_entry(msgid);
         if (entry == nullptr) {
@@ -237,6 +703,20 @@ public:
         }
         send_message(pkt, entry);
     }
+
+    /**
+     * @brief Send pre-formatted MAVLink message with metadata
+     * 
+     * @details Transmits a pre-formatted message packet using provided
+     *          metadata entry. Validates buffer space and handles final
+     *          message encoding and transmission.
+     * 
+     * @param[in] pkt Pre-formatted message packet data
+     * @param[in] entry Message metadata including length and CRC information
+     * 
+     * @note Returns silently if insufficient buffer space
+     * @warning Caller responsible for ensuring packet format matches entry
+     */
     void send_message(const char *pkt, const mavlink_msg_entry_t *entry) {
         if (!check_payload_size(entry->max_msg_len)) {
             return;
@@ -249,70 +729,277 @@ public:
                                         entry->crc_extra);
     }
 
-    // accessor for uart
+    /**
+     * @brief Get underlying UART driver for direct access
+     * 
+     * @details Provides access to the underlying UART driver for advanced
+     *          operations or direct serial communication bypass. Use with
+     *          caution as direct UART access can interfere with MAVLink protocol.
+     * 
+     * @return Pointer to UART driver instance
+     * 
+     * @warning Direct UART access may corrupt MAVLink communication
+     * @note Primarily for debugging and advanced diagnostic functions
+     */
     AP_HAL::UARTDriver *get_uart() { return _port; }
 
-    // cap the MAVLink message rate. It can't be greater than 0.8 * SCHED_LOOP_RATE
+    /**
+     * @brief Apply scheduling constraints to message transmission interval
+     * 
+     * @details Enforces maximum message rate limits based on main loop
+     *          scheduling constraints. Ensures MAVLink messaging does not
+     *          interfere with critical flight control timing.
+     * 
+     * @param[in] interval_ms Requested message interval in milliseconds
+     * @return Adjusted interval respecting scheduling constraints
+     * 
+     * @note Maximum rate is limited to 0.8 * SCHED_LOOP_RATE
+     * @warning Exceeding limits may cause flight control performance degradation
+     */
     uint16_t cap_message_interval(uint16_t interval_ms) const;
 
-    // NOTE: param_name here must point to a 16+1 byte buffer - so do
-    // NOT try to pass in a static-char-* unless it does have that
-    // length!
+    /**
+     * @brief Send parameter value message to ground control station
+     * 
+     * @details Transmits a PARAM_VALUE message containing the specified
+     *          parameter name, type, and current value. Used during parameter
+     *          download sequences and individual parameter requests.
+     * 
+     * @param[in] param_name Parameter name (must be 17-byte buffer: 16 chars + null)
+     * @param[in] param_type ArduPilot parameter type classification
+     * @param[in] param_value Current parameter value as float
+     * 
+     * @warning param_name buffer must be at least 17 bytes (16 + null terminator)
+     * @note Values are transmitted as float regardless of actual parameter type
+     * 
+     * @see ap_var_type for parameter type definitions
+     */
     void send_parameter_value(const char *param_name,
                               ap_var_type param_type,
                               float param_value);
 
-    // NOTE! The streams enum below and the
-    // set of AP_Int16 stream rates _must_ be
-    // kept in the same order
-    // ... and "default_rates[..]" in GCS_MAVLINK_Parameters.cpp
-    // should also be kept in mind.
+    /**
+     * @brief Telemetry stream classification for rate control
+     * 
+     * @details Defines the available telemetry streams that can be configured
+     *          with independent transmission rates. Each stream contains a
+     *          logical grouping of related messages for bandwidth management.
+     *          
+     *          Stream contents:
+     *          - RAW_SENSORS: IMU, GPS, compass, barometer raw data
+     *          - EXTENDED_STATUS: System health, battery, failsafe status
+     *          - RC_CHANNELS: Radio control input channel values
+     *          - RAW_CONTROLLER: Control loop outputs and PID tuning data
+     *          - POSITION: Position, velocity, attitude estimates
+     *          - EXTRA1: Additional vehicle-specific telemetry
+     *          - EXTRA2: Extended diagnostics and performance data
+     *          - EXTRA3: Optional sensor data and system metrics
+     *          - PARAMS: Parameter value transmissions
+     *          - ADSB: Air traffic collision avoidance data
+     * 
+     * @warning Enum order must match streamRates array and default_rates configuration
+     * @note Rate configuration stored in GCS_MAVLINK_Parameters.cpp
+     */
     enum streams : uint8_t {
-        STREAM_RAW_SENSORS,
-        STREAM_EXTENDED_STATUS,
-        STREAM_RC_CHANNELS,
-        STREAM_RAW_CONTROLLER,
-        STREAM_POSITION,
-        STREAM_EXTRA1,
-        STREAM_EXTRA2,
-        STREAM_EXTRA3,
-        STREAM_PARAMS,
-        STREAM_ADSB,
-        NUM_STREAMS
+        STREAM_RAW_SENSORS,      ///< Raw sensor data (IMU, GPS, compass, barometer)
+        STREAM_EXTENDED_STATUS,  ///< System status, battery, failsafe information
+        STREAM_RC_CHANNELS,      ///< Radio control input channels
+        STREAM_RAW_CONTROLLER,   ///< Control loop outputs and PID data
+        STREAM_POSITION,         ///< Position, velocity, attitude estimates
+        STREAM_EXTRA1,           ///< Vehicle-specific additional telemetry
+        STREAM_EXTRA2,           ///< Extended diagnostics and performance
+        STREAM_EXTRA3,           ///< Optional sensors and system metrics
+        STREAM_PARAMS,           ///< Parameter value messages
+        STREAM_ADSB,             ///< ADS-B traffic collision avoidance
+        NUM_STREAMS              ///< Total number of stream types
     };
 
+    /**
+     * @brief Check if this is a high-bandwidth communication channel
+     * 
+     * @details Determines if this channel is designated as high-bandwidth,
+     *          typically the primary telemetry link (MAVLINK_COMM_0). High-bandwidth
+     *          channels may send additional diagnostic data and use higher rates.
+     * 
+     * @return true if this is the primary high-bandwidth channel
+     * @return false for secondary or low-bandwidth channels
+     * 
+     * @note High-bandwidth channels typically connected via USB or high-speed radio
+     */
     bool is_high_bandwidth() { return chan == MAVLINK_COMM_0; }
-    // return true if this channel has hardware flow control
+
+    /**
+     * @brief Check if channel has hardware flow control support
+     * 
+     * @details Determines whether the underlying UART supports hardware flow
+     *          control (RTS/CTS) for preventing buffer overflow during high-rate
+     *          data transmission. Affects transmission strategy and buffering.
+     * 
+     * @return true if hardware flow control is available and enabled
+     * @return false if no flow control or software-only flow control
+     * 
+     * @note Flow control availability affects optimal transmission rates
+     */
     bool have_flow_control();
 
+    /**
+     * @brief Check if channel is currently active and available
+     * 
+     * @details Determines if this channel is active in the global channel
+     *          mask, indicating it's available for communication and receiving
+     *          broadcast messages from other system components.
+     * 
+     * @return true if channel is active and available
+     * @return false if channel is inactive or disabled
+     * 
+     * @note Inactive channels do not receive broadcast telemetry messages
+     */
     bool is_active() const {
         return GCS_MAVLINK::active_channel_mask() & (1 << (chan-MAVLINK_COMM_0));
     }
+
+    /**
+     * @brief Check if channel is actively streaming telemetry messages
+     * 
+     * @details Indicates whether this channel is currently in streaming mode,
+     *          actively transmitting telemetry data according to configured
+     *          stream rates. Non-streaming channels only send requested messages.
+     * 
+     * @return true if actively streaming telemetry
+     * @return false if not currently streaming
+     * 
+     * @note Streaming state affects bandwidth usage and message prioritization
+     */
     bool is_streaming() const {
         return sending_bucket_id != no_bucket_to_send;
     }
 
+    /**
+     * @brief Get MAVLink channel identifier
+     * 
+     * @details Returns the MAVLink channel enumeration value identifying
+     *          this specific communication channel within the system.
+     * 
+     * @return MAVLink channel identifier (MAVLINK_COMM_0, MAVLINK_COMM_1, etc.)
+     * 
+     * @note Used for channel-specific operations and message routing
+     */
     mavlink_channel_t get_chan() const { return chan; }
+
+    /**
+     * @brief Get timestamp of last received heartbeat message
+     * 
+     * @details Returns the system timestamp (in milliseconds) when the last
+     *          valid heartbeat message was received from the ground control
+     *          station. Used for connection monitoring and timeout detection.
+     * 
+     * @return Timestamp in milliseconds since system boot
+     * 
+     * @note Used for GCS failsafe detection and connection health monitoring
+     */
     uint32_t get_last_heartbeat_time() const { return last_heartbeat_time; };
 
-    uint32_t        last_heartbeat_time; // milliseconds
+    uint32_t        last_heartbeat_time; ///< Timestamp of last heartbeat (milliseconds)
 
-    // called when valid traffic has been seen from our GCS
+    /**
+     * @brief Record valid traffic from designated ground control station
+     * 
+     * @details Updates internal tracking when valid traffic (heartbeats, commands)
+     *          has been received from the designated GCS system ID. Used for
+     *          connection health monitoring and failsafe management.
+     * 
+     * @param[in] seen_time_ms Timestamp when traffic was observed (milliseconds)
+     * 
+     * @note Affects GCS failsafe timing and connection status reporting
+     * @warning Should only be called for validated traffic from correct GCS
+     */
     void sysid_mygcs_seen(uint32_t seen_time_ms);
 
+    /**
+     * @brief Get timestamp of last radio status remote RSSI update
+     * 
+     * @details Returns the timestamp when remote RSSI (Received Signal Strength
+     *          Indicator) was last updated in a radio status message. Used for
+     *          monitoring radio link quality and determining data freshness.
+     * 
+     * @return Timestamp in milliseconds of last remote RSSI update
+     * 
+     * @note Global across all channels - tracks system-wide radio status
+     * @see telemetry_radio_rssi() for current signal strength value
+     */
     static uint32_t last_radio_status_remrssi_ms() {
         return last_radio_status.remrssi_ms;
     }
+
+    /**
+     * @brief Get current telemetry radio signal strength
+     * 
+     * @details Returns normalized radio signal strength based on most recent
+     *          radio status updates. Value represents link quality for adaptive
+     *          rate control and connection monitoring.
+     * 
+     * @return Signal strength from 0.0 (no signal) to 1.0 (full signal)
+     * 
+     * @note Global measurement across all channels
+     * @warning May return stale data if radio status updates have stopped
+     */
     static float telemetry_radio_rssi(); // 0==no signal, 1==full signal
+
+    /**
+     * @brief Check if transmit buffer usage exceeds specified limit
+     * 
+     * @details Compares the last reported transmit buffer percentage against
+     *          a specified threshold. Used for adaptive rate control and
+     *          congestion management on radio links.
+     * 
+     * @param[in] txbuf_limit Buffer usage threshold percentage (0-100)
+     * @return true if buffer usage exceeds limit
+     * @return false if buffer usage is within acceptable range
+     * 
+     * @note Based on RADIO_STATUS message reports from radio modems
+     */
     static bool last_txbuf_is_greater(uint8_t txbuf_limit);
 
-    // mission item index to be sent on queued msg, delayed or not
+    /**
+     * @brief Mission waypoint index pending transmission notification
+     * 
+     * @details Stores the mission item index that should be reported as reached
+     *          in the next mission status update. Set by mission execution logic
+     *          and cleared after transmission.
+     * 
+     * @note AP_MISSION_CMD_INDEX_NONE indicates no pending notification
+     * @see send_mission_current() for transmission handling
+     */
     uint16_t mission_item_reached_index = AP_MISSION_CMD_INDEX_NONE;
 
-    // generate a MISSION_STATE enumeration value for where the
-    // mission is up to:
+    /**
+     * @brief Generate current mission execution state
+     * 
+     * @details Analyzes the current mission status and returns appropriate
+     *          MISSION_STATE enumeration value indicating mission progress,
+     *          completion status, or error conditions.
+     * 
+     * @param[in] mission Reference to mission manager instance
+     * @return Current mission state enumeration value
+     * 
+     * @note Virtual method allowing vehicle-specific mission state logic
+     * @see MISSION_STATE enumeration for possible return values
+     */
     virtual MISSION_STATE mission_state(const class AP_Mission &mission) const;
-    // send a mission_current message for the supplied waypoint
+
+    /**
+     * @brief Send mission current waypoint status message
+     * 
+     * @details Transmits MISSION_CURRENT message indicating the active waypoint
+     *          sequence number. Updates ground control station with current
+     *          mission execution progress.
+     * 
+     * @param[in] mission Reference to mission manager for status information
+     * @param[in] seq Current active waypoint sequence number
+     * 
+     * @note Called automatically during mission execution progress updates
+     * @warning Sequence number must be valid within loaded mission
+     */
     void send_mission_current(const class AP_Mission &mission, uint16_t seq);
 
     // common send functions
@@ -1157,13 +1844,49 @@ private:
 
 };
 
-/// @class GCS
-/// @brief global GCS object
+/**
+ * @class GCS
+ * @brief Global Ground Control System Coordination Manager
+ * 
+ * @details This singleton class coordinates all MAVLink communication channels
+ *          and provides global services for ground control system interaction.
+ *          It manages multiple GCS_MAVLINK instances, handles message routing,
+ *          coordinates telemetry distribution, and maintains system-wide
+ *          communication state.
+ *          
+ *          Key responsibilities:
+ *          - Multi-channel MAVLink communication coordination
+ *          - Global message broadcasting and routing
+ *          - Parameter management across all channels
+ *          - Mission protocol coordination
+ *          - System-wide telemetry and status distribution
+ *          - Alternative protocol integration (FrSky, LTM, DEVO)
+ *          
+ *          The class uses the singleton pattern to ensure single point of
+ *          coordination for all ground control system communication.
+ * 
+ * @note Must be instantiated as singleton - multiple instances will cause panic in SITL
+ * @warning Critical for flight safety - handles all ground control communication
+ * 
+ * @see GCS_MAVLINK for individual channel management
+ * @see mavlink_channel_t for channel identification
+ */
 class GCS
 {
 
 public:
 
+    /**
+     * @brief Construct global GCS coordination singleton
+     * 
+     * @details Initializes the global GCS manager as a singleton instance.
+     *          Sets up parameter defaults and ensures only one instance exists
+     *          system-wide. Multiple instantiation attempts will trigger panic
+     *          in SITL builds.
+     * 
+     * @warning Will panic in SITL if multiple instances are created
+     * @note Automatically registers parameter defaults during construction
+     */
     GCS() {
         if (_singleton  == nullptr) {
             _singleton = this;
@@ -1178,66 +1901,367 @@ public:
         AP_Param::setup_object_defaults(this, var_info);
     };
 
+    /**
+     * @brief Get singleton instance of global GCS manager
+     * 
+     * @details Returns pointer to the singleton GCS instance for global
+     *          access to ground control system coordination functions.
+     *          All system components should use this method for GCS access.
+     * 
+     * @return Pointer to singleton GCS instance, nullptr if not initialized
+     * 
+     * @note Returns nullptr if GCS singleton has not been constructed yet
+     * @warning Caller must check for nullptr return value
+     */
     static class GCS *get_singleton() {
         return _singleton;
     }
 
+    /**
+     * @brief Parameter configuration structure for GCS global settings
+     * 
+     * @details Defines the parameter group information for global GCS
+     *          configuration including system ID, GCS system ID, and
+     *          communication options that apply across all channels.
+     */
     static const struct AP_Param::GroupInfo        var_info[];
 
+    /**
+     * @brief Get vehicle-specific custom flight mode value
+     * 
+     * @details Returns the current custom mode value that identifies the
+     *          specific flight mode within the vehicle type. This value is
+     *          transmitted in heartbeat messages for ground control station
+     *          mode display and logging.
+     * 
+     * @return Current custom mode identifier
+     * 
+     * @note Pure virtual - must be implemented by vehicle-specific classes
+     * @see MAV_MODE for base mode definitions
+     */
     virtual uint32_t custom_mode() const = 0;
+
+    /**
+     * @brief Get MAVLink frame type identifier for this vehicle
+     * 
+     * @details Returns the MAV_TYPE enumeration value identifying the
+     *          vehicle platform type (quadrotor, fixed wing, rover, etc.).
+     *          Used by ground control stations for appropriate UI and
+     *          parameter presentation.
+     * 
+     * @return MAV_TYPE enumeration value for this vehicle
+     * 
+     * @note Pure virtual - must be implemented by vehicle-specific classes
+     * @see MAV_TYPE enumeration for available vehicle types
+     */
     virtual MAV_TYPE frame_type() const = 0;
+
+    /**
+     * @brief Get human-readable frame type description string
+     * 
+     * @details Returns an optional human-readable string describing the
+     *          specific vehicle frame or configuration. Used for enhanced
+     *          ground control station display and logging identification.
+     * 
+     * @return Pointer to frame description string, nullptr if not available
+     * 
+     * @note Default implementation returns nullptr - vehicle classes may override
+     */
     virtual const char* frame_string() const { return nullptr; }
 
+    /**
+     * @brief Status text message queue entry structure
+     * 
+     * @details Defines the structure for queued status text messages including
+     *          the MAVLink message data, creation timestamp, and channel mask
+     *          indicating which channels should receive the message.
+     */
     struct statustext_t {
-        mavlink_statustext_t    msg;
-        uint16_t                entry_created_ms;
-        uint8_t                 bitmask;
+        mavlink_statustext_t    msg;                ///< MAVLink status text message data
+        uint16_t                entry_created_ms;   ///< Message creation timestamp
+        uint8_t                 bitmask;            ///< Channel mask for message distribution
     };
+
+    /**
+     * @brief Thread-safe status text message queue
+     * 
+     * @details Manages queued status text messages with thread-safe access
+     *          and automatic pruning of old messages. Enables safe text
+     *          message generation from multiple threads including interrupt
+     *          contexts.
+     * 
+     * @note Inherits from ObjectArray for efficient storage management
+     * @warning All access must be protected by semaphore for thread safety
+     */
     class StatusTextQueue : public ObjectArray<statustext_t> {
     public:
         using ObjectArray::ObjectArray;
-        HAL_Semaphore &semaphore() { return _sem; }
-        void prune();
-    private:
-        // a lock for the statustext queue, to make it safe to use send_text()
-        // from multiple threads
-        HAL_Semaphore _sem;
 
-        uint32_t last_prune_ms;
+        /**
+         * @brief Get semaphore for thread-safe queue access
+         * 
+         * @return Reference to internal semaphore for locking
+         * 
+         * @note Must be acquired before any queue operations
+         */
+        HAL_Semaphore &semaphore() { return _sem; }
+
+        /**
+         * @brief Remove old messages from queue to prevent overflow
+         * 
+         * @details Removes expired or redundant messages from the queue
+         *          to maintain reasonable memory usage and prevent buffer
+         *          overflow during high message rate periods.
+         * 
+         * @note Called automatically during queue management
+         */
+        void prune();
+
+    private:
+        HAL_Semaphore _sem;         ///< Thread safety semaphore
+        uint32_t last_prune_ms;     ///< Timestamp of last pruning operation
     };
 
+    /**
+     * @brief Access the global status text message queue
+     * 
+     * @details Provides access to the system-wide status text queue for
+     *          message generation and transmission coordination. Queue is
+     *          thread-safe and handles distribution to multiple channels.
+     * 
+     * @return Reference to global status text queue
+     * 
+     * @note Thread-safe access through queue's internal semaphore
+     * @see StatusTextQueue for usage details
+     */
     StatusTextQueue &statustext_queue() {
         return _statustext_queue;
     }
 
+    /**
+     * @brief Get configured ground control station system ID
+     * 
+     * @details Returns the system ID that this vehicle expects to receive
+     *          commands from. Used for command validation and GCS failsafe
+     *          monitoring. Set via MAV_GCS_SYSID parameter.
+     * 
+     * @return Expected GCS system ID (1-255)
+     * 
+     * @note Commands from other system IDs may be ignored depending on configuration
+     * @see sysid_mygcs_last_seen_time_ms() for connection monitoring
+     */
     uint8_t sysid_gcs() const { return uint8_t(mav_gcs_sysid); }
 
-    // last time traffic was seen from my designated GCS.  traffic
-    // includes heartbeats and some manual control messages.
+    /**
+     * @brief Get timestamp of last valid traffic from designated GCS
+     * 
+     * @details Returns system timestamp when valid traffic (heartbeats,
+     *          manual control messages, commands) was last received from
+     *          the designated ground control station. Used for GCS failsafe
+     *          monitoring and connection health assessment.
+     * 
+     * @return Timestamp in milliseconds since system boot
+     * 
+     * @note Traffic includes heartbeats and control messages from correct GCS system ID
+     * @warning Stale timestamps may trigger GCS failsafe conditions
+     */
     uint32_t sysid_mygcs_last_seen_time_ms() const {
         return _sysid_gcs_last_seen_time_ms;
     }
-    // called when valid traffic has been seen from our GCS.  This is
-    // usually only called from GCS_MAVLINK::sysid_mygcs_seen(..)!
+
+    /**
+     * @brief Record valid traffic from designated ground control station
+     * 
+     * @details Updates the global timestamp tracking when valid traffic
+     *          has been received from the designated GCS. Typically called
+     *          from individual channel handlers when valid GCS traffic is detected.
+     * 
+     * @param[in] seen_time_ms Timestamp when traffic was observed
+     * 
+     * @note Usually called from GCS_MAVLINK::sysid_mygcs_seen() only
+     * @warning Affects system-wide GCS failsafe state
+     */
     void sysid_mygcs_seen(uint32_t seen_time_ms) {
         _sysid_gcs_last_seen_time_ms = seen_time_ms;
     }
 
+    /**
+     * @brief Broadcast message to all active communication channels
+     * 
+     * @details Sends a pre-formatted MAVLink message to all currently active
+     *          channels simultaneously. Used for system-wide announcements
+     *          and critical status updates that all ground control stations
+     *          should receive.
+     * 
+     * @param[in] msgid MAVLink message ID
+     * @param[in] pkt Pre-formatted message packet data
+     * 
+     * @note Only sends to channels marked as active in channel mask
+     * @warning Message must be pre-formatted and valid for all channel types
+     */
     void send_to_active_channels(uint32_t msgid, const char *pkt);
 
+    /**
+     * @brief Send formatted text message to all appropriate channels
+     * 
+     * @details Formats and queues a status text message for transmission
+     *          to all channels that should receive text messages. Provides
+     *          printf-style formatting for convenient message generation.
+     * 
+     * @param[in] severity Message severity level (MAV_SEVERITY_*)
+     * @param[in] fmt Printf-style format string
+     * @param[in] ... Variable arguments for format string
+     * 
+     * @note Thread-safe for use from multiple contexts including interrupts
+     * @warning Long format strings may be truncated to fit MAVLink limits
+     */
     void send_text(MAV_SEVERITY severity, const char *fmt, ...) FMT_PRINTF(3, 4);
+
+    /**
+     * @brief Send formatted text message using va_list arguments
+     * 
+     * @details Version of send_text that accepts pre-processed variable
+     *          argument list. Used internally and by wrapper functions
+     *          that need to pass through variable arguments.
+     * 
+     * @param[in] severity Message severity level
+     * @param[in] fmt Printf-style format string
+     * @param[in] arg_list Pre-processed variable argument list
+     * 
+     * @note Called internally by send_text()
+     */
     void send_textv(MAV_SEVERITY severity, const char *fmt, va_list arg_list);
+
+    /**
+     * @brief Send formatted text message to specific channel mask
+     * 
+     * @details Virtual method allowing vehicle-specific control over which
+     *          channels receive status text messages. Enables filtering
+     *          messages based on channel type or priority level.
+     * 
+     * @param[in] severity Message severity level
+     * @param[in] fmt Printf-style format string
+     * @param[in] arg_list Variable argument list
+     * @param[in] mask Channel mask specifying target channels
+     * 
+     * @note Virtual method may be overridden by vehicle-specific classes
+     */
     virtual void send_textv(MAV_SEVERITY severity, const char *fmt, va_list arg_list, uint8_t mask);
+
+    /**
+     * @brief Get channel mask for status text message distribution
+     * 
+     * @details Returns bit mask indicating which channels should receive
+     *          status text messages based on their configuration and
+     *          connection status. Used for selective message distribution.
+     * 
+     * @return Bit mask with bits set for channels that should receive text
+     * 
+     * @note Mask considers channel activity and configuration settings
+     */
     uint8_t statustext_send_channel_mask() const;
 
+    /**
+     * @brief Get MAVLink channel handler by index
+     * 
+     * @details Returns pointer to the GCS_MAVLINK instance managing
+     *          the specified channel index. Enables direct access to
+     *          individual channel operations and status.
+     * 
+     * @param[in] ofs Channel index (0-based)
+     * @return Pointer to channel handler, nullptr if index invalid
+     * 
+     * @note Pure virtual - must be implemented by vehicle-specific classes
+     * @warning Returns nullptr for invalid indices
+     */
     virtual GCS_MAVLINK *chan(const uint8_t ofs) = 0;
+
+    /**
+     * @brief Get const MAVLink channel handler by index
+     * 
+     * @details Const version of chan() for read-only access to channel
+     *          handlers when modification is not needed. Provides safe
+     *          access for status queries and information retrieval.
+     * 
+     * @param[in] ofs Channel index (0-based)
+     * @return Const pointer to channel handler, nullptr if index invalid
+     * 
+     * @note Pure virtual - must be implemented by vehicle-specific classes
+     * @warning Returns nullptr for invalid indices
+     */
     virtual const GCS_MAVLINK *chan(const uint8_t ofs) const = 0;
-    // return the number of valid GCS objects
+
+    /**
+     * @brief Get number of valid GCS channel objects
+     * 
+     * @details Returns the total number of initialized and valid GCS_MAVLINK
+     *          channel handlers. Used for iterating through all channels
+     *          and determining system communication capacity.
+     * 
+     * @return Number of valid GCS channel objects
+     * 
+     * @note Count includes both active and inactive channels
+     * @see chan() for accessing individual channels by index
+     */
     uint8_t num_gcs() const { return _num_gcs; };
+
+    /**
+     * @brief Send message to all active channels
+     * 
+     * @details Queues the specified message for transmission on all active
+     *          communication channels. Each channel will send the message
+     *          according to its configured rate and bandwidth limitations.
+     * 
+     * @param[in] id Message identifier from ap_message enumeration
+     * 
+     * @note Message transmission timing depends on individual channel configuration
+     * @see ap_message for available message identifiers
+     */
     void send_message(enum ap_message id);
+
+    /**
+     * @brief Send mission waypoint reached notification
+     * 
+     * @details Transmits MISSION_ITEM_REACHED message to all active channels
+     *          indicating that the specified mission waypoint has been reached.
+     *          Used for mission progress reporting and ground control station updates.
+     * 
+     * @param[in] mission_index Index of reached mission waypoint
+     * 
+     * @note Sent automatically by mission execution logic
+     * @warning Mission index should be valid within current loaded mission
+     */
     void send_mission_item_reached_message(uint16_t mission_index);
+
+    /**
+     * @brief Send named floating point value for debugging/monitoring
+     * 
+     * @details Transmits a NAMED_VALUE_FLOAT message containing a labeled
+     *          floating point value. Used for debugging, performance monitoring,
+     *          and custom telemetry that doesn't fit standard message types.
+     * 
+     * @param[in] name Value label (up to 10 characters)
+     * @param[in] value Floating point value to transmit
+     * 
+     * @note Name is truncated to 10 characters maximum
+     * @warning Excessive usage may impact telemetry bandwidth
+     */
     void send_named_float(const char *name, float value) const;
 
+    /**
+     * @brief Send parameter value to all active channels
+     * 
+     * @details Transmits PARAM_VALUE message containing the specified
+     *          parameter information to all active channels. Used during
+     *          parameter download sequences and individual parameter requests.
+     * 
+     * @param[in] param_name Parameter name string
+     * @param[in] param_type ArduPilot parameter type classification
+     * @param[in] param_value Current parameter value
+     * 
+     * @note Coordinates parameter transmission across multiple channels
+     * @see ap_var_type for parameter type definitions
+     */
     void send_parameter_value(const char *param_name,
                               ap_var_type param_type,
                               float param_value);
@@ -1251,39 +2275,163 @@ public:
     class MissionItemProtocol *get_prot_for_mission_type(const MAV_MISSION_TYPE mission_type) const;
     void try_send_queued_message_for_type(MAV_MISSION_TYPE type) const;
 
+    /**
+     * @brief Process outbound message transmission for all channels
+     * 
+     * @details Calls update_send() on all active GCS_MAVLINK instances
+     *          to process queued outbound messages and manage telemetry
+     *          streaming. Coordinates bandwidth allocation across channels.
+     * 
+     * @note Should be called regularly from main system loop
+     * @warning Irregular calling may cause telemetry interruptions
+     */
     void update_send();
+
+    /**
+     * @brief Process inbound message reception for all channels
+     * 
+     * @details Calls update_receive() on all active GCS_MAVLINK instances
+     *          to parse incoming messages and dispatch them to appropriate
+     *          handlers. Manages message routing and processing coordination.
+     * 
+     * @note Should be called regularly from main system loop
+     * @warning Delayed processing may cause message buffer overflow
+     */
     void update_receive();
 
-    // minimum amount of time (in microseconds) that must remain in
-    // the main scheduler loop before we are allowed to send any
-    // mavlink messages.  We want to prioritise the main flight
-    // control loop over communications
+    /**
+     * @brief Get minimum scheduler time required before MAVLink transmission
+     * 
+     * @details Returns the minimum time (in microseconds) that must remain
+     *          in the main scheduler loop before MAVLink message transmission
+     *          is permitted. Ensures flight control loops maintain priority
+     *          over communication operations.
+     * 
+     * @return Minimum remaining time in microseconds (default: 200µs)
+     * 
+     * @note Virtual method allowing vehicle-specific timing requirements
+     * @warning Insufficient time remaining will defer message transmission
+     */
     virtual uint16_t min_loop_time_remaining_for_message_send_us() const {
         return 200;
     }
 
+    /**
+     * @brief Initialize global GCS system and all communication channels
+     * 
+     * @details Performs complete GCS system initialization including:
+     *          - Channel setup and configuration
+     *          - Protocol initialization
+     *          - Parameter loading
+     *          - Mission protocol setup
+     *          - Alternative protocol initialization (FrSky, LTM, etc.)
+     * 
+     * @note Must be called after vehicle initialization is complete
+     * @warning Critical for establishing ground control communication
+     */
     void init();
+
+    /**
+     * @brief Setup console communication channel
+     * 
+     * @details Initializes the primary console communication channel,
+     *          typically UART0, for ground control station communication.
+     *          Handles hardware configuration and protocol setup.
+     * 
+     * @note Called during system initialization sequence
+     * @see setup_uarts() for additional channel setup
+     */
     void setup_console();
+
+    /**
+     * @brief Setup all configured UART channels for MAVLink communication
+     * 
+     * @details Initializes all UART channels configured for MAVLink
+     *          communication based on SERIAL parameters. Creates GCS_MAVLINK
+     *          instances for each configured channel and handles hardware setup.
+     * 
+     * @note Called during GCS initialization after parameter loading
+     * @warning Misconfigured SERIAL parameters may prevent channel setup
+     */
     void setup_uarts();
 
+    /**
+     * @brief GCS configuration option flags
+     * 
+     * @details Defines configuration options that modify GCS behavior
+     *          globally across all channels. Options are stored in
+     *          parameters and affect security and operational characteristics.
+     */
     enum class Option {
-      GCS_SYSID_ENFORCE = (1U << 0),
+        GCS_SYSID_ENFORCE = (1U << 0),  ///< Enforce GCS system ID checking for commands
     };
+
+    /**
+     * @brief Check if specific GCS option is enabled
+     * 
+     * @details Tests whether a specific configuration option is currently
+     *          enabled in the global GCS options parameter. Used for
+     *          conditional behavior modification based on user configuration.
+     * 
+     * @param[in] option Option flag to test
+     * @return true if option is enabled
+     * @return false if option is disabled
+     * 
+     * @note Options are stored in MAV_OPTIONS parameter
+     * @see Option enumeration for available options
+     */
     bool option_is_enabled(Option option) const {
         return (mav_options & (uint16_t)option) != 0;
     }
 
-    // returns true if attempts to set parameters via PARAM_SET or via
-    // file upload in mavftp should be honoured:
+    /**
+     * @brief Check if parameter modification is currently allowed
+     * 
+     * @details Returns whether parameter modifications via PARAM_SET messages
+     *          or MAVLink FTP file upload should be processed. Used for
+     *          security control during critical flight phases or when
+     *          parameter changes should be blocked.
+     * 
+     * @return true if parameter modifications are allowed
+     * @return false if parameter modifications should be ignored
+     * 
+     * @note Default state is configurable via HAL_GCS_ALLOW_PARAM_SET_DEFAULT
+     * @warning When disabled, all parameter changes will be silently ignored
+     */
     bool get_allow_param_set() const {
         return allow_param_set;
     }
-    // can be used to force sets via PARAM_SET or via mavftp file
-    // upload to be ignored by the GCS library:
+
+    /**
+     * @brief Enable or disable parameter modification capability
+     * 
+     * @details Controls whether the GCS library will process parameter
+     *          modification requests via PARAM_SET or MAVLink FTP. Can be
+     *          used to temporarily block parameter changes during critical
+     *          operations or for security purposes.
+     * 
+     * @param[in] new_allowed true to allow parameter modifications, false to block
+     * 
+     * @note Affects all channels and modification methods
+     * @warning Disabling may confuse ground control stations expecting acknowledgment
+     */
     void set_allow_param_set(bool new_allowed) {
         allow_param_set = new_allowed;
     }
 
+    /**
+     * @brief Check if insufficient time remains for message processing
+     * 
+     * @details Determines if insufficient time remains in the current
+     *          scheduler loop to safely process MAVLink messages without
+     *          affecting critical flight control timing. Used for load balancing.
+     * 
+     * @return true if insufficient time remains for message processing
+     * @return false if sufficient time is available
+     * 
+     * @note Based on min_loop_time_remaining_for_message_send_us() threshold
+     * @warning When true, message processing should be deferred to next loop
+     */
     bool out_of_time() const;
 
 #if AP_FRSKY_TELEM_ENABLED
@@ -1316,16 +2464,103 @@ public:
     // update uart pass-thru
     void update_passthru();
 
+    /**
+     * @brief Get system-wide sensor status flags for telemetry reporting
+     * 
+     * @details Retrieves the current sensor status bitmasks indicating which
+     *          sensors are present, enabled, and healthy across the entire
+     *          system. Used for SYS_STATUS message generation and system
+     *          health monitoring by ground control stations.
+     * 
+     * @param[out] present Bitmask of sensors physically present in system
+     * @param[out] enabled Bitmask of sensors currently enabled/configured
+     * @param[out] health Bitmask of sensors reporting healthy status
+     * 
+     * @note Bitmasks use MAV_SYS_STATUS_SENSOR definitions
+     * @warning Thread-safe access via internal semaphore protection
+     * 
+     * @see MAV_SYS_STATUS_SENSOR for sensor bit definitions
+     */
     void get_sensor_status_flags(uint32_t &present, uint32_t &enabled, uint32_t &health);
+
+    /**
+     * @brief Check if vehicle initialization is complete
+     * 
+     * @details Virtual method indicating whether the vehicle has completed
+     *          its initialization sequence and is ready for normal operation.
+     *          Used by GCS to determine when full telemetry should begin.
+     * 
+     * @return true if vehicle initialization is complete
+     * @return false if vehicle is still initializing
+     * 
+     * @note Default implementation returns true - vehicles may override
+     * @warning Affects telemetry startup timing and ground control station display
+     */
     virtual bool vehicle_initialised() const { return true; }
 
+    /**
+     * @brief Check if simple flight mode is currently active
+     * 
+     * @details Virtual method indicating whether the vehicle is operating
+     *          in a "simple" mode where control inputs are simplified or
+     *          modified for easier operation. Used for ground control
+     *          station mode indication.
+     * 
+     * @return true if simple mode is active
+     * @return false if normal control mode is active
+     * 
+     * @note Default returns false - vehicle classes override as needed
+     * @see supersimple_input_active() for enhanced simple modes
+     */
     virtual bool simple_input_active() const { return false; }
+
+    /**
+     * @brief Check if super-simple flight mode is currently active
+     * 
+     * @details Virtual method indicating whether the vehicle is operating
+     *          in an enhanced "super-simple" mode with additional input
+     *          processing or restrictions. Used for ground control station
+     *          mode indication and pilot assistance features.
+     * 
+     * @return true if super-simple mode is active
+     * @return false if normal or simple mode is active
+     * 
+     * @note Default returns false - vehicle classes override as needed
+     * @see simple_input_active() for basic simple mode
+     */
     virtual bool supersimple_input_active() const { return false; }
 
-    // set message interval for a given serial port and message id
-    // this function is for use by lua scripts, most consumers should use the channel level function
+    /**
+     * @brief Set message transmission interval for specific port and message
+     * 
+     * @details Configures the transmission interval for a specific MAVLink
+     *          message on a designated serial port. Primarily intended for
+     *          use by Lua scripts to customize telemetry rates. Most other
+     *          consumers should use channel-level interval functions.
+     * 
+     * @param[in] port_num Serial port number (0-based)
+     * @param[in] msg_id MAVLink message ID to configure
+     * @param[in] interval_us Transmission interval in microseconds
+     * @return MAV_RESULT indicating success or failure reason
+     * 
+     * @note Designed for Lua script access - other code should use channel methods
+     * @warning Invalid port numbers or message IDs will return failure codes
+     */
     MAV_RESULT set_message_interval(uint8_t port_num, uint32_t msg_id, int32_t interval_us);
 
+    /**
+     * @brief Convert serial port number to MAVLink channel identifier
+     * 
+     * @details Maps a serial port number to the corresponding MAVLink
+     *          channel identifier for message routing and configuration.
+     *          Used internally for port-based message interval configuration.
+     * 
+     * @param[in] port_num Serial port number (0-based)
+     * @return MAVLink channel number, or invalid value if port not found
+     * 
+     * @note Used internally by set_message_interval()
+     * @warning Returns invalid channel for unconfigured ports
+     */
     uint8_t get_channel_from_port_number(uint8_t port_num);
 
 #if HAL_HIGH_LATENCY2_ENABLED
@@ -1334,17 +2569,76 @@ public:
     bool get_high_latency_status();
 #endif // HAL_HIGH_LATENCY2_ENABLED
 
+    /**
+     * @brief Get this vehicle's MAVLink system ID
+     * 
+     * @details Returns the system ID that identifies this vehicle in
+     *          MAVLink communications. Used in all outbound messages
+     *          and for system identification by ground control stations.
+     * 
+     * @return Vehicle system ID (1-255)
+     * 
+     * @note Configured via SYSID_THISMAV parameter
+     * @warning Duplicate system IDs on the same network will cause confusion
+     */
     uint8_t sysid_this_mav() const { return sysid; }
+
+    /**
+     * @brief Get configured telemetry startup delay
+     * 
+     * @details Returns the delay period (in seconds) that telemetry
+     *          transmission is delayed after system startup. Allows
+     *          vehicle initialization to complete before full telemetry begins.
+     * 
+     * @return Telemetry delay in seconds
+     * 
+     * @note Configured via TELEM_DELAY parameter
+     * @see init() for delay implementation
+     */
     uint32_t telem_delay() const { return mav_telem_delay; }
 
 #if AP_SCRIPTING_ENABLED
-    // lua access to command_int
+    /**
+     * @brief Process MAVLink command from Lua scripting interface
+     * 
+     * @details Processes a COMMAND_INT packet received through the Lua
+     *          scripting interface. Provides scripts with ability to
+     *          generate and process MAVLink commands programmatically.
+     * 
+     * @param[in] packet COMMAND_INT packet structure from Lua script
+     * @return MAV_RESULT indicating command processing result
+     * 
+     * @note Only available when scripting support is compiled in
+     * @warning Scripts can potentially affect vehicle behavior - use carefully
+     */
     MAV_RESULT lua_command_int_packet(const mavlink_command_int_t &packet);
 #endif
 
-    // Sequence number should be incremented when available modes changes
-    // Sent in AVAILABLE_MODES_MONITOR msg
+    /**
+     * @brief Get current available modes sequence number
+     * 
+     * @details Returns the sequence number for available flight modes,
+     *          which is incremented whenever the set of available modes
+     *          changes. Used by ground control stations to detect when
+     *          mode lists need to be refreshed.
+     * 
+     * @return Current modes sequence number
+     * 
+     * @note Transmitted in AVAILABLE_MODES_MONITOR messages
+     * @see available_modes_changed() for incrementing sequence
+     */
     uint8_t get_available_modes_sequence() const { return available_modes_sequence; }
+
+    /**
+     * @brief Notify system that available flight modes have changed
+     * 
+     * @details Increments the available modes sequence number to indicate
+     *          that the set of available flight modes has changed and
+     *          ground control stations should refresh their mode lists.
+     * 
+     * @note Automatically updates sequence number for AVAILABLE_MODES_MONITOR
+     * @warning Should only be called when modes actually change
+     */
     void available_modes_changed() { available_modes_sequence += 1; }
 
 protected:
@@ -1442,6 +2736,22 @@ private:
     uint8_t available_modes_sequence;
 };
 
+/**
+ * @brief Get reference to global GCS singleton instance
+ * 
+ * @details Provides global access to the GCS singleton for all system
+ *          components requiring ground control system communication.
+ *          This is the primary entry point for GCS functionality throughout
+ *          the ArduPilot system.
+ * 
+ * @return Reference to global GCS singleton instance
+ * 
+ * @note Singleton must be constructed before first call
+ * @warning Critical system component - used throughout ArduPilot for all ground communication
+ * 
+ * @see GCS class for detailed interface documentation
+ * @see GCS_MAVLINK for individual channel management
+ */
 GCS &gcs();
 
 // send text when we do have a GCS

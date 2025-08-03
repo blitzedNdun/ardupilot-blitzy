@@ -35,6 +35,38 @@ It is continually being expanded to provide support for new emerging vehicle typ
 
 - Antenna Tracker : [code](https://github.com/ArduPilot/ardupilot/tree/master/AntennaTracker), [wiki](https://ardupilot.org/antennatracker/index.html)
 
+## Documentation ##
+
+ArduPilot features comprehensive inline code documentation and module-level guides designed to support developers, contributors, and researchers working with the codebase. Our documentation initiative aims to transform ArduPilot from its previous state of inconsistent inline documentation into a comprehensively documented codebase with complete API references and architectural guides.
+
+### Code Documentation Standards
+
+- **Doxygen-style API Documentation**: Complete API documentation for all public interfaces using standardized Doxygen comment formats
+- **Inline Code Comments**: Detailed explanations of complex algorithms and safety-critical code paths throughout the codebase
+- **Parameter Documentation**: Enhanced @Param tag descriptions with detailed context, safe ranges, and usage examples
+- **Safety-Critical Documentation**: Special attention to failsafe mechanisms, emergency procedures, and critical system thresholds
+
+### Architecture Documentation
+
+- **[System Overview](docs/architecture/system_overview.md)**: High-level system architecture, component relationships, and design patterns
+- **[Hardware Abstraction Layer Design](docs/architecture/hal_design.md)**: AP_HAL architecture enabling cross-platform compatibility
+- **[Safety Architecture](docs/architecture/safety_architecture.md)**: Comprehensive documentation of failsafe systems and safety-critical code paths
+
+### Module-Level Documentation
+
+Each major component includes comprehensive README.md files with:
+- **ArduCopter/README.md**: Complete multicopter architecture, flight modes, and safety systems
+- **ArduPlane/README.md**: Fixed-wing autopilot implementation and VTOL capabilities  
+- **libraries/*/README.md**: Module-specific guides for each of the 35+ core libraries
+- **Integration Examples**: Working code examples and typical usage patterns
+- **Mermaid Diagrams**: System architecture, state machines, and data flow visualizations
+
+### Contributing to Documentation
+
+- **[Documentation Contributor Guide](docs/contributing/documentation_guide.md)**: Standards, templates, and best practices for documentation contributions
+- **Template Examples**: Pre-formatted Doxygen comment templates and README structures
+- **Review Process**: Documentation review workflows integrated with code review procedures
+
 ## User Support & Discussion Forums ##
 
 - Support Forum: <https://discuss.ardupilot.org/>
@@ -46,6 +78,12 @@ It is continually being expanded to provide support for new emerging vehicle typ
 - Github repository: <https://github.com/ArduPilot/ardupilot>
 
 - Main developer wiki: <https://ardupilot.org/dev/>
+
+- **Enhanced API Documentation**: Comprehensive Doxygen-style inline documentation covering all public interfaces, algorithms, and safety-critical code paths
+
+- **Architecture Guides**: Detailed system architecture documentation in [docs/architecture/](docs/architecture/) covering system design, HAL implementation, and safety systems
+
+- **Module Documentation**: README.md files in each vehicle directory and library providing integration guides, usage examples, and implementation details
 
 - Developer discussion: <https://discuss.ardupilot.org>
 
@@ -61,6 +99,8 @@ It is continually being expanded to provide support for new emerging vehicle typ
 ## How To Get Involved ##
 
 - The ArduPilot project is open source and we encourage participation and code contributions: [guidelines for contributors to the ardupilot codebase](https://ardupilot.org/dev/docs/contributing.html)
+
+- **Contribute to Documentation**: Help improve our comprehensive inline code documentation and module guides following our [documentation contributor guide](docs/contributing/documentation_guide.md)
 
 - We have an active group of Beta Testers to help us improve our code: [release procedures](https://ardupilot.org/dev/docs/release-procedures.html)
 

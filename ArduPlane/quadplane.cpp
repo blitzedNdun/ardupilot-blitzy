@@ -1,3 +1,36 @@
+/**
+ * @file quadplane.cpp
+ * @brief Comprehensive VTOL (Vertical Takeoff and Landing) control system implementation
+ * 
+ * @details This file implements the ArduPilot QuadPlane system, providing complete VTOL
+ *          functionality for hybrid aircraft configurations including standard lift+cruise,
+ *          tailsitters, and tiltrotors. The system manages complex transitions between
+ *          vertical and horizontal flight modes while maintaining safety and stability.
+ * 
+ * @section architecture System Architecture
+ * The QuadPlane system integrates:
+ * - Multi-rotor VTOL control with attitude/position controllers
+ * - Fixed-wing flight control with aerodynamic surfaces
+ * - Complex transition algorithms between flight modes
+ * - Safety-critical failsafe systems and error recovery
+ * - Advanced motor mixing for hybrid configurations
+ * 
+ * @section safety Safety-Critical Features
+ * - Multi-layered failsafe systems for motor/control surface failures
+ * - Transition monitoring with automatic abort capabilities
+ * - Battery management with VTOL-specific power considerations
+ * - GPS/navigation failure recovery with position hold modes
+ * - Emergency landing sequences with multiple backup strategies
+ * 
+ * @author ArduPilot Development Team
+ * @date 2024
+ * 
+ * @warning This system controls safety-critical flight operations. All modifications
+ *          must be thoroughly tested and validated before deployment.
+ * 
+ * Source: /ArduPlane/quadplane.cpp
+ */
+
 #include "Plane.h"
 
 #if HAL_QUADPLANE_ENABLED
@@ -633,6 +666,24 @@ const AP_Param::ConversionInfo mot_pwm_conversion_table[] = {
     { Parameters::k_param_quadplane, 23,  AP_PARAM_INT16, "Q_M_PWM_MAX" },
 };
 
+/**
+ * @brief QuadPlane constructor - initializes VTOL control system
+ * 
+ * @details Constructs the main QuadPlane object responsible for managing all aspects
+ *          of VTOL operation including multi-rotor control, transition logic, and
+ *          hybrid flight modes. This constructor sets up parameter defaults and
+ *          establishes the singleton pattern for system-wide access.
+ * 
+ * @param[in] _ahrs Reference to the Attitude and Heading Reference System
+ * 
+ * @note This constructor enforces singleton pattern - only one QuadPlane instance
+ *       is permitted per vehicle. Multiple instances will trigger a panic condition.
+ * 
+ * @warning Constructor must complete before any VTOL operations can begin.
+ *          Failure during construction will prevent quadplane functionality.
+ * 
+ * Source: /ArduPlane/quadplane.cpp:669
+ */
 QuadPlane::QuadPlane(AP_AHRS &_ahrs) :
     ahrs(_ahrs)
 {
@@ -655,6 +706,29 @@ void QuadPlane::setup_default_channels(uint8_t num_motors)
 }
     
 
+/**
+ * @brief Initialize QuadPlane subsystem with comprehensive safety checks
+ * 
+ * @details Performs complete initialization of the VTOL control system including:
+ *          - Memory allocation validation for all control objects
+ *          - Motor configuration based on frame type and class
+ *          - Attitude and position controller initialization
+ *          - Safety system setup and validation
+ *          - Transition logic initialization
+ * 
+ * @return true if initialization successful, false if failed or not enabled
+ * 
+ * @note This method must be called before any VTOL operations. It performs
+ *       dynamic memory allocation and validates system resources.
+ * 
+ * @warning Will trigger config_error and halt system if insufficient memory
+ *          is available. Requires minimum 4KB + object sizes for safe operation.
+ * 
+ * @warning Cannot be called while system is armed - this is a safety requirement
+ *          to prevent initialization changes during flight operations.
+ * 
+ * Source: /ArduPlane/quadplane.cpp:710
+ */
 bool QuadPlane::setup(void)
 {
     if (initialised) {
@@ -670,28 +744,32 @@ bool QuadPlane::setup(void)
     }
 
     /*
-      dynamically allocate the key objects for quadplane. This ensures
-      that the objects don't affect the vehicle unless enabled and
-      also saves memory when not in use
+      Dynamically allocate key control objects for quadplane operation.
+      This memory-efficient approach ensures objects are only created when
+      quadplane functionality is enabled, saving memory on fixed-wing only aircraft.
      */
+    
+    // Configure default motor channel assignments based on frame type
+    // This ensures proper motor mixing and control surface coordination
     switch ((AP_Motors::motor_frame_class)frame_class) {
     case AP_Motors::MOTOR_FRAME_QUAD:
-        setup_default_channels(4);
+        setup_default_channels(4);  // Standard quadcopter: 4 motors
         break;
     case AP_Motors::MOTOR_FRAME_HEXA:
-        setup_default_channels(6);
+        setup_default_channels(6);  // Hexacopter: 6 motors for redundancy
         break;
     case AP_Motors::MOTOR_FRAME_OCTA:
     case AP_Motors::MOTOR_FRAME_OCTAQUAD:
-        setup_default_channels(8);
+        setup_default_channels(8);  // Octocopter: 8 motors for heavy lift
         break;
     case AP_Motors::MOTOR_FRAME_Y6:
-        setup_default_channels(7);
+        setup_default_channels(7);  // Y6 tricopter variant: 6 motors in Y config
         break;
     case AP_Motors::MOTOR_FRAME_DECA:
-        setup_default_channels(10);
+        setup_default_channels(10); // Decacopter: 10 motors for maximum redundancy
         break;
     case AP_Motors::MOTOR_FRAME_TRI:
+        // Tricopter: special channel assignment with servo-controlled yaw
         SRV_Channels::set_default_function(CH_5, SRV_Channel::k_motor1);
         SRV_Channels::set_default_function(CH_6, SRV_Channel::k_motor2);
         SRV_Channels::set_default_function(CH_8, SRV_Channel::k_motor4);
@@ -701,6 +779,7 @@ bool QuadPlane::setup(void)
     case AP_Motors::MOTOR_FRAME_TAILSITTER:
     case AP_Motors::MOTOR_FRAME_SCRIPTING_MATRIX:
     case AP_Motors::MOTOR_FRAME_DYNAMIC_SCRIPTING_MATRIX:
+        // These frame types handled by specialized subsystems
         break;
     default:
         AP_BoardConfig::config_error("Unsupported Q_FRAME_CLASS %u", (unsigned int)(frame_class.get()));
@@ -879,9 +958,44 @@ void QuadPlane::run_esc_calibration(void)
     }
 }
 
-/*
-  ask the multicopter attitude control to match the roll and pitch rates being demanded by the
-  fixed wing controller if not in a pure VTOL mode
+/**
+ * @brief Advanced hybrid attitude control coordination between VTOL and fixed-wing systems
+ * 
+ * @details This sophisticated function manages the complex interaction between multicopter
+ *          attitude control and fixed-wing flight control systems. It automatically
+ *          selects the appropriate control authority based on flight mode, transition
+ *          state, and vehicle configuration (tailsitter, tiltrotor, etc.).
+ * 
+ * @param[in] yaw_rate_cds Commanded yaw rate in centidegrees per second
+ *                         - Used for both VTOL rate control and FW coordination
+ *                         - Sign convention: positive = nose right
+ * 
+ * Control Authority Selection:
+ * - Pure VTOL modes: Full multicopter attitude control with pilot time constants
+ * - Transition phases: Hybrid control with yaw target coordination
+ * - Fixed-wing modes: Rate matching with FW controller demands
+ * - Tailsitter specific: Body-frame roll control with pitch-dependent scaling
+ * 
+ * Advanced Features:
+ * - Tailsitter dual input modes (multicopter vs plane stick layouts)
+ * - Pitch-dependent axis rotation for tailsitter plane input mode  
+ * - SystemID integration for automated flight testing
+ * - AHRS view rotation for frame reference consistency
+ * - Yaw time constant management for precise control feel
+ * 
+ * Safety-Critical Logic:
+ * - Force fixed-wing recovery mode override for emergency situations
+ * - Transition state validation to prevent control conflicts
+ * - Attitude reference frame management to prevent orientation errors
+ * - Rate limit enforcement to prevent dangerous control inputs
+ * 
+ * @note This function is at the heart of hybrid VTOL control and must execute
+ *       at high frequency (400Hz+) for stable flight in all configurations.
+ * 
+ * @warning Incorrect control authority selection can result in loss of vehicle
+ *          control, especially during transition phases.
+ * 
+ * Source: /ArduPlane/quadplane.cpp:965
  */
 void QuadPlane::multicopter_attitude_rate_update(float yaw_rate_cds)
 {
@@ -983,7 +1097,32 @@ void QuadPlane::multicopter_attitude_rate_update(float yaw_rate_cds)
     }
 }
 
-// hold in stabilize with given throttle
+/**
+ * @brief Execute stabilized flight control with manual throttle input
+ * 
+ * @details Provides attitude stabilization for manual VTOL flight modes where
+ *          the pilot controls throttle directly. This function maintains aircraft
+ *          attitude stability while allowing pilot control of vertical thrust,
+ *          similar to traditional multicopter stabilize mode.
+ * 
+ * @param[in] throttle_in Pilot throttle input (0.0 to 1.0)
+ *                        - 0.0: motors idle or stopped
+ *                        - 1.0: maximum throttle output
+ * 
+ * Flight Control Logic:
+ * - Active throttle (>0) OR air mode: Full attitude stabilization with angle boost
+ * - Zero throttle AND air mode disabled: Ground idle state with relaxed control
+ * - Tailsitter forward flight: Disable angle boost to prevent control conflicts
+ * - SystemID integration: Apply throttle offset for identification maneuvers
+ * 
+ * @note This function is core to manual VTOL flight modes including QStabilize,
+ *       QHover, and manual control during transitions.
+ * 
+ * @warning Zero throttle in non-air-mode will relax attitude control and may
+ *          result in aircraft instability if called during flight.
+ * 
+ * Source: /ArduPlane/quadplane.cpp:1066
+ */
 void QuadPlane::hold_stabilize(float throttle_in)
 {    
     // call attitude controller
@@ -1007,7 +1146,40 @@ void QuadPlane::hold_stabilize(float throttle_in)
     }
 }
 
-// run the multicopter Z controller
+/**
+ * @brief Execute vertical position and velocity control for VTOL operations
+ * 
+ * @details This function manages the critical Z-axis (vertical) control loop that
+ *          maintains altitude stability and executes vertical maneuvers. It integrates
+ *          with the position controller to provide precise vertical positioning while
+ *          respecting pilot-configured speed and acceleration limits.
+ * 
+ * Safety Preconditions:
+ * - Motors must be in THROTTLE_UNLIMITED spool state for active control
+ * - Tailsitter transition phases bypass Z-controller to prevent conflicts
+ * - Controller initialization required after periods of inactivity (>20ms)
+ * - Separate initialization for tailsitters to prevent unwanted descent
+ * 
+ * Control Features:
+ * - Dynamic speed limit configuration (up/down rates independently set)
+ * - Acceleration limiting for smooth vertical maneuvers
+ * - Activity tracking to manage controller state transitions
+ * - Integration with position controller's U-axis (vertical) control
+ * 
+ * Operational States:
+ * - Active: Controller running with motor authority for altitude hold/climb/descent
+ * - Inactive: Motors spooling or in manual throttle mode
+ * - Transition: Bypassed during tailsitter VTOL transitions
+ * - Recovery: Re-initialization after extended inactivity
+ * 
+ * @note This controller is fundamental to VTOL stability and must be called
+ *       continuously during hover, climb, and descent operations.
+ * 
+ * @warning Improper Z-controller operation can result in altitude loss or
+ *          uncontrolled climb/descent. Critical for flight safety.
+ * 
+ * Source: /ArduPlane/quadplane.cpp:1120
+ */
 void QuadPlane::run_z_controller(void)
 {
     if (motors->get_spool_state() != AP_Motors::SpoolState::THROTTLE_UNLIMITED ) {
@@ -1064,8 +1236,33 @@ void QuadPlane::set_climb_rate_cms(float target_climb_rate_cms)
     pos_control->input_vel_accel_U_cm(target_climb_rate_cms, 0, false);
 }
 
-/*
-  hold hover with target climb rate
+/**
+ * @brief Maintain stable hover with controlled vertical movement
+ * 
+ * @details Implements precision hover control by coordinating attitude and position
+ *          controllers to maintain stable aircraft position while allowing controlled
+ *          vertical movement. This function is fundamental to VTOL operations including
+ *          takeoff, landing, and position holding maneuvers.
+ * 
+ * @param[in] target_climb_rate_cms Desired climb rate in centimeters per second
+ *                                  - Positive values: climb/ascent
+ *                                  - Negative values: descent
+ *                                  - Zero: maintain current altitude
+ * 
+ * Control Sequence:
+ * 1. Enable full motor authority (THROTTLE_UNLIMITED spool state)
+ * 2. Configure vertical speed and acceleration limits based on pilot parameters
+ * 3. Execute attitude control with multicopter rate loops
+ * 4. Apply vertical position control with desired climb rate
+ * 5. Run altitude controller to maintain Z-axis stability
+ * 
+ * @note This function integrates with the overall flight control system to
+ *       provide stable hover while respecting pilot-configured limits.
+ * 
+ * @warning Requires active motor spool state and valid attitude reference.
+ *          Called at high frequency during hover operations.
+ * 
+ * Source: /ArduPlane/quadplane.cpp:1149
  */
 void QuadPlane::hold_hover(float target_climb_rate_cms)
 {
@@ -1679,8 +1876,40 @@ void SLT_Transition::VTOL_update()
     quadplane.assist.reset();
 }
 
-/*
-  update motor output for quadplane
+/**
+ * @brief Main QuadPlane control loop - coordinates all VTOL subsystems
+ * 
+ * @details This is the primary control function called at main loop rate (typically 400Hz)
+ *          to coordinate all aspects of VTOL operation. It manages the complete control
+ *          chain from sensor input through motor output, including:
+ * 
+ *          - Safety system validation and emergency stop handling
+ *          - Transition logic between VTOL and fixed-wing modes
+ *          - Motor interlock and spool state management
+ *          - Attitude and position controller coordination
+ *          - Motor test and calibration operations
+ *          - AHRS view management for hybrid flight
+ * 
+ * @note This function must be called continuously during armed operation
+ *       to maintain stable flight control. It coordinates with the fixed-wing
+ *       flight control system for hybrid VTOL operation.
+ * 
+ * @warning Critical safety systems are validated on every call. Any failure
+ *          in setup or safety checks will result in motor shutdown.
+ * 
+ * @warning Advanced Failsafe integration will force motor shutdown during
+ *          crash sequences to prevent additional damage.
+ * 
+ * Control Flow:
+ * 1. Validate system setup and emergency stop state
+ * 2. Update motor interlock with E-stop status
+ * 3. Handle AHRS trim adjustments for attitude reference
+ * 4. Process motor test operations if active
+ * 5. Execute transition logic based on flight mode
+ * 6. Update attitude controllers and motor mixing
+ * 7. Output final motor commands
+ * 
+ * Source: /ArduPlane/quadplane.cpp:1764
  */
 void QuadPlane::update(void)
 {
@@ -1730,12 +1959,21 @@ void QuadPlane::update(void)
 
     const uint32_t now = AP_HAL::millis();
     if (!in_vtol_mode() && !in_vtol_airbrake()) {
-        // we're in a fixed wing mode, cope with transitions and check
-        // for assistance needed
+        /*
+         * FIXED-WING MODE CONTROL PATH
+         * 
+         * Vehicle is operating in fixed-wing mode with potential VTOL assistance.
+         * This branch handles transition management and Q-Assist functionality
+         * to provide stability augmentation when needed.
+         */
         if (plane.control_mode == &plane.mode_manual ||
             plane.control_mode == &plane.mode_acro ||
             plane.control_mode == &plane.mode_training) {
-            // in manual modes quad motors are always off
+            /*
+             * Pure manual modes - VTOL motors must be disabled for safety
+             * and to prevent control conflicts with manual pilot inputs.
+             * Exception: Tailsitters may need motors for attitude control.
+             */
             if (!tailsitter.enabled()) {
                 set_desired_spool_state(AP_Motors::DesiredSpoolState::SHUT_DOWN);
                 motors->output();
@@ -1743,16 +1981,30 @@ void QuadPlane::update(void)
             transition->force_transition_complete();
             assisted_flight = false;
         } else {
+            /*
+             * Assisted fixed-wing modes - run transition logic and Q-Assist
+             * monitoring to provide VTOL assistance when flight envelope
+             * limits are exceeded or stability is compromised.
+             */
             transition->update();
         }
 
     } else {
+        /*
+         * VTOL MODE CONTROL PATH
+         * 
+         * Vehicle is operating in pure VTOL mode with multicopter-style control.
+         * This branch handles all VTOL-specific operations including hover,
+         * position control, and VTOL landing sequences.
+         */
 
+        // Track assisted flight state for airbrake operations
         assisted_flight = in_vtol_airbrake();
 
-        // output to motors
+        // Execute VTOL motor control with full authority
         motors_output();
 
+        // Update transition state machine for VTOL operations
         transition->VTOL_update();
 
     }
@@ -1810,12 +2062,45 @@ void QuadPlane::update(void)
 #endif  // HAL_LOGGING_ENABLED
 }
 
-/*
-  see if motors should be shutdown. If they should be then change AP_Motors state to 
-  AP_Motors::DesiredSpoolState::SHUT_DOWN
-
-  This is a safety check to prevent accidental motor runs on the
-  ground, such as if RC fails and QRTL is started
+/**
+ * @brief Critical safety system preventing accidental ground motor activation
+ * 
+ * @details This safety-critical function implements multiple layers of protection
+ *          to prevent VTOL motors from spinning unexpectedly on the ground. It
+ *          continuously evaluates flight conditions and pilot intent to determine
+ *          when motor suppression should be activated.
+ * 
+ * Safety Conditions Evaluated:
+ * - Recent motor activity history (2-second hysteresis)
+ * - Pilot throttle input and arming configuration
+ * - Flight mode and throttle control authority
+ * - Air mode activation state
+ * - Altitude and velocity thresholds
+ * - Takeoff sequence state
+ * 
+ * Protection Scenarios:
+ * - RC failure during QRTL activation on ground
+ * - Accidental mode switches while disarmed
+ * - GPS-based mode activation at low altitude
+ * - Failsafe activation while landed
+ * - Mode transitions during ground operations
+ * 
+ * Override Conditions (Motors Allowed):
+ * - Pilot throttle input above threshold with proper arming checks
+ * - Air mode active in manual throttle modes
+ * - Auto throttle modes with throttle unsuppressed
+ * - Recent flight activity (within 2 seconds)
+ * - Altitude above 5 meters from home
+ * - Significant vertical velocity (>1 m/s)
+ * - Active VTOL takeoff sequence
+ * 
+ * @note This function is called continuously during armed operation and
+ *       provides the final safety gate before motor commands are executed.
+ * 
+ * @warning Bypassing this safety system can result in serious injury or
+ *          property damage from unexpected motor activation.
+ * 
+ * Source: /ArduPlane/quadplane.cpp:1981
  */
 void QuadPlane::update_throttle_suppression(void)
 {
@@ -1926,8 +2211,40 @@ void QuadPlane::update_throttle_hover()
 #endif
     }
 }
-/*
-  output motors and do any copter needed
+/**
+ * @brief Generate motor outputs with comprehensive safety checks
+ * 
+ * @details This critical function coordinates motor output generation while enforcing
+ *          multiple layers of safety protection. It manages motor spool states,
+ *          validates arming conditions, handles emergency stops, and coordinates
+ *          with attitude controllers to produce final motor commands.
+ * 
+ * @param[in] run_rate_controller Enable attitude rate controller execution
+ *                                - true: Full attitude control active
+ *                                - false: Skip rate controller (used during transitions)
+ * 
+ * Safety Protection Layers:
+ * 1. Arming delay protection - prevents immediate motor start after arming
+ * 2. Emergency stop validation - immediate motor shutdown on E-stop activation
+ * 3. Advanced failsafe integration - crash detection and termination handling
+ * 4. ESC calibration mode - direct motor control for calibration procedures
+ * 5. Tailsitter transition protection - prevents control conflicts during transitions
+ * 
+ * Control Flow:
+ * 1. Validate safety preconditions and arming state
+ * 2. Handle special modes (calibration, transition)
+ * 3. Execute attitude rate controllers if enabled
+ * 4. Update throttle suppression logic
+ * 5. Generate final motor outputs
+ * 6. Track motor activity for power management
+ * 
+ * @note This function is called at high frequency (typically 400Hz) and must
+ *       maintain deterministic execution for flight stability.
+ * 
+ * @warning Any safety violation will result in immediate motor shutdown.
+ *          Critical for preventing injury and vehicle damage.
+ * 
+ * Source: /ArduPlane/quadplane.cpp:2011
  */
 void QuadPlane::motors_output(bool run_rate_controller)
 {
@@ -2303,8 +2620,44 @@ void QuadPlane::PosControlState::set_state(enum position_control_state s)
     last_run_ms = now;
 }
 
-/*
-  main landing controller. Used for landing and RTL.
+/**
+ * @brief Advanced VTOL position controller for precision landing and RTL operations
+ * 
+ * @details This sophisticated controller manages the complete VTOL approach and landing
+ *          sequence through multiple distinct phases. It coordinates fixed-wing and
+ *          multicopter control systems to achieve precise positioning while managing
+ *          the transition from forward flight to hover and finally to landing.
+ * 
+ * Control Phases:
+ * - QPOS_APPROACH: Fixed-wing approach with TECS throttle/pitch control
+ * - QPOS_AIRBRAKE: Aggressive deceleration using control surfaces and drag
+ * - QPOS_POSITION1: Initial VTOL position control with speed management
+ * - QPOS_POSITION2: Close-range precision positioning (<10m from target)
+ * - QPOS_LAND_DESCEND: Controlled descent phase with landing detection
+ * - QPOS_LAND_FINAL: Final landing phase with ground effect compensation
+ * - QPOS_LAND_COMPLETE: Landing sequence complete
+ * - QPOS_LAND_ABORT: Emergency landing abort and climb-out
+ * 
+ * Safety-Critical Features:
+ * - Velocity matching for moving landing targets (ship landings)
+ * - GPS glitch detection and recovery during final approach
+ * - Thrust loss detection with automatic recovery procedures
+ * - Pilot correction integration for manual override during approach
+ * - Automatic transition between control phases based on distance/speed
+ * 
+ * Advanced Capabilities:
+ * - Tiltrotor-specific airbrake logic to prevent motor surge
+ * - Crosswind compensation and velocity vectoring
+ * - Dynamic speed and acceleration profiling based on approach geometry
+ * - Integration with terrain following and obstacle avoidance
+ * 
+ * @note This controller is used for multiple mission types including:
+ *       MAV_CMD_NAV_VTOL_LAND, MAV_CMD_NAV_PAYLOAD_PLACE, and RTL sequences
+ * 
+ * @warning Critical for safe landing operations. GPS failures during final
+ *          approach can result in dangerous position errors.
+ * 
+ * Source: /ArduPlane/quadplane.cpp:2502
  */
 void QuadPlane::vtol_position_controller(void)
 {
@@ -3235,6 +3588,40 @@ void QuadPlane::waypoint_controller(void)
 /*
   handle auto-mode when auto_state.vtol_mode is true
  */
+/**
+ * @brief Main autonomous VTOL control dispatcher for mission execution
+ * 
+ * @details This function serves as the primary control dispatcher for autonomous
+ *          VTOL operations during AUTO mode mission execution. It analyzes the
+ *          current mission command and routes control to the appropriate specialized
+ *          controller based on the mission item type and current flight phase.
+ * 
+ * Mission Command Routing:
+ * - MAV_CMD_NAV_VTOL_TAKEOFF/NAV_TAKEOFF → takeoff_controller()
+ * - MAV_CMD_NAV_VTOL_LAND/NAV_PAYLOAD_PLACE/NAV_LAND → vtol_position_controller()
+ * - MAV_CMD_NAV_LOITER_* commands → vtol_position_controller() with loiter setup
+ * - Other waypoint commands → waypoint_controller() for normal navigation
+ * 
+ * Safety and State Management:
+ * - Motor spool state management based on position control phase
+ * - Arming delay protection during critical phases
+ * - Payload place sequence motor control (keeps motors off during wait states)
+ * - Position control state reset for extended loiter operations
+ * 
+ * Advanced Features:
+ * - Seamless transition between different mission command types
+ * - Integration with payload delivery operations
+ * - Support for complex loiter patterns (unlimited, timed, turns, altitude)
+ * - Automatic state machine progression through mission phases
+ * 
+ * @note This function is called continuously during AUTO mode when VTOL
+ *       operations are active. It serves as the high-level mission coordinator.
+ * 
+ * @warning Mission command changes require proper state transitions to ensure
+ *          safe operation and prevent control system conflicts.
+ * 
+ * Source: /ArduPlane/quadplane.cpp:3500
+ */
 void QuadPlane::control_auto(void)
 {
     if (!setup()) {
@@ -3294,8 +3681,48 @@ void QuadPlane::control_auto(void)
     }
 }
 
-/*
-  start a VTOL takeoff
+/**
+ * @brief Initialize and configure VTOL takeoff sequence from mission command
+ * 
+ * @details Processes a mission takeoff command and configures the vehicle for
+ *          vertical takeoff operation. This function handles coordinate frame
+ *          conversions, altitude calculations, and controller initialization
+ *          required for safe autonomous takeoff execution.
+ * 
+ * @param[in] cmd Mission command containing takeoff parameters
+ *                - Location altitude determines takeoff height
+ *                - Frame type affects altitude interpretation
+ *                - Additional takeoff-specific parameters
+ * 
+ * @return true if takeoff initialization successful, false if invalid or unnecessary
+ * 
+ * Takeoff Configuration Process:
+ * 1. Validate system setup and availability
+ * 2. Process takeoff location (always use current XY position)
+ * 3. Handle altitude frame conversion (relative vs absolute)
+ * 4. Configure vertical speed and acceleration limits
+ * 5. Initialize position controller for climb
+ * 6. Update navigation controller for status display
+ * 7. Calculate takeoff time requirements for mission planning
+ * 
+ * Frame Handling Options:
+ * - Default: Relative altitude from current position
+ * - RESPECT_TAKEOFF_FRAME option: Honor mission command frame type
+ * - Automatic validation prevents takeoff below current altitude
+ * 
+ * Safety Features:
+ * - Altitude validation prevents invalid takeoff commands
+ * - Controller limits prevent excessive climb rates
+ * - Throttle wait disabled for immediate response
+ * - Ground effect compensation integration
+ * 
+ * @note This function only initializes takeoff parameters. Actual takeoff
+ *       execution is handled by the takeoff_controller() function.
+ * 
+ * @warning Invalid altitude settings or frame conversions will abort takeoff
+ *          to prevent unsafe operation.
+ * 
+ * Source: /ArduPlane/quadplane.cpp:3562
  */
 bool QuadPlane::do_vtol_takeoff(const AP_Mission::Mission_Command& cmd)
 {

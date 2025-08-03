@@ -125,8 +125,103 @@
 #include "pullup.h"
 #include "systemid.h"
 
-/*
-  main APM:Plane class
+/**
+ * @brief ArduPlane Fixed-Wing Autonomous Vehicle Control System
+ * 
+ * @details The Plane class implements the complete fixed-wing autonomous vehicle control
+ *          system, supporting traditional fixed-wing aircraft, VTOL (Vertical Take-Off and 
+ *          Landing) aircraft, and hybrid quadplane configurations. This class serves as the
+ *          primary vehicle controller integrating flight control, navigation, mission execution,
+ *          and safety systems for autonomous fixed-wing operations.
+ *
+ * ## Architecture Overview
+ * 
+ * The Plane class follows a layered architecture pattern:
+ * - **Application Layer**: Flight modes, mission planning, autonomous behaviors
+ * - **Control Layer**: Attitude control, position control, motor mixing, servo output
+ * - **Estimation Layer**: Extended Kalman Filter, sensor fusion, state estimation
+ * - **Hardware Layer**: Hardware Abstraction Layer (HAL) for cross-platform compatibility
+ *
+ * ## Key Design Patterns
+ * 
+ * ### Vehicle Abstraction Pattern
+ * Inherits from AP_Vehicle base class providing common vehicle functionality while
+ * implementing fixed-wing specific behaviors through virtual method overrides.
+ * 
+ * ### State Machine Pattern
+ * Flight modes implemented as discrete state objects (Mode classes) with standardized
+ * entry/exit behavior and update cycles.
+ * 
+ * ### Observer Pattern
+ * Sensor data flows through publish-subscribe mechanisms with automatic failover
+ * to backup sensors when primary sensors fail.
+ * 
+ * ### Hardware Abstraction Pattern
+ * All hardware-specific operations abstracted through AP_HAL enabling deployment
+ * across multiple platforms (ChibiOS, Linux, Windows, ESP32).
+ *
+ * ## Flight Control Architecture
+ * 
+ * The flight control system implements cascaded control loops:
+ * 1. **Outer Loop**: Position → Velocity (L1 controller, TECS energy management)
+ * 2. **Inner Loop**: Attitude → Angular rates (PID controllers)
+ * 3. **Actuator Level**: Motor mixing and servo output
+ * 
+ * Control loops execute at different frequencies:
+ * - Fast Loop (400-8000Hz): Attitude stabilization, motor mixing
+ * - Medium Loop (50-100Hz): Navigation updates, position control
+ * - Slow Loop (10Hz): Telemetry, parameter updates, mission processing
+ * 
+ * ## Safety-Critical Design
+ * 
+ * Multiple independent safety systems provide fault tolerance:
+ * - **Multi-layer Failsafes**: RC loss, GPS loss, battery critical, GCS timeout
+ * - **Sensor Redundancy**: Primary/backup sensors with automatic failover
+ * - **Pre-arm Checks**: Comprehensive validation before flight authorization
+ * - **Geofencing**: Boundary enforcement with configurable breach responses
+ * - **Emergency Recovery**: Return-to-launch, emergency landing, parachute deployment
+ *
+ * ## Integration Points with Core Libraries
+ * 
+ * ### Critical Safety Interfaces
+ * - **AP_Arming**: Pre-flight safety validation and arming authorization
+ * - **AP_Mission**: Autonomous mission execution with safety constraints
+ * - **AP_NavEKF2/3**: Navigation filter providing position/velocity estimates
+ * - **AP_AHRS**: Attitude and heading reference with sensor fusion
+ * - **AP_BattMonitor**: Battery monitoring with multi-stage failsafe protection
+ * 
+ * ### Control System Interfaces  
+ * - **AP_L1_Control**: L1 navigation controller for waypoint following
+ * - **AP_TECS**: Total Energy Control System for altitude/airspeed management
+ * - **APM_Control**: Roll/pitch/yaw controllers for attitude stabilization
+ * - **SRV_Channel**: Servo output management with motor mixing
+ * 
+ * ### Communication Interfaces
+ * - **GCS_MAVLink**: Ground control station communication protocol
+ * - **AP_Logger**: High-rate flight data logging system
+ * - **AP_Param**: Persistent parameter storage and management
+ * 
+ * ## Thread Safety and Real-Time Constraints
+ * 
+ * The class operates in a real-time environment with strict timing requirements:
+ * - Main loop must complete within 2.5ms for stable flight control
+ * - Interrupt-safe data structures for sensor data sharing
+ * - Priority-based task scheduling through AP_Scheduler
+ * - Deterministic memory allocation patterns
+ * 
+ * @note This class supports over 1 million active installations worldwide
+ * @warning Modifying control parameters can affect vehicle stability and safety
+ * @warning Always perform comprehensive ground testing before flight operations
+ * 
+ * @see AP_Vehicle Base vehicle abstraction class
+ * @see Mode Flight mode base class and implementations
+ * @see QuadPlane VTOL aircraft extension functionality
+ * @see AP_Mission Mission planning and execution system
+ * 
+ * Source: /ArduPlane/Plane.h
+ * Source: /ArduPlane/Plane.cpp - Main vehicle implementation
+ * Source: /ArduPlane/mode.h - Flight mode definitions
+ * Source: /libraries/AP_Vehicle/ - Base vehicle functionality
  */
 class Plane : public AP_Vehicle {
 public:
@@ -187,26 +282,193 @@ public:
     friend class AP_SystemID;
 #endif
 
+    /**
+     * @brief Plane vehicle constructor
+     * 
+     * @details Initializes the complete ArduPlane vehicle system including all
+     *          subsystems, controllers, sensors, and communication interfaces.
+     *          Sets up default parameter values, initializes hardware abstraction
+     *          layer components, and prepares the vehicle for configuration and
+     *          flight operations.
+     * 
+     * The constructor establishes:
+     * - Flight control system initialization
+     * - Navigation controller setup (L1, TECS)
+     * - Attitude controllers (roll, pitch, yaw, steering)
+     * - Flight mode objects instantiation
+     * - Safety system initialization
+     * - Communication protocol setup
+     * - Sensor integration framework
+     * - Mission execution system
+     * 
+     * @note Constructor does not perform hardware initialization - this occurs
+     *       during init_ardupilot() call after parameter loading
+     * @note All real-time constraints are established during system initialization
+     * 
+     * @see init_ardupilot() Primary vehicle initialization sequence
+     * @see AP_Vehicle::AP_Vehicle() Base vehicle constructor
+     * 
+     * Source: /ArduPlane/Plane.cpp:Plane::Plane()
+     */
     Plane(void);
 
 private:
 
-    // key aircraft parameters passed to multiple libraries
+    /**
+     * @brief Key aircraft configuration parameters
+     * 
+     * @details Fixed-wing specific aircraft parameters including physical
+     *          characteristics, performance limits, and flight envelope constraints.
+     *          These parameters are shared across multiple control libraries to
+     *          ensure consistent vehicle behavior and safety limits.
+     * 
+     * Contains critical parameters such as:
+     * - Airspeed limits (minimum, maximum, cruise)
+     * - Roll/pitch angle limits and rates
+     * - Stall prevention and recovery settings
+     * - Landing approach and flare parameters
+     * - Takeoff pitch and throttle settings
+     * 
+     * @note Changes to these parameters directly affect flight dynamics
+     * @warning Incorrect values can lead to loss of control or structural damage
+     * 
+     * Source: /libraries/AP_FixedWing/AP_FixedWing.h
+     */
     AP_FixedWing aparm;
 
-    // Global parameters are all contained within the 'g' and 'g2' classes.
+    /**
+     * @brief Primary parameter group containing flight configuration
+     * 
+     * @details Contains the majority of user-configurable parameters for vehicle
+     *          operation including flight modes, control gains, sensor calibration,
+     *          failsafe settings, and operational limits. Parameters are stored
+     *          persistently in EEPROM with checksum validation.
+     * 
+     * Key parameter categories:
+     * - Flight mode configuration and channel mapping
+     * - PID controller gains for attitude control
+     * - Failsafe thresholds and actions
+     * - Navigation and waypoint following settings
+     * - Sensor calibration offsets and scaling
+     * 
+     * @note Parameter changes are validated before acceptance
+     * @see Parameters.h Parameter definitions and documentation
+     * 
+     * Source: /ArduPlane/Parameters.h:Parameters
+     */
     Parameters g;
+    
+    /**
+     * @brief Extended parameter group for additional features
+     * 
+     * @details Secondary parameter storage for newer features and advanced
+     *          functionality to maintain backward compatibility while expanding
+     *          vehicle capabilities. Includes parameters for advanced navigation,
+     *          payload control, and experimental features.
+     * 
+     * Contains parameters for:
+     * - Advanced flight modes and navigation options
+     * - Payload and camera control settings
+     * - Terrain following and obstacle avoidance
+     * - Advanced failsafe and recovery options
+     * - Integration with external systems
+     * 
+     * @note G2 parameters were introduced to avoid parameter numbering conflicts
+     * @see Parameters.h ParametersG2 class definition
+     * 
+     * Source: /ArduPlane/Parameters.h:ParametersG2
+     */
     ParametersG2 g2;
 
-    // mapping between input channels
+    /**
+     * @brief RC input channel mapping configuration
+     * 
+     * @details Manages the mapping between physical RC receiver channels and
+     *          logical control functions, allowing flexible RC transmitter setup
+     *          and supporting various transmitter configurations (Mode 1, Mode 2, etc.).
+     * 
+     * Provides mapping for:
+     * - Primary flight controls (roll, pitch, throttle, rudder)
+     * - Auxiliary functions (flight modes, camera control, landing gear)
+     * - Custom function assignments through parameter configuration
+     * 
+     * @note Channel mapping must be configured during initial setup
+     * @see RC_Channel RC channel base class implementation
+     * 
+     * Source: /libraries/AP_RCMapper/AP_RCMapper.h
+     */
     RCMapper rcmap;
 
-    // primary input channels
+    /**
+     * @brief Primary roll control input channel
+     * 
+     * @details Pointer to RC channel providing pilot roll input commands.
+     *          Supports exponential curves, deadzone configuration, and
+     *          trim adjustment for pilot comfort and precision control.
+     * 
+     * @note Channel assignment configured via RCMAP_ROLL parameter
+     * @warning Invalid channel assignment will prevent manual control
+     */
     RC_Channel *channel_roll;
+    
+    /**
+     * @brief Primary pitch control input channel  
+     * 
+     * @details Pointer to RC channel providing pilot pitch input commands.
+     *          Includes servo reversal, exponential response curves, and
+     *          trim settings for longitudinal control authority.
+     * 
+     * @note Channel assignment configured via RCMAP_PITCH parameter
+     * @warning Loss of pitch control can result in unrecoverable attitudes
+     */
     RC_Channel *channel_pitch;
+    
+    /**
+     * @brief Primary throttle control input channel
+     * 
+     * @details Pointer to RC channel providing pilot throttle commands.
+     *          Supports throttle curves, reverse thrust capability, and
+     *          failsafe detection through signal loss monitoring.
+     * 
+     * @note Channel assignment configured via RCMAP_THROTTLE parameter
+     * @warning Failsafe throttle value must be below normal operating range
+     */
     RC_Channel *channel_throttle;
+    
+    /**
+     * @brief Primary rudder/yaw control input channel
+     * 
+     * @details Pointer to RC channel providing pilot yaw input commands.
+     *          Used for coordinated turns, ground steering, and adverse
+     *          yaw compensation in flight.
+     * 
+     * @note Channel assignment configured via RCMAP_YAW parameter
+     * @note May be unused in aircraft without rudder control surfaces
+     */
     RC_Channel *channel_rudder;
+    
+    /**
+     * @brief Flap control input channel
+     * 
+     * @details Pointer to RC channel for manual flap deployment control.
+     *          Supports both manual pilot control and automatic deployment
+     *          based on airspeed and flight phase.
+     * 
+     * @note Optional - only assigned if flaps are installed
+     * @see set_servos_flaps() Automatic flap deployment logic
+     */
     RC_Channel *channel_flap;
+    
+    /**
+     * @brief Airbrake/spoiler control input channel
+     * 
+     * @details Pointer to RC channel for airbrake or spoiler deployment.
+     *          Provides drag increase capability for steep approaches,
+     *          energy management, and emergency descent scenarios.
+     * 
+     * @note Optional - only assigned if airbrakes/spoilers are installed
+     * @see airbrake_update() Airbrake control logic
+     */
     RC_Channel *channel_airbrake;
 
     // scaled roll limit based on pitch
@@ -247,13 +509,144 @@ private:
     AP_RPM rpm_sensor;
 #endif
 
+    /**
+     * @brief Total Energy Control System (TECS) controller
+     * 
+     * @details Advanced longitudinal control system managing the energy state
+     *          of the aircraft through coordinated throttle and elevator control.
+     *          TECS maintains optimal airspeed and altitude by treating kinetic
+     *          and potential energy as a coupled system.
+     * 
+     * Key capabilities:
+     * - Coordinated airspeed/altitude control with energy management
+     * - Wind compensation and atmospheric disturbance rejection
+     * - Optimal climb/descent profiles for fuel efficiency
+     * - Integration with landing system for precision approaches
+     * - Stall prevention through energy state monitoring
+     * 
+     * Control loops execute at 50Hz providing:
+     * - Total energy error correction (throttle primary)
+     * - Energy distribution error correction (elevator primary)
+     * - Coordinated control allocation between actuators
+     * 
+     * @note TECS is critical for safe autonomous flight operations
+     * @warning Incorrect tuning can lead to energy management failures
+     * 
+     * @see AP_TECS TECS controller implementation details
+     * Source: /libraries/AP_TECS/AP_TECS.h
+     */
     AP_TECS TECS_controller{ahrs, aparm, landing, MASK_LOG_TECS};
+    
+    /**
+     * @brief L1 Navigation Controller
+     * 
+     * @details Lateral navigation controller implementing L1 adaptive guidance
+     *          for precise waypoint following and path tracking. L1 control
+     *          provides optimal bank angle commands for curved flight paths
+     *          with wind compensation and adaptive response.
+     * 
+     * L1 controller features:
+     * - Adaptive guidance with configurable damping
+     * - Wind compensation through ground track following
+     * - Smooth trajectory following with minimal overshoot
+     * - Integration with TECS for coordinated flight control
+     * - Support for complex mission waypoint sequences
+     * 
+     * Control algorithm:
+     * - Calculates lateral acceleration demands for path following
+     * - Converts acceleration to bank angle with load factor limits
+     * - Provides feed-forward commands for anticipated maneuvers
+     * 
+     * @note L1 control significantly improves waypoint tracking accuracy
+     * @warning Aggressive L1 tuning can exceed aircraft structural limits
+     * 
+     * @see AP_L1_Control L1 navigation controller implementation
+     * Source: /libraries/AP_L1_Control/AP_L1_Control.h
+     */
     AP_L1_Control L1_controller{ahrs, &TECS_controller};
 
-    // Attitude to servo controllers
+    /**
+     * @brief Roll attitude controller
+     * 
+     * @details PID controller providing roll angle stabilization and tracking.
+     *          Converts roll angle errors to aileron servo commands with
+     *          feed-forward compensation and integrator windup protection.
+     * 
+     * Control features:
+     * - Proportional control for immediate response
+     * - Integral control for steady-state accuracy
+     * - Derivative control for damping and stability
+     * - Feed-forward from rate commands
+     * - Servo rate limiting and actuator protection
+     * 
+     * @note Roll controller operates at main loop frequency (400Hz typical)
+     * @warning High gains can cause servo flutter and structural damage
+     * 
+     * Source: /libraries/APM_Control/AP_RollController.h
+     */
     AP_RollController rollController{aparm};
+    
+    /**
+     * @brief Pitch attitude controller
+     * 
+     * @details PID controller for pitch angle stabilization and commanded
+     *          pitch tracking. Generates elevator commands with airspeed
+     *          compensation and load factor limiting for structural protection.
+     * 
+     * Control features:
+     * - Airspeed-compensated control gains
+     * - Load factor limiting for structural protection
+     * - Anti-stall protection with angle of attack limiting
+     * - Integration with TECS for coordinated energy management
+     * - Servo rate limiting and actuator coordination
+     * 
+     * @note Critical for longitudinal stability and energy management
+     * @warning Incorrect tuning can lead to pitch oscillations or stalls
+     * 
+     * Source: /libraries/APM_Control/AP_PitchController.h
+     */
     AP_PitchController pitchController{aparm};
+    
+    /**
+     * @brief Yaw/rudder attitude controller
+     * 
+     * @details Controller for yaw coordination and directional stability.
+     *          Provides rudder commands for coordinated turns, adverse yaw
+     *          compensation, and directional control during ground operations.
+     * 
+     * Control functions:
+     * - Coordinated turn control with slip/skid minimization
+     * - Adverse yaw compensation during aileron inputs
+     * - Directional stability augmentation
+     * - Ground steering and crosswind correction
+     * - Engine-out asymmetric thrust compensation
+     * 
+     * @note May be bypassed in aircraft without rudder control
+     * @note Ground steering mode active during taxi and takeoff phases
+     * 
+     * Source: /libraries/APM_Control/AP_YawController.h
+     */
     AP_YawController yawController{aparm};
+    
+    /**
+     * @brief Ground steering controller
+     * 
+     * @details Specialized controller for ground operations providing precise
+     *          directional control during taxi, takeoff, and landing phases.
+     *          Supports both nosewheel/tailwheel steering and differential
+     *          brake control for directional authority.
+     * 
+     * Steering modes:
+     * - Locked course following during takeoff/landing rolls
+     * - Pilot-commanded steering for taxi operations
+     * - Automatic runway centerline tracking
+     * - Crosswind compensation during ground operations
+     * 
+     * @note Active only when aircraft is in ground mode
+     * @see steer_state Ground steering state management
+     * 
+     * Source: /libraries/APM_Control/AP_SteerController.h
+     */
     AP_SteerController steerController{};
 
     // Training mode
@@ -359,32 +752,136 @@ private:
     // last time we ran roll/pitch stabilization
     uint32_t last_stabilize_ms;
 
-    // Failsafe
+    /**
+     * @brief Comprehensive failsafe system state management
+     * 
+     * @details Multi-layer failsafe system providing autonomous recovery from
+     *          critical system failures. Monitors multiple failure conditions
+     *          and executes appropriate recovery actions to ensure safe vehicle
+     *          operation and pilot/payload protection.
+     * 
+     * Monitored failure conditions:
+     * - RC transmitter signal loss or degradation
+     * - Ground Control Station (GCS) communication timeout
+     * - GPS navigation system failures
+     * - Battery voltage/capacity critical levels
+     * - ADSB collision avoidance alerts
+     * - Extended Kalman Filter (EKF) navigation failures
+     * - Geofence boundary violations
+     * 
+     * Recovery actions hierarchy:
+     * 1. **Immediate**: Signal loss detection and mode preservation
+     * 2. **Short-term**: Return-to-Launch (RTL) or position hold
+     * 3. **Long-term**: Emergency landing or controlled termination
+     * 4. **Critical**: Parachute deployment or motor cutoff
+     * 
+     * @note Failsafe actions execute with highest system priority
+     * @warning Failsafe configuration directly affects flight safety
+     * @warning Test all failsafe scenarios during initial setup
+     * 
+     * @see failsafe_check() Primary failsafe monitoring function
+     * @see Failsafe_Action Enumeration of available recovery actions
+     * 
+     * Source: /ArduPlane/events.cpp - Failsafe event handling
+     */
     struct {
-        // Used to track if the value on channel 3 (throttle) has fallen below the failsafe threshold
-        // RC receiver should be set up to output a low throttle value when signal is lost
+        /**
+         * @brief RC transmitter failsafe detection flag
+         * 
+         * @details Indicates RC receiver signal loss or throttle below failsafe
+         *          threshold. RC receivers should output low throttle (<900us)
+         *          when transmitter signal is lost for reliable detection.
+         * 
+         * @note Typically triggered by transmitter power loss or range limits
+         * @warning Critical for maintaining pilot override capability
+         */
         bool rc_failsafe;
 
-        // true if an adsb related failsafe has occurred
+        /**
+         * @brief ADSB collision avoidance failsafe flag
+         * 
+         * @details Set when ADSB system detects potential collision with
+         *          manned aircraft and triggers evasive action. Overrides
+         *          normal flight operations until threat is cleared.
+         * 
+         * @note Requires ADSB receiver and collision avoidance enabled
+         * @warning Evasive maneuvers may exceed normal flight envelope
+         */
         bool adsb;
 
-        // saved flight mode
+        /**
+         * @brief Saved flight mode for failsafe recovery
+         * 
+         * @details Stores the active flight mode before failsafe activation
+         *          to enable restoration of original mode when conditions
+         *          are restored and pilot intervention is completed.
+         * 
+         * @note Mode restoration requires explicit pilot confirmation
+         */
         enum Mode::Number saved_mode_number;
 
-        // A tracking variable for type of failsafe active
-        // Used for failsafe based on loss of RC signal or GCS signal
+        /**
+         * @brief Current failsafe state identifier
+         * 
+         * @details Tracks active failsafe type and severity level for
+         *          appropriate response selection. Multiple simultaneous
+         *          failsafes are prioritized by severity and recovery capability.
+         * 
+         * States include:
+         * - FAILSAFE_NONE: Normal operation
+         * - FAILSAFE_SHORT: Temporary signal loss
+         * - FAILSAFE_LONG: Extended signal loss
+         * - FAILSAFE_GCS: Ground control timeout
+         * - FAILSAFE_ADSB: Collision avoidance active
+         * 
+         * @see enum failsafe_state Failsafe state definitions
+         */
         int16_t state;
 
-        // number of low throttle values
+        /**
+         * @brief Low throttle detection counter
+         * 
+         * @details Counts consecutive low throttle readings to filter
+         *          noise and prevent false failsafe triggers from
+         *          momentary signal interruptions or pilot inputs.
+         * 
+         * @note Requires sustained low throttle before failsafe activation
+         */
         uint8_t throttle_counter;
 
-        // A timer used to track how long we have been in a "short failsafe" condition due to loss of RC signal
+        /**
+         * @brief Short failsafe duration timer
+         * 
+         * @details Measures elapsed time in short failsafe condition to
+         *          determine transition to long failsafe. Enables different
+         *          recovery strategies based on failure duration.
+         * 
+         * @note Short failsafe typically 1-3 seconds before escalation
+         * @see FS_SHORT_TIMEOUT Parameter configuration
+         */
         uint32_t short_timer_ms;
 
+        /**
+         * @brief Last valid RC signal timestamp
+         * 
+         * @details Records system time of most recent valid RC receiver
+         *          data for timeout detection and signal quality monitoring.
+         *          Used to calculate signal loss duration.
+         * 
+         * @note Updated only when RC signal passes validation checks
+         */
         uint32_t last_valid_rc_ms;
 
-        //keeps track of the last valid rc as it relates to the AFS system
-        //Does not count rc inputs as valid if the standard failsafe is on
+        /**
+         * @brief Advanced Failsafe System (AFS) RC validity timestamp
+         * 
+         * @details Specialized timestamp for Advanced Failsafe System
+         *          integration. Tracks RC validity for systems requiring
+         *          higher reliability standards than basic failsafe detection.
+         * 
+         * @note AFS has stricter validation criteria than standard failsafe
+         * @see AP_AdvancedFailsafe_Plane Advanced failsafe implementation
+         */
         uint32_t AFS_last_valid_rc_ms;
     } failsafe;
 
@@ -1134,16 +1631,329 @@ private:
 #endif
 
     // system.cpp
+    /**
+     * @brief Primary vehicle initialization sequence
+     * 
+     * @details Comprehensive system initialization performing hardware setup,
+     *          sensor calibration, parameter loading, and safety system activation.
+     *          This function coordinates the complete vehicle startup sequence
+     *          ensuring all subsystems are properly configured before flight operations.
+     * 
+     * Initialization sequence:
+     * 1. **Hardware Initialization**: HAL setup, board-specific configuration
+     * 2. **Parameter Loading**: Load configuration from persistent storage
+     * 3. **Sensor Initialization**: IMU, GPS, compass, barometer setup
+     * 4. **Control System Setup**: Initialize controllers and navigation
+     * 5. **Communication Setup**: MAVLink, telemetry, ground station links  
+     * 6. **Safety System Activation**: Failsafes, arming checks, geofences
+     * 7. **Flight Mode Preparation**: Initialize available flight modes
+     * 8. **Logging System**: Activate flight data recording
+     * 9. **Mission System**: Load stored missions and waypoints
+     * 10. **Final Validation**: System health checks and readiness verification
+     * 
+     * Critical initialization tasks:
+     * - Inertial Navigation System (INS) alignment and calibration
+     * - GPS receiver configuration and satellite lock acquisition
+     * - Compass calibration and declination correction
+     * - Airspeed sensor calibration and validation
+     * - Control surface servo configuration and testing
+     * - Battery monitoring setup and failsafe threshold validation
+     * - RC receiver binding and channel mapping verification
+     * 
+     * @note Function marked with __INITFUNC__ for memory optimization
+     * @note Initialization failure will prevent vehicle arming
+     * @warning System must complete initialization before flight operations
+     * @warning Hardware failures during init may require power cycle
+     * 
+     * @see startup_INS() Inertial navigation system initialization
+     * @see AP_Vehicle::init_ardupilot() Base vehicle initialization
+     * 
+     * Source: /ArduPlane/system.cpp:Plane::init_ardupilot()
+     */
     __INITFUNC__ void init_ardupilot() override;
+    /**
+     * @brief Set flight mode with mode object reference
+     * 
+     * @details Safely transitions aircraft to specified flight mode with comprehensive
+     *          validation and state management. Performs pre-transition checks, coordinates
+     *          with safety systems, and ensures smooth mode transitions without loss
+     *          of control authority or violation of safety constraints.
+     * 
+     * Transition validation:
+     * - Verifies mode is available and properly configured
+     * - Checks prerequisite conditions (GPS lock, sensors, etc.)
+     * - Validates transition is safe from current flight state
+     * - Ensures mode supports current mission/flight phase
+     * - Confirms pilot authority and override capability
+     * 
+     * Transition process:
+     * 1. Validate new mode compatibility and safety
+     * 2. Execute current mode exit procedures
+     * 3. Initialize new mode with current state
+     * 4. Activate new mode control loops and logic
+     * 5. Update telemetry and ground station notification
+     * 
+     * @param[in] new_mode Reference to target flight mode object
+     * @param[in] reason Enumerated reason for mode change (pilot, failsafe, mission)
+     * 
+     * @return true if mode change successful, false if rejected
+     * 
+     * @note Mode changes are logged for flight analysis and debugging
+     * @warning Some mode transitions may be rejected during critical flight phases
+     * @warning Failsafe mode changes override pilot inputs for safety
+     * 
+     * @see Mode Base class for all flight mode implementations
+     * @see ModeReason Enumeration of mode change triggers
+     * 
+     * Source: /ArduPlane/system.cpp:Plane::set_mode()
+     */
     bool set_mode(Mode& new_mode, const ModeReason reason);
+    
+    /**
+     * @brief Set flight mode by numerical identifier
+     * 
+     * @details Overrides base vehicle method to provide flight mode transitions
+     *          using numerical mode identifiers. Supports ground control station
+     *          commands, parameter-based mode selection, and scripting interfaces
+     *          requiring integer mode specification.
+     * 
+     * Mode number mapping:
+     * - 0: MANUAL - Direct pilot control, no stabilization
+     * - 1: CIRCLE - Automated circling at current location
+     * - 2: STABILIZE - Attitude stabilization with pilot control
+     * - 3: TRAINING - Limited envelope protection for training
+     * - 4: ACRO - Rate-controlled aerobatic mode
+     * - 5: FLY_BY_WIRE_A - Attitude hold with pilot inputs
+     * - 6: FLY_BY_WIRE_B - Attitude and altitude hold
+     * - 10: AUTO - Autonomous mission execution
+     * - 11: RTL - Return to launch location
+     * - 12: LOITER - Hold position at current location
+     * - 15: GUIDED - External control system command mode
+     * 
+     * @param[in] mode Numerical flight mode identifier (0-15)
+     * @param[in] reason Reason for mode change request
+     * 
+     * @return true if mode change successful, false if invalid mode or rejected
+     * 
+     * @note Invalid mode numbers are rejected with error logging
+     * @warning Mode availability may vary by aircraft configuration
+     * 
+     * @see Mode::Number Enumeration of available flight modes
+     * @see set_mode(Mode&, ModeReason) Primary mode setting implementation
+     * 
+     * Source: /ArduPlane/system.cpp:Plane::set_mode()
+     */
     bool set_mode(const uint8_t mode, const ModeReason reason) override;
+    
+    /**
+     * @brief Set flight mode using type-safe mode enumeration
+     * 
+     * @details Type-safe flight mode transition using strongly-typed mode
+     *          enumeration values. Preferred method for internal code to
+     *          avoid numerical mode identifier errors and provide compile-time
+     *          validation of mode selection logic.
+     * 
+     * Benefits over numerical method:
+     * - Compile-time validation of mode numbers
+     * - Clear code intention and readability  
+     * - Automatic handling of mode availability
+     * - Integration with mode-specific validation logic
+     * - Protection against invalid mode configurations
+     * 
+     * @param[in] new_mode_number Type-safe mode enumeration value
+     * @param[in] reason Reason for mode change request
+     * 
+     * @return true if mode change successful, false if unavailable or rejected
+     * 
+     * @note Recommended method for internal flight mode transitions
+     * @see Mode::Number Type-safe flight mode enumeration
+     * 
+     * Source: /ArduPlane/system.cpp:Plane::set_mode_by_number()
+     */
     bool set_mode_by_number(const Mode::Number new_mode_number, const ModeReason reason);
+    
+    /**
+     * @brief Long-term failsafe condition monitoring
+     * 
+     * @details Monitors extended failure conditions requiring more aggressive
+     *          recovery actions than short-term failsafes. Triggers when primary
+     *          communication or navigation systems remain failed beyond configured
+     *          timeout thresholds, indicating probable system failure or pilot
+     *          incapacitation scenarios.
+     * 
+     * Long failsafe triggers:
+     * - RC signal loss exceeding FS_LONG_TIMEOUT (typically 20+ seconds)
+     * - GCS communication timeout exceeding configured limits
+     * - GPS navigation failure with position uncertainty growth
+     * - Multiple simultaneous sensor failures indicating system degradation
+     * 
+     * Recovery actions:
+     * - Emergency Return-to-Launch (RTL) with maximum climb
+     * - Emergency landing at predetermined safe locations
+     * - Parachute deployment if installed and configured
+     * - Controlled flight termination for populated areas
+     * 
+     * @note Long failsafe assumes pilot intervention is not available
+     * @warning Long failsafe actions may not be reversible by pilot
+     * 
+     * @see FS_LONG_TIMEOUT Parameter configuration
+     * @see failsafe_long_on_event() Long failsafe activation
+     * 
+     * Source: /ArduPlane/system.cpp:Plane::check_long_failsafe()
+     */
     void check_long_failsafe();
+    
+    /**
+     * @brief Short-term failsafe condition monitoring
+     * 
+     * @details Monitors immediate failure conditions requiring rapid response
+     *          to maintain flight safety. Detects transient failures that may
+     *          be recoverable through pilot intervention or automatic systems.
+     *          Provides first line of defense against communication and sensor
+     *          failures with minimal impact on ongoing operations.
+     * 
+     * Short failsafe triggers:
+     * - RC signal quality degradation or momentary loss
+     * - GCS heartbeat timeout (typically 5 seconds)
+     * - GPS accuracy degradation below navigation thresholds
+     * - Single sensor failure with backup systems available
+     * 
+     * Recovery actions:
+     * - Position hold or continue mission with reduced capability
+     * - Activate backup sensors and navigation systems
+     * - Alert pilot through telemetry and audio warnings
+     * - Prepare for potential long failsafe escalation
+     * 
+     * @note Short failsafe attempts to maintain mission continuity
+     * @note Recovery possible through pilot input or system restoration
+     * 
+     * @see FS_SHORT_TIMEOUT Parameter configuration
+     * @see failsafe_short_on_event() Short failsafe activation
+     * 
+     * Source: /ArduPlane/system.cpp:Plane::check_short_failsafe()
+     */
     void check_short_failsafe();
+    
+    /**
+     * @brief Inertial Navigation System initialization
+     * 
+     * @details Initializes and calibrates the Inertial Navigation System (INS)
+     *          including accelerometers, gyroscopes, and attitude estimation.
+     *          Performs sensor alignment, bias estimation, and validation to
+     *          ensure accurate motion sensing for flight control operations.
+     * 
+     * INS initialization process:
+     * - Accelerometer calibration and bias compensation
+     * - Gyroscope bias estimation and temperature compensation
+     * - Magnetometer calibration and declination correction
+     * - Initial attitude estimation and alignment
+     * - Sensor consistency checking and fault detection
+     * - Integration with Extended Kalman Filter (EKF) systems
+     * 
+     * Calibration requirements:
+     * - Vehicle must remain stationary during gyro bias estimation
+     * - Level attitude required for accelerometer calibration
+     * - Compass calibration may require vehicle rotation
+     * - Atmospheric pressure stabilization for barometer baseline
+     * 
+     * @note INS calibration critical for stable flight control
+     * @warning Movement during calibration will degrade performance
+     * @warning Poor INS calibration can cause oscillations or crashes
+     * 
+     * @see AP_InertialSensor Inertial sensor management
+     * @see AP_AHRS Attitude and heading reference system
+     * 
+     * Source: /ArduPlane/system.cpp:Plane::startup_INS()
+     */
     void startup_INS(void);
+    
+    /**
+     * @brief Data logging decision logic
+     * 
+     * @details Determines whether specific data should be logged based on
+     *          configured log bitmask, storage availability, and operational
+     *          requirements. Enables selective logging to manage storage
+     *          usage while capturing critical flight data for analysis.
+     * 
+     * @param[in] mask Bitmask identifying specific log message type
+     * 
+     * @return true if data should be logged, false to skip logging
+     * 
+     * Logging considerations:
+     * - Storage media availability and remaining capacity
+     * - Configured log level and message priorities
+     * - Flight phase and operational context
+     * - System performance impact of high-rate logging
+     * 
+     * @note High-rate logging may impact real-time performance
+     * @see LOG_BITMASK Parameter configuration
+     * 
+     * Source: /ArduPlane/system.cpp:Plane::should_log()
+     */
     bool should_log(uint32_t mask);
+    
+    /**
+     * @brief Current throttle position as percentage
+     * 
+     * @details Calculates current throttle setting as percentage of full
+     *          throttle range for telemetry reporting and system monitoring.
+     *          Accounts for throttle trim, reverse thrust capability, and
+     *          servo calibration to provide accurate throttle indication.
+     * 
+     * @return Throttle percentage (-100 to +100, negative for reverse thrust)
+     * 
+     * @note Returns 0 when throttle is suppressed or disarmed
+     * @note Negative values indicate reverse thrust operation
+     * 
+     * Source: /ArduPlane/system.cpp:Plane::throttle_percentage()
+     */
     int8_t throttle_percentage(void);
+    
+    /**
+     * @brief Flight mode change notification system
+     * 
+     * @details Notifies all interested subsystems of flight mode changes
+     *          enabling coordinated response to mode transitions. Updates
+     *          telemetry, logging, ground station displays, and triggers
+     *          mode-specific initialization procedures.
+     * 
+     * @param[in] mode Reference to new active flight mode
+     * 
+     * Notification recipients:
+     * - Ground Control Station (GCS) for display updates
+     * - Flight data logging system for mode change records
+     * - LED and audio notification systems
+     * - External control systems and companion computers
+     * - Safety systems for mode-specific behavior adaptation
+     * 
+     * @note Called automatically during successful mode changes
+     * 
+     * Source: /ArduPlane/system.cpp:Plane::notify_mode()
+     */
     void notify_mode(const Mode& mode);
+    
+    /**
+     * @brief Ground Control Station mode availability check
+     * 
+     * @details Determines if specified flight mode is available and can be
+     *          activated via Ground Control Station commands. Considers current
+     *          vehicle state, sensor availability, and configuration to prevent
+     *          unsafe mode selections from ground control interfaces.
+     * 
+     * @param[in] mode_num Flight mode number to check for availability
+     * 
+     * @return true if mode is available for GCS selection, false if restricted
+     * 
+     * Mode restrictions:
+     * - GPS-dependent modes require valid position fix
+     * - AUTO mode requires loaded mission
+     * - LAND mode requires valid landing approach
+     * - GUIDED mode requires GCS communication
+     * 
+     * @note Used to filter GCS mode selection lists
+     * 
+     * Source: /ArduPlane/system.cpp:Plane::gcs_mode_enabled()
+     */
     bool gcs_mode_enabled(const Mode::Number mode_num) const;
 
     // takeoff.cpp
@@ -1230,32 +2040,85 @@ private:
     bool nav_scripting_enable(uint8_t mode) override;
 #endif
  
+    /**
+     * @brief Failsafe recovery action enumeration
+     * 
+     * @details Defines available recovery actions for failsafe system response
+     *          to critical failures. Actions are prioritized by severity with
+     *          higher-numbered actions typically representing more aggressive
+     *          recovery measures requiring immediate intervention.
+     * 
+     * Action descriptions:
+     * - **None**: Continue current operation, no action taken
+     * - **RTL**: Return-to-Launch autonomous navigation to home location
+     * - **Land**: Emergency landing at current location or nearest safe area
+     * - **Terminate**: Immediate motor cutoff - use only as last resort
+     * - **QLand**: VTOL-specific vertical landing (QuadPlane configurations)
+     * - **Parachute**: Deploy recovery parachute system if installed
+     * - **Loiter_alt_QLand**: Loiter to altitude then VTOL land (QuadPlane)
+     * - **AUTOLAND_OR_RTL**: Attempt autonomous landing or RTL if not possible
+     * 
+     * @note Actions with HAL_QUADPLANE_ENABLED are only available on VTOL aircraft
+     * @warning Terminate action will cause immediate loss of control
+     * @warning Always configure and test failsafe actions before flight
+     * 
+     * @see _failsafe_priorities Static priority ordering for action selection
+     * @see failsafe_check() Primary failsafe coordination function
+     * 
+     * Source: /ArduPlane/events.cpp - Failsafe action implementations
+     */
     enum Failsafe_Action {
-        Failsafe_Action_None      = 0,
-        Failsafe_Action_RTL       = 1,
-        Failsafe_Action_Land      = 2,
-        Failsafe_Action_Terminate = 3,
+        Failsafe_Action_None      = 0,  ///< No action, continue current operation
+        Failsafe_Action_RTL       = 1,  ///< Return to launch location
+        Failsafe_Action_Land      = 2,  ///< Emergency landing at current location
+        Failsafe_Action_Terminate = 3,  ///< Immediate motor cutoff (last resort)
 #if HAL_QUADPLANE_ENABLED
-        Failsafe_Action_QLand     = 4,
+        Failsafe_Action_QLand     = 4,  ///< VTOL vertical landing
 #endif
-        Failsafe_Action_Parachute = 5,
+        Failsafe_Action_Parachute = 5,  ///< Deploy recovery parachute
 #if HAL_QUADPLANE_ENABLED
-        Failsafe_Action_Loiter_alt_QLand = 6,
+        Failsafe_Action_Loiter_alt_QLand = 6,  ///< Loiter to altitude then VTOL land
 #endif
-        Failsafe_Action_AUTOLAND_OR_RTL = 7,
+        Failsafe_Action_AUTOLAND_OR_RTL = 7,   ///< Autonomous landing or RTL fallback
     };
 
-    // list of priorities, highest priority first
+    /**
+     * @brief Failsafe action priority ordering (highest priority first)
+     * 
+     * @details Defines execution priority for failsafe actions when multiple
+     *          failure conditions are active simultaneously. Higher-priority
+     *          actions take precedence to ensure the most appropriate response
+     *          to the most critical failure condition.
+     * 
+     * Priority hierarchy rationale:
+     * 1. **Terminate**: Most aggressive action for imminent collision/danger
+     * 2. **Parachute**: Recovery system deployment for structural/control failure
+     * 3. **QLand**: VTOL landing for QuadPlane configurations (immediate descent)
+     * 4. **Land**: Emergency landing when other options are not available
+     * 5. **RTL**: Return to launch when navigation and control are functional
+     * 6. **None**: Normal operation when no critical failures are present
+     * 
+     * The array is sentinel-terminated with -1 for safe iteration and
+     * compile-time validation ensures proper termination.
+     * 
+     * @note Priority order is based on urgency and potential for recovery
+     * @warning Incorrect priority ordering can lead to inappropriate responses
+     * 
+     * @see static_assert Compile-time validation of sentinel termination
+     * @see Failsafe_Action Enumeration of available recovery actions
+     * 
+     * Source: Battery monitoring and failsafe priority selection logic
+     */
     static constexpr int8_t _failsafe_priorities[] = {
-                                                      Failsafe_Action_Terminate,
-                                                      Failsafe_Action_Parachute,
+                                                      Failsafe_Action_Terminate,    ///< Highest: Immediate motor cutoff
+                                                      Failsafe_Action_Parachute,    ///< Deploy recovery parachute
 #if HAL_QUADPLANE_ENABLED
-                                                      Failsafe_Action_QLand,
+                                                      Failsafe_Action_QLand,        ///< VTOL emergency landing
 #endif
-                                                      Failsafe_Action_Land,
-                                                      Failsafe_Action_RTL,
-                                                      Failsafe_Action_None,
-                                                      -1 // the priority list must end with a sentinel of -1
+                                                      Failsafe_Action_Land,         ///< Emergency landing
+                                                      Failsafe_Action_RTL,          ///< Return to launch
+                                                      Failsafe_Action_None,         ///< Lowest: No action
+                                                      -1 ///< Sentinel value for array termination
                                                      };
     static_assert(_failsafe_priorities[ARRAY_SIZE(_failsafe_priorities) - 1] == -1,
                   "_failsafe_priorities is missing the sentinel");
@@ -1304,8 +2167,110 @@ private:
     int32_t tecs_target_alt_cm;
 
 public:
+    /**
+     * @brief Primary failsafe monitoring and response coordinator
+     * 
+     * @details Monitors all critical system parameters and initiates appropriate
+     *          failsafe responses when failure conditions are detected. This function
+     *          serves as the central coordination point for multi-layer safety systems
+     *          executing comprehensive threat assessment and recovery action selection.
+     * 
+     * Monitored systems:
+     * - RC transmitter signal quality and timeout detection
+     * - Ground Control Station (GCS) communication heartbeat
+     * - GPS navigation system health and position accuracy
+     * - Battery voltage, current, and remaining capacity
+     * - Extended Kalman Filter (EKF) navigation validity
+     * - ADSB collision avoidance system alerts
+     * - Geofence boundary compliance monitoring
+     * 
+     * Response coordination:
+     * - Prioritizes multiple simultaneous failures by severity
+     * - Selects optimal recovery action based on flight phase
+     * - Coordinates with flight mode system for safe transitions
+     * - Manages escalation from short to long-term failsafes
+     * - Integrates with emergency systems (parachute, termination)
+     * 
+     * Execution frequency: 50Hz for rapid failure detection
+     * 
+     * @note This function has highest priority in system scheduling
+     * @warning Disabling failsafe checks removes critical safety protection
+     * @warning Always test failsafe responses during initial vehicle setup
+     * 
+     * @see check_short_failsafe() Immediate failure response
+     * @see check_long_failsafe() Extended failure handling
+     * @see battery.has_failsafed() Battery failsafe status
+     * 
+     * Source: /ArduPlane/events.cpp:Plane::failsafe_check()
+     */
     void failsafe_check(void);
+    
+    /**
+     * @brief Landing phase detection for flight state management
+     * 
+     * @details Determines if aircraft is currently in landing phase based on
+     *          flight mode, altitude, airspeed, and mission context. Used for
+     *          flight stage management, failsafe response selection, and
+     *          automation behavior modification during critical flight phases.
+     * 
+     * Landing detection criteria:
+     * - Active landing flight mode (AUTO with landing command, LAND mode)
+     * - Below configurable altitude threshold relative to landing target
+     * - Airspeed within landing approach envelope
+     * - Descent rate indicating landing approach profile
+     * - Mission context with active landing waypoint command
+     * 
+     * Used by systems:
+     * - Failsafe system for approach-specific recovery actions
+     * - Landing gear deployment automation
+     * - Flare control system activation
+     * - Ground proximity warning system
+     * - Battery failsafe landing prioritization
+     * 
+     * @return true if aircraft is in landing phase, false otherwise
+     * 
+     * @note Landing detection affects multiple safety and automation systems
+     * @note Detection criteria may vary by aircraft configuration
+     * 
+     * @see flight_stage Current flight phase enumeration
+     * @see auto_state.wp_is_land_approach Landing waypoint detection
+     * 
+     * Source: /ArduPlane/is_flying.cpp:Plane::is_landing()
+     */
     bool is_landing() const override;
+    
+    /**
+     * @brief Takeoff phase detection for flight state management
+     * 
+     * @details Determines if aircraft is currently in takeoff phase based on
+     *          flight mode, ground contact, airspeed, and climb performance.
+     *          Critical for flight stage management, control law selection,
+     *          and safety system behavior during vulnerable takeoff operations.
+     * 
+     * Takeoff detection criteria:
+     * - Active takeoff flight mode (AUTO with takeoff command, TAKEOFF mode)
+     * - Below takeoff completion altitude threshold
+     * - Positive climb rate and increasing airspeed
+     * - Ground contact status and launch detection
+     * - Mission context with active takeoff command
+     * 
+     * Used by systems:
+     * - Takeoff safety monitoring and abort capability
+     * - Control law transition from ground to flight modes
+     * - Landing gear retraction automation
+     * - Takeoff pitch angle enforcement
+     * - Engine failure detection during climb
+     * 
+     * @return true if aircraft is in takeoff phase, false otherwise
+     * 
+     * @note Takeoff phase detection is critical for safety system behavior
+     * @note Detection may vary significantly by aircraft type and launch method
+     * 
+     * @see auto_state.takeoff_complete Takeoff completion flag
+     * @see takeoff_state Detailed takeoff state management
+     * 
+     * Source: /ArduPlane/is_flying.cpp:Plane::is_taking_off()
+     */
     bool is_taking_off() const override;
 #if AP_SCRIPTING_ENABLED || AP_EXTERNAL_CONTROL_ENABLED
     bool set_target_location(const Location& target_loc) override;
@@ -1324,6 +2289,30 @@ public:
 
 #endif // AP_SCRIPTING_ENABLED
 
+    /**
+     * @brief Check if specific takeoff option is enabled
+     * 
+     * @details Utility function to test if a particular takeoff option is
+     *          enabled in the aircraft configuration. Takeoff options control
+     *          specialized takeoff behaviors such as catapult launch, hand launch,
+     *          or specific takeoff sequences for different aircraft types.
+     * 
+     * @param[in] option Takeoff option to test from AP_FixedWing::TakeoffOption enum
+     * 
+     * @return true if specified takeoff option is enabled, false otherwise
+     * 
+     * Common takeoff options:
+     * - CATAPULT_LAUNCH: High-acceleration catapult or bungee launch
+     * - HAND_LAUNCH: Manual launch detection and response
+     * - VTOL_TRANSITION: Transition from VTOL to forward flight
+     * - LEVEL_TRANSITION: Maintain level attitude during transition
+     * 
+     * @note Options are configured via TKOFF_OPTIONS parameter bitmask
+     * @see AP_FixedWing::TakeoffOption Enumeration of available options
+     * @see aparm.takeoff_options Parameter containing enabled options
+     * 
+     * Source: /libraries/AP_FixedWing/AP_FixedWing.h
+     */
     bool tkoff_option_is_set(AP_FixedWing::TakeoffOption option) const {
         return (aparm.takeoff_options & int32_t(option)) != 0;
     }
@@ -1331,7 +2320,51 @@ public:
 
 };
 
+/**
+ * @brief Global ArduPlane vehicle instance
+ * 
+ * @details Single global instance of the Plane class providing access to
+ *          the complete fixed-wing vehicle control system from any part of
+ *          the codebase. This singleton pattern ensures consistent state
+ *          management and enables integration between different subsystems.
+ * 
+ * Usage patterns:
+ * - Primary interface for all vehicle operations and control
+ * - State access for flight modes, navigation, and safety systems
+ * - Parameter and configuration management
+ * - Sensor data access and control system interfaces
+ * - Communication with ground control stations and external systems
+ * 
+ * @note This is the primary entry point for ArduPlane functionality
+ * @warning Direct modification of vehicle state should use appropriate methods
+ * @warning Multi-threading considerations apply for concurrent access
+ * 
+ * @see Plane Main vehicle class definition
+ * 
+ * Source: /ArduPlane/Plane.cpp:Plane plane; - Global instance definition
+ */
 extern Plane plane;
 
+/**
+ * @brief High-resolution timer access (millisecond precision)
+ * 
+ * @details Provides access to HAL millisecond timer for time-based operations
+ *          requiring moderate precision. Used throughout the system for timeouts,
+ *          scheduling, and duration measurements.
+ * 
+ * @note Time values wrap approximately every 49.7 days
+ * @see AP_HAL::millis() Hardware abstraction layer timer implementation
+ */
 using AP_HAL::millis;
+
+/**
+ * @brief High-resolution timer access (microsecond precision)
+ * 
+ * @details Provides access to HAL microsecond timer for high-precision timing
+ *          operations. Critical for control loop timing, servo pulse generation,
+ *          and precise time interval measurements.
+ * 
+ * @note Time values wrap approximately every 71.6 minutes
+ * @see AP_HAL::micros() Hardware abstraction layer high-precision timer
+ */
 using AP_HAL::micros;

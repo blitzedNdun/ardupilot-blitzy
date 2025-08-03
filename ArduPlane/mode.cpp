@@ -1,5 +1,53 @@
+/**
+ * @file mode.cpp
+ * @brief ArduPlane Flight Mode Base Class Implementation
+ * 
+ * @details This file implements the foundational Mode base class that provides common
+ *          functionality for all ArduPlane flight modes. The Mode class serves as the
+ *          abstract base for all flight control modes including manual, stabilized,
+ *          and autonomous flight operations across both traditional fixed-wing and
+ *          VTOL quadplane configurations.
+ * 
+ *          This implementation handles:
+ *          - Common mode lifecycle management (entry, exit, state transitions)
+ *          - Shared controller initialization and reset procedures
+ *          - Cross-mode safety validation and pre-arm checks
+ *          - Vehicle state management during mode transitions
+ *          - Integration patterns for vehicle-specific implementations
+ * 
+ * @note All mode-specific implementations inherit from this base class and override
+ *       virtual methods to provide specialized behavior while maintaining consistent
+ *       mode management infrastructure.
+ * 
+ * @see mode.h for complete Mode class interface documentation
+ * @see Plane::set_mode() for mode transition orchestration
+ * 
+ * Source: /ArduPlane/mode.cpp
+ */
+
 #include "Plane.h"
 
+/**
+ * @brief Default constructor for Mode base class
+ * 
+ * @details Initializes the Mode base class with references to essential flight control
+ *          subsystems. This constructor establishes connections to shared resources
+ *          that are available to all flight modes including AHRS (attitude estimation),
+ *          quadplane control systems (if enabled), and core vehicle state.
+ * 
+ *          The initialization order is critical for proper system startup:
+ *          1. Initialize unused integer for constructor compatibility
+ *          2. Set up quadplane control system references (if HAL_QUADPLANE_ENABLED)
+ *          3. Establish AHRS reference for attitude and navigation data
+ * 
+ * @note Constructor uses initialization list to ensure proper reference binding
+ *       and avoid unnecessary copying of large subsystem objects
+ * 
+ * @warning References must remain valid throughout mode lifetime - they point
+ *          to systems managed by the main Plane class singleton
+ * 
+ * Source: /ArduPlane/mode.cpp:3-14
+ */
 Mode::Mode() :
     unused_integer{17},
 #if HAL_QUADPLANE_ENABLED
@@ -13,6 +61,32 @@ Mode::Mode() :
 {
 }
 
+/**
+ * @brief Exit the current flight mode with proper cleanup
+ * 
+ * @details Performs comprehensive cleanup operations when transitioning away from this
+ *          flight mode. This method ensures that mode-specific state is properly
+ *          cleaned up and shared systems are left in a consistent state for the
+ *          incoming mode.
+ * 
+ *          The cleanup sequence includes:
+ *          1. Call mode-specific cleanup via virtual _exit() method
+ *          2. Restore autotuning state if transitioning away from tuning operations
+ *          3. Reset mode-specific flags and state variables
+ * 
+ * @note This method is called automatically during mode transitions and should
+ *       not be invoked directly by user code. The mode transition system handles
+ *       proper sequencing of exit/enter operations.
+ * 
+ * @warning Cleanup operations must complete quickly to avoid blocking mode transitions
+ *          or affecting flight safety during critical phases like landing or takeoff
+ * 
+ * @see _exit() for mode-specific cleanup implementation in derived classes
+ * @see enter() for complementary mode entry processing
+ * @see Plane::set_mode() for complete mode transition orchestration
+ * 
+ * Source: /ArduPlane/mode.cpp:16-25
+ */
 void Mode::exit()
 {
     // call sub-classes exit
@@ -24,6 +98,79 @@ void Mode::exit()
 
 }
 
+/**
+ * @brief Enter this flight mode with comprehensive state initialization
+ * 
+ * @details Performs complete mode entry initialization including state reset, system
+ *          preparation, and mode-specific setup. This method implements the standardized
+ *          mode entry sequence that ensures consistent and safe transitions between all
+ *          flight modes in the ArduPlane system.
+ * 
+ *          The entry sequence is carefully ordered to ensure system consistency:
+ * 
+ *          **Phase 1: State Reset and Preparation**
+ *          - Reset navigation scripting and autonomous behaviors
+ *          - Clear special flight states (inverted flight, takeoff sequences)
+ *          - Initialize navigation waypoint tracking and mission state
+ *          - Reset crash detection and safety monitoring systems
+ *          - Clear external guidance and forced control inputs
+ * 
+ *          **Phase 2: System Configuration**
+ *          - Configure camera systems for autonomous vs manual operation
+ *          - Initialize flight performance tracking variables
+ *          - Reset special flight modes (taildrag takeoff, rotation states)
+ *          - Establish initial waypoint and loiter references
+ *          - Record mode change timing for performance analysis
+ * 
+ *          **Phase 3: Vehicle Type Setup**
+ *          - Configure VTOL vs fixed-wing operational modes
+ *          - Initialize quadplane control systems if enabled
+ *          - Reset terrain following and altitude management
+ *          - Stop system identification operations for mode transition
+ * 
+ *          **Phase 4: Mode-Specific Initialization**
+ *          - Call virtual _enter() method for mode-specific setup
+ *          - Validate mode entry success before proceeding
+ * 
+ *          **Phase 5: Post-Entry System Updates** (only if _enter() succeeds)
+ *          - Configure throttle management based on mode automation level
+ *          - Initialize ADS-B collision avoidance for autonomous modes
+ *          - Reset navigation controller state for clean mode start
+ *          - Update steering and flight control integrators
+ *          - Reconfigure failsafe systems for new mode requirements
+ *          - Handle fence recovery procedures for manual mode entry
+ *          - Reset mission state for appropriate mode types
+ *          - Update flight stage classification and landing detection
+ *          - Configure quadplane assistance and transition logic
+ * 
+ * @return true if mode entry completed successfully
+ * @return false if mode-specific validation failed (handled by mode manager)
+ * 
+ * @note This method coordinates between common infrastructure and mode-specific
+ *       requirements through the virtual _enter() method pattern
+ * 
+ * @warning Mode entry failure will trigger automatic fallback to a safe mode
+ *          such as MANUAL or STABILIZE depending on flight conditions
+ * 
+ * @see _enter() for mode-specific entry validation in derived classes
+ * @see exit() for complementary mode cleanup processing
+ * @see Plane::set_mode() for complete mode transition state machine
+ * 
+ * **Integration Notes:**
+ * - Navigation systems reset to prevent cross-mode interference
+ * - Control integrators cleared to prevent windup from previous mode
+ * - Failsafe systems reconfigured based on new mode capabilities
+ * - Mission state managed appropriately for autonomous vs manual modes
+ * - VTOL systems initialized based on mode flight characteristics
+ * 
+ * **Safety Considerations:**
+ * - All safety-critical state variables reset to known safe values
+ * - Crash detection cleared to prevent false positives on mode change
+ * - Throttle suppression applied appropriately for mode automation level
+ * - Fence recovery initiated if mode change represents pilot intervention
+ * 
+ * Source: /ArduPlane/mode.cpp:27-171
+ */
 bool Mode::enter()
 {
 #if AP_SCRIPTING_ENABLED
@@ -171,6 +318,46 @@ bool Mode::enter()
     return enter_result;
 }
 
+/**
+ * @brief Determine if VTOL mode uses manual throttle control
+ * 
+ * @details Analyzes current flight configuration to determine whether the vertical
+ *          throttle in VTOL modes should be under direct pilot control or automated
+ *          system management. This determination is critical for proper throttle
+ *          authority distribution in quadplane aircraft.
+ * 
+ *          **Decision Logic:**
+ *          For tailsitter aircraft in Q-assisted forward flight:
+ *          - Forward throttle directly controls vertical motors
+ *          - Throttle authority follows forward flight mode characteristics
+ *          - Manual forward throttle → manual vertical throttle
+ *          - Auto forward throttle → auto vertical throttle
+ * 
+ *          For all other configurations:
+ *          - Default to automated vertical throttle control
+ *          - Individual VTOL modes override this method for manual control
+ * 
+ * @return true if pilot should have direct throttle control in VTOL mode
+ * @return false if automated throttle control should be used (default)
+ * 
+ * @note The boolean logic appears inverted because forward flight uses
+ *       'does_auto_throttle()' while VTOL uses 'is_vtol_man_throttle()'.
+ *       This maintains consistency with ArduCopter throttle conventions.
+ * 
+ * @warning Incorrect throttle authority can lead to pilot confusion or
+ *          loss of control during VTOL operations, especially in transitions
+ * 
+ * **Integration with Vehicle Types:**
+ * - **Tailsitters**: Forward and vertical throttle authority must match
+ * - **Tiltrotors**: Independent throttle control for forward and vertical flight
+ * - **Traditional Quadplanes**: Clear separation between flight modes
+ * 
+ * @see does_auto_throttle() for forward flight throttle determination
+ * @see QuadPlane::tailsitter for tailsitter-specific flight logic
+ * @see Mode-specific overrides in QSTABILIZE, QACRO for manual control
+ * 
+ * Source: /ArduPlane/mode.cpp:230-242
+ */
 bool Mode::is_vtol_man_throttle() const
 {
 #if HAL_QUADPLANE_ENABLED
@@ -186,6 +373,77 @@ bool Mode::is_vtol_man_throttle() const
     return false;
 }
 
+/**
+ * @brief Update target altitude based on current flight situation and mode requirements
+ * 
+ * @details Implements sophisticated altitude management logic that adapts to various
+ *          flight phases and operational requirements. This method evaluates the current
+ *          flight situation and selects the appropriate altitude target and management
+ *          strategy from multiple available options.
+ * 
+ *          **Altitude Management Priority Hierarchy:**
+ * 
+ *          1. **Landing Flare Operations** (Highest Priority)
+ *             - Uses TECS_LAND_SINK parameter for controlled descent rate
+ *             - Ignores normal altitude targets during flare phase
+ *             - Ensures smooth touchdown at appropriate sink rate
+ * 
+ *          2. **Landing Approach Phase**
+ *             - Calculates precise glide slope from approach waypoint to touchdown
+ *             - Integrates rangefinder data for terrain-relative adjustments
+ *             - Provides consistent approach angle for safe landings
+ * 
+ *          3. **Landing System Altitude Override**
+ *             - Defers to landing system's altitude calculation if available
+ *             - Used for complex landing sequences with multiple phases
+ * 
+ *          4. **Soaring Operations** (Glider Energy Management)
+ *             - Maintains current altitude when throttle suppressed in thermals
+ *             - Prevents altitude errors during unpowered gliding flight
+ *             - Resets altitude offset to avoid confusion with powered flight
+ * 
+ *          5. **Loiter Target Achievement**
+ *             - Locks to final altitude target once loiter location reached
+ *             - Prevents altitude hunting during extended loiter operations
+ * 
+ *          6. **Terrain-Relative Navigation**
+ *             - Handles terrain-following waypoints with ground-relative altitudes
+ *             - Integrates with terrain database for precise ground clearance
+ * 
+ *          7. **Proportional Altitude Transitions**
+ *             - Smooth altitude changes between waypoints with different heights
+ *             - Rate-limited climb/descent based on waypoint progress
+ *             - Altitude constrained within start/end waypoint envelope
+ * 
+ *          8. **Direct Waypoint Altitude** (Default)
+ *             - Uses next waypoint altitude when no special conditions apply
+ *             - Simplest case for most navigation scenarios
+ * 
+ * @note This method is called at the main loop rate (typically 50Hz) and must
+ *       execute efficiently to maintain real-time performance
+ * 
+ * @warning Altitude target changes must be smooth to prevent TECS (Total Energy
+ *          Control System) oscillations or abrupt flight path changes
+ * 
+ * **Safety Considerations:**
+ * - Landing phases take absolute priority for safety
+ * - Terrain clearance maintained through appropriate altitude references
+ * - Altitude constraints prevent dangerous climb/descent rates
+ * - Energy management integrated for glider operations
+ * 
+ * **Integration Points:**
+ * - TECS uses altitude targets for energy management and throttle control
+ * - Navigation system uses targets for flight path planning
+ * - Landing system provides override targets for approach and flare
+ * - Soaring system modifies targets for energy optimization
+ * 
+ * @see plane.set_target_altitude_location() for altitude target implementation
+ * @see TECS_controller for energy management using altitude targets
+ * @see AP_Landing for landing-specific altitude management
+ * @see AP_Soaring for thermal and energy-efficient flight
+ * 
+ * Source: /ArduPlane/mode.cpp:244-285
+ */
 void Mode::update_target_altitude()
 {
     Location target_location;
@@ -229,7 +487,49 @@ void Mode::update_target_altitude()
     }
 }
 
-// returns true if the vehicle can be armed in this mode
+/**
+ * @brief Perform comprehensive pre-arm safety checks for this flight mode
+ * 
+ * @details Validates that the aircraft is safe to arm in this specific flight mode
+ *          by conducting mode-specific safety checks in addition to the standard
+ *          vehicle-wide pre-arm validation. This method serves as a critical safety
+ *          gate that prevents arming in inappropriate or unsafe configurations.
+ * 
+ *          **Check Sequence:**
+ *          1. Call mode-specific validation via _pre_arm_checks()
+ *          2. Ensure error message is provided if checks fail
+ *          3. Return validation result to arming system
+ * 
+ *          **Safety Philosophy:**
+ *          Each flight mode may have unique requirements that make arming inappropriate
+ *          in certain situations. For example:
+ *          - RTL mode requires valid home position
+ *          - AUTO mode requires valid mission
+ *          - VTOL modes may require specific quadplane configurations
+ * 
+ * @param buflen Size of the error message buffer
+ * @param buffer Buffer to write error message if validation fails
+ * 
+ * @return true if all pre-arm checks pass for this mode
+ * @return false if mode-specific validation fails (error message in buffer)
+ * 
+ * @note This method is called as part of the comprehensive vehicle pre-arm check
+ *       sequence and must complete quickly to avoid blocking the arming process
+ * 
+ * @warning Failed pre-arm checks will prevent vehicle arming and must provide
+ *          clear, actionable error messages to help operators resolve issues
+ * 
+ * **Error Message Requirements:**
+ * - Must be concise and fit within buffer length
+ * - Should clearly indicate what needs to be fixed
+ * - Generic "mode not armable" used if no specific message provided
+ * 
+ * @see _pre_arm_checks() for mode-specific validation implementation
+ * @see Plane::arming_checks() for complete vehicle pre-arm sequence
+ * @see AP_Arming for comprehensive arming safety framework
+ * 
+ * Source: /ArduPlane/mode.cpp:346-358
+ */
 bool Mode::pre_arm_checks(size_t buflen, char *buffer) const
 {
     if (!_pre_arm_checks(buflen, buffer)) {
@@ -243,7 +543,50 @@ bool Mode::pre_arm_checks(size_t buflen, char *buffer) const
     return true;
 }
 
-// Auto and Guided do not call this to bypass the q-mode check.
+/**
+ * @brief Mode-specific pre-arm safety validation
+ * 
+ * @details Implements the base class pre-arm checks that are common across most
+ *          flight modes. Individual modes override this method to add their own
+ *          specific validation requirements while maintaining the common checks.
+ * 
+ *          **Common Safety Validations:**
+ *          
+ *          **Quadplane Mode Compatibility Check:**
+ *          When quadplane is enabled with ONLY_ARM_IN_QMODE_OR_AUTO option:
+ *          - Prevents arming in fixed-wing modes unless mode is AUTO or GUIDED
+ *          - Ensures operators start in appropriate VTOL modes for safety
+ *          - Prevents accidental fixed-wing takeoff when VTOL intended
+ * 
+ *          **Design Pattern:**
+ *          This method provides a template for mode-specific validation:
+ *          - Base implementation handles common restrictions
+ *          - Derived classes override to add mode-specific requirements
+ *          - AUTO and GUIDED modes bypass certain checks via direct _enter() calls
+ * 
+ * @param buflen Size of error message buffer
+ * @param buffer Buffer for error message text if checks fail
+ * 
+ * @return true if mode-specific pre-arm checks pass
+ * @return false if validation fails (error message written to buffer)
+ * 
+ * @note AUTO and GUIDED modes do not call this method to bypass the Q-mode
+ *       check, as they are considered safe for mixed flight operations
+ * 
+ * @warning The quadplane mode restriction is a safety feature to prevent
+ *          fixed-wing takeoffs when VTOL operations are intended
+ * 
+ * **Integration Notes:**
+ * - Called by public pre_arm_checks() method
+ * - Overridden by modes like RTL, QLAND that should not be used for arming
+ * - Provides consistent error messaging across mode implementations
+ * 
+ * @see QuadPlane::OPTION::ONLY_ARM_IN_QMODE_OR_AUTO for mode restriction configuration
+ * @see ModeAuto::_pre_arm_checks() for mission validation example
+ * @see ModeRTL::_pre_arm_checks() for mode-specific restrictions
+ * 
+ * Source: /ArduPlane/mode.cpp:360-370
+ */
 bool Mode::_pre_arm_checks(size_t buflen, char *buffer) const
 {
 #if HAL_QUADPLANE_ENABLED
@@ -256,6 +599,60 @@ bool Mode::_pre_arm_checks(size_t buflen, char *buffer) const
     return true;
 }
 
+/**
+ * @brief Execute the main flight control loop for this mode
+ * 
+ * @details Implements the standard control loop execution that applies to most flight
+ *          modes, handling pilot stick mixing and basic attitude stabilization. This
+ *          method provides the common control framework that derived classes can use
+ *          or override based on their specific requirements.
+ * 
+ *          **Control Loop Sequence:**
+ * 
+ *          1. **Stick Mixing Processing**
+ *             - Evaluates STICK_MIXING parameter setting
+ *             - Applies appropriate pilot input mixing strategy
+ *             - Preserves legacy configuration compatibility
+ * 
+ *          2. **Attitude Stabilization**
+ *             - Executes roll stabilization control
+ *             - Processes pitch attitude control
+ *             - Handles yaw coordination and control
+ * 
+ *          **Stick Mixing Options:**
+ *          - **FBW**: Fly-by-wire mixing with full pilot authority
+ *          - **FBW_NO_PITCH**: FBW mixing excluding pitch channel
+ *          - **DIRECT_REMOVED**: Legacy option mapped to FBW for compatibility
+ *          - **NONE**: No stick mixing, pure automated control
+ *          - **VTOL_YAW**: Yaw-only mixing for VTOL operations
+ * 
+ * @note This method is called at the main control loop rate (typically 50Hz)
+ *       and must execute efficiently to maintain real-time performance
+ * 
+ * @note Many modes override this method to implement mode-specific control
+ *       logic while some modes use this default implementation
+ * 
+ * @warning Control loop execution must complete within the allocated time
+ *          slice to prevent scheduler overruns and maintain flight safety
+ * 
+ * **Design Pattern:**
+ * - Base implementation provides common control structure
+ * - Derived modes override for specialized control requirements
+ * - Stick mixing handled consistently across mode implementations
+ * - Attitude stabilization forms foundation for all flight modes
+ * 
+ * **Integration with Control Systems:**
+ * - Stick mixing feeds pilot inputs into control loops
+ * - Attitude controllers provide basic flight stability
+ * - TECS integration for energy management in automated modes
+ * - Navigation integration for autonomous modes
+ * 
+ * @see plane.stabilize_stick_mixing_fbw() for FBW stick mixing implementation
+ * @see plane.stabilize_roll/pitch/yaw() for attitude control execution
+ * @see update() method for mode-specific logic called before run()
+ * 
+ * Source: /ArduPlane/mode.cpp:372-386
+ */
 void Mode::run()
 {
     // Direct stick mixing functionality has been removed, so as not to remove all stick mixing from the user completely
@@ -275,7 +672,60 @@ void Mode::run()
     plane.stabilize_yaw();
 }
 
-// Reset rate and steering controllers
+/**
+ * @brief Reset all flight control controllers to clean state
+ * 
+ * @details Performs comprehensive reset of all control system integrators and
+ *          state variables to prevent windup and ensure clean control behavior
+ *          when entering a new flight mode or recovering from upset conditions.
+ * 
+ *          **Reset Operations:**
+ * 
+ *          1. **Attitude Controller Integrators**
+ *             - Roll controller integral term cleared
+ *             - Pitch controller integral term cleared  
+ *             - Yaw controller integral term cleared
+ * 
+ *          2. **Steering Control State**
+ *             - Locked course guidance disabled
+ *             - Course error accumulation cleared
+ *             - Ground steering integrators reset
+ * 
+ *          3. **Energy Management System**
+ *             - TECS (Total Energy Control System) completely reset
+ *             - Airspeed and altitude control integrators cleared
+ *             - Energy error accumulation reset
+ * 
+ * @note This method is automatically called during mode entry to ensure
+ *       clean initial conditions for the new flight mode
+ * 
+ * @note Can also be called manually during flight for upset recovery
+ *       or when control system instability is detected
+ * 
+ * **When Controller Reset is Needed:**
+ * - Mode transitions to prevent cross-mode interference
+ * - Upset recovery when integrators have wound up
+ * - After GPS signal restoration to clear navigation errors
+ * - When switching between manual and automated control
+ * - During failsafe activation and recovery
+ * 
+ * **Safety Considerations:**
+ * - Temporary loss of integral control action after reset
+ * - Possible transient response during controller recovery
+ * - Critical for preventing oscillations from wound-up integrators
+ * - Essential for clean mode transitions
+ * 
+ * **Performance Impact:**
+ * - Brief reduction in control precision until integrators rebuild
+ * - Prevents long-term oscillations and instability
+ * - Enables rapid adaptation to new flight conditions
+ * 
+ * @see plane.rollController, pitchController, yawController for attitude control
+ * @see plane.steer_state for ground steering control state
+ * @see plane.TECS_controller for total energy control system
+ * 
+ * Source: /ArduPlane/mode.cpp:388-399
+ */
 void Mode::reset_controllers()
 {
     // reset integrators
@@ -291,21 +741,136 @@ void Mode::reset_controllers()
     plane.TECS_controller.reset();
 }
 
+/**
+ * @brief Check if aircraft is currently in takeoff flight stage
+ * 
+ * @details Queries the flight stage management system to determine if the aircraft
+ *          is currently executing a takeoff sequence. This information is used by
+ *          various flight systems to modify behavior during the critical takeoff
+ *          phase when the aircraft transitions from ground to airborne operations.
+ * 
+ * @return true if aircraft is in takeoff flight stage
+ * @return false if aircraft is in any other flight stage
+ * 
+ * @note Flight stage is managed automatically by the flight stage detection
+ *       system based on various parameters including airspeed, altitude,
+ *       attitude, and navigation state
+ * 
+ * **Flight Stage Integration:**
+ * - Used by control systems to adjust gains during takeoff
+ * - Influences throttle and pitch control authority
+ * - Affects failsafe behavior during critical flight phases
+ * - Integrated with ground detection and transition logic
+ * 
+ * **Common Usage Patterns:**
+ * - Control law modification during takeoff roll and rotation
+ * - Suppression of certain failsafes during takeoff sequence
+ * - Adjustment of navigation behavior until established in flight
+ * - Integration with runway tracking and obstacle avoidance
+ * 
+ * @see AP_FixedWing::FlightStage for complete flight stage definitions
+ * @see plane.update_flight_stage() for flight stage detection logic
+ * @see plane.in_preLaunch_flight_stage() for pre-takeoff detection
+ * 
+ * Source: /ArduPlane/mode.cpp:401-403
+ */
 bool Mode::is_taking_off() const
 {
     return (plane.flight_stage == AP_FixedWing::FlightStage::TAKEOFF);
 }
 
-// Helper to output to both k_rudder and k_steering servo functions
+/**
+ * @brief Output control value to both rudder and steering servo channels
+ * 
+ * @details Provides unified control output for aircraft that use the same physical
+ *          actuator for both rudder (yaw control in flight) and steering (ground
+ *          directional control). This dual-purpose approach is common in taildragger
+ *          aircraft and some tricycle gear configurations where the rudder pedals
+ *          control both flight yaw and ground steering.
+ * 
+ * @param val Control output value in servo units (-4500 to +4500 typically)
+ * 
+ * @note The same control value is sent to both servo channels simultaneously
+ *       to ensure consistent behavior across flight and ground operations
+ * 
+ * **Integration with Servo System:**
+ * - Automatically handles servo channel mapping and configuration
+ * - Respects individual channel trim, limits, and reverse settings
+ * - Provides consistent control authority across operational phases
+ * 
+ * **Aircraft Configuration Notes:**
+ * - Not all aircraft require both outputs - unused channels remain inactive
+ * - Some configurations use separate rudder and steering actuators
+ * - Channel functions configured through SRV_FUNCTION parameters
+ * 
+ * **Usage Examples:**
+ * - Ground steering during taxi operations
+ * - Crosswind correction during takeoff and landing rolls
+ * - Coordinated flight maneuvers requiring yaw control
+ * - Emergency ground handling situations
+ * 
+ * @see SRV_Channels::set_output_scaled() for servo output implementation
+ * @see SRV_Channel::k_rudder and k_steering for channel function definitions
+ * @see plane.stabilize_yaw() for flight yaw control integration
+ * 
+ * Source: /ArduPlane/mode.cpp:405-408
+ */
 void Mode::output_rudder_and_steering(float val)
 {
     SRV_Channels::set_output_scaled(SRV_Channel::k_rudder, val);
     SRV_Channels::set_output_scaled(SRV_Channel::k_steering, val);
 }
 
-// Output pilot throttle, this is used in stabilized modes without auto throttle control
-// Direct mapping if THR_PASS_STAB is set
-// Otherwise apply curve for trim correction if configured
+/**
+ * @brief Output pilot throttle input for manual throttle control modes
+ * 
+ * @details Processes and outputs pilot throttle commands for flight modes that use
+ *          direct pilot throttle control rather than automated throttle management.
+ *          This method handles two distinct throttle processing strategies based on
+ *          the THR_PASS_STAB parameter configuration.
+ * 
+ *          **Throttle Processing Strategies:**
+ * 
+ *          1. **Direct Passthrough Mode** (THR_PASS_STAB = 1)
+ *             - Raw pilot throttle input mapped directly to servo output
+ *             - No trim correction or curve processing applied
+ *             - Provides immediate, unfiltered throttle response
+ *             - Used when pilot expects direct throttle control
+ * 
+ *          2. **Adjusted Throttle Mode** (THR_PASS_STAB = 0, default)
+ *             - Pilot input processed through trim correction system
+ *             - Center stick position outputs TRIM_THROTTLE value
+ *             - Provides consistent throttle response across flight conditions
+ *             - Better integration with automated systems
+ * 
+ * @note This method is used by stabilized modes including MANUAL, STABILIZE,
+ *       FBWA, FBWB, TRAINING, and ACRO where pilot retains throttle authority
+ * 
+ * @note Not used by autonomous modes (AUTO, GUIDED, RTL) which implement
+ *       automated throttle control through TECS or mode-specific algorithms
+ * 
+ * **Parameter Integration:**
+ * - THR_PASS_STAB: Controls processing strategy selection
+ * - TRIM_THROTTLE: Center position output for adjusted mode
+ * - THR_MIN/THR_MAX: Output limits applied by servo system
+ * 
+ * **Safety Considerations:**
+ * - Direct passthrough bypasses safety limits in some cases
+ * - Adjusted mode provides more predictable throttle behavior
+ * - Integration with failsafe systems maintains safety authority
+ * 
+ * **Flight Training Applications:**
+ * - Direct mode provides traditional throttle feel for training
+ * - Adjusted mode helps with consistent power management
+ * - Mode selection affects pilot workload and control precision
+ * 
+ * @see plane.get_throttle_input() for raw pilot throttle input
+ * @see plane.get_adjusted_throttle_input() for trim-corrected throttle
+ * @see SRV_Channels::set_output_scaled() for servo output processing
+ * @see use_throttle_limits() for throttle limit application logic
+ * 
+ * Source: /ArduPlane/mode.cpp:410-424
+ */
 void Mode::output_pilot_throttle()
 {
     if (plane.g.throttle_passthru_stabilize) {
@@ -318,7 +883,66 @@ void Mode::output_pilot_throttle()
     SRV_Channels::set_output_scaled(SRV_Channel::k_throttle, plane.get_adjusted_throttle_input(true));
 }
 
-// true if throttle min/max limits should be applied
+/**
+ * @brief Determine if throttle output limits should be applied in this mode
+ * 
+ * @details Evaluates the current flight mode and configuration to determine whether
+ *          the throttle output should be constrained by the configured minimum and
+ *          maximum throttle limits. This decision affects power management, safety
+ *          limits, and pilot control authority based on the operational context.
+ * 
+ *          **Throttle Limit Decision Logic:**
+ * 
+ *          1. **Navigation Scripting Override**
+ *             - When nav scripting is active, limits are disabled
+ *             - Allows script-based throttle control without constraints
+ *             - Provides maximum flexibility for advanced automation
+ * 
+ *          2. **Manual Throttle Modes**
+ *             - MANUAL, STABILIZE, TRAINING, ACRO, FBWA, AUTOTUNE
+ *             - Limits applied only when THR_PASS_STAB = 0 (default)
+ *             - Direct passthrough (THR_PASS_STAB = 1) bypasses limits
+ *             - Preserves traditional pilot throttle authority when configured
+ * 
+ *          3. **GUIDED Mode Special Case**
+ *             - When guided_throttle_passthru is enabled, limits disabled
+ *             - Allows external systems full throttle authority
+ *             - Used for precision control applications
+ * 
+ *          4. **VTOL Mode Considerations**
+ *             - Forward throttle limits depend on VTOL configuration
+ *             - Tailsitters may use forward throttle for vertical control
+ *             - Limits applied based on allow_forward_throttle_in_vtol_mode()
+ * 
+ *          5. **Automated Modes** (Default)
+ *             - AUTO, RTL, LOITER, CIRCLE modes use throttle limits
+ *             - Ensures safe power envelope during autonomous operations
+ *             - Prevents excessive power demand or engine damage
+ * 
+ * @return true if THR_MIN and THR_MAX limits should be enforced
+ * @return false if throttle output should be unconstrained
+ * 
+ * @note This method affects both safety and performance characteristics
+ *       of throttle control across different operational scenarios
+ * 
+ * **Parameter Integration:**
+ * - THR_MIN: Minimum throttle output (idle power setting)
+ * - THR_MAX: Maximum throttle output (full power limit)
+ * - THR_PASS_STAB: Controls limit application in manual modes
+ * - GUID_TIMEOUT: Affects guided mode throttle passthrough behavior
+ * 
+ * **Safety Implications:**
+ * - Limits prevent engine over-speed and potential damage
+ * - Minimum throttle maintains consistent idle power
+ * - Manual mode bypass allows emergency power when needed
+ * - Automated mode limits ensure predictable power management
+ * 
+ * @see plane.g.throttle_passthru_stabilize for manual mode configuration
+ * @see plane.guided_throttle_passthru for guided mode behavior
+ * @see quadplane.allow_forward_throttle_in_vtol_mode() for VTOL throttle logic
+ * 
+ * Source: /ArduPlane/mode.cpp:426-450
+ */
 bool Mode::use_throttle_limits() const
 {
 #if AP_SCRIPTING_ENABLED
@@ -350,7 +974,74 @@ bool Mode::use_throttle_limits() const
     return true;
 }
 
-// true if voltage correction should be applied to throttle
+/**
+ * @brief Determine if battery voltage compensation should be applied to throttle
+ * 
+ * @details Evaluates current flight mode and configuration to determine whether
+ *          throttle output should be automatically compensated for battery voltage
+ *          variations. Battery compensation maintains consistent power output as
+ *          battery voltage drops during flight, which is critical for autonomous
+ *          operations but may be undesirable for manual flight training.
+ * 
+ *          **Battery Compensation Decision Logic:**
+ * 
+ *          1. **Navigation Scripting Override**
+ *             - Compensation disabled when nav scripting is active
+ *             - Allows script-based power management without interference
+ *             - Provides predictable throttle response for scripted maneuvers
+ * 
+ *          2. **Manual Throttle Modes** (Compensation Disabled)
+ *             - MANUAL, STABILIZE, TRAINING, ACRO, FBWA, AUTOTUNE
+ *             - Pilot receives direct throttle response without voltage correction
+ *             - Maintains traditional feel and pilot workload expectations
+ *             - Important for flight training and pilot skill development
+ * 
+ *          3. **GUIDED Mode Special Case**
+ *             - Compensation disabled when guided_throttle_passthru enabled
+ *             - External controllers handle their own power management
+ *             - Prevents conflicting compensation algorithms
+ * 
+ *          4. **VTOL Mode Considerations**
+ *             - Battery compensation always disabled in VTOL modes
+ *             - Quadplane motors have different voltage response characteristics
+ *             - Vertical flight power management handled separately
+ * 
+ *          5. **Automated Modes** (Compensation Enabled)
+ *             - AUTO, RTL, LOITER, CIRCLE modes use battery compensation
+ *             - Maintains consistent climb/cruise performance throughout flight
+ *             - Essential for predictable mission execution and energy management
+ * 
+ * @return true if throttle should be compensated for battery voltage
+ * @return false if raw throttle output should be used
+ * 
+ * @note Battery compensation is critical for autonomous flight performance
+ *       but can mask battery condition awareness in manual flight modes
+ * 
+ * **Technical Implementation:**
+ * - Compensation typically increases throttle as battery voltage drops
+ * - Based on battery voltage vs nominal voltage ratio
+ * - Integrated with TECS energy management in automated modes
+ * - Does not affect throttle limiting or safety constraints
+ * 
+ * **Flight Training Considerations:**
+ * - Manual modes without compensation teach pilots to manage power
+ * - Pilots learn to recognize battery degradation effects
+ * - Compensation in auto modes provides consistent navigation performance
+ * - Important for understanding aircraft energy management
+ * 
+ * **Mission Planning Integration:**
+ * - Automated modes maintain planned airspeeds despite battery aging
+ * - Consistent climb rates throughout mission execution
+ * - Predictable endurance calculations with voltage compensation
+ * - Important for commercial and survey operations
+ * 
+ * @see plane.nav_scripting_active() for scripting override detection
+ * @see plane.guided_throttle_passthru for guided mode configuration
+ * @see quadplane.in_vtol_mode() for VTOL mode detection
+ * @see SRV_Channels battery compensation implementation
+ * 
+ * Source: /ArduPlane/mode.cpp:452-478
+ */
 bool Mode::use_battery_compensation() const
 {
 #if AP_SCRIPTING_ENABLED

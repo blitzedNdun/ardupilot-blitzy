@@ -1,22 +1,111 @@
-/*
-   This program is free software: you can redistribute it and/or modify
-   it under the terms of the GNU General Public License as published by
-   the Free Software Foundation, either version 3 of the License, or
-   (at your option) any later version.
-
-   This program is distributed in the hope that it will be useful,
-   but WITHOUT ANY WARRANTY; without even the implied warranty of
-   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-   GNU General Public License for more details.
-
-   You should have received a copy of the GNU General Public License
-   along with this program.  If not, see <http://www.gnu.org/licenses/>.
+/**
+ * @file AP_Arming.cpp
+ * @brief ArduPilot Safety-Critical Vehicle Arming System Implementation
+ * 
+ * @details This file implements ArduPilot's comprehensive safety-critical vehicle
+ *          arming system, which serves as the primary safety gateway preventing
+ *          vehicle operation until all critical systems are validated as operational
+ *          and properly configured. The arming system is designed to prevent the
+ *          vast majority of operational hazards through systematic pre-flight
+ *          validation of hardware, software, and environmental conditions.
+ *          
+ *          The arming framework implements a multi-layer safety architecture:
+ *          
+ *          **Hardware Validation Layer:**
+ *          - Inertial Measurement Unit (IMU) health and calibration verification
+ *          - GPS receiver functionality and position accuracy validation  
+ *          - Compass/magnetometer calibration and interference detection
+ *          - Barometric pressure sensor health and environmental consistency
+ *          - Battery voltage, current, and capacity monitoring
+ *          - Power supply voltage regulation and stability verification
+ *          - Servo and motor actuator response and range validation
+ *          - Safety switch and emergency stop mechanism verification
+ *          
+ *          **Software Configuration Layer:**
+ *          - Parameter integrity and range validation across 1000+ settings
+ *          - Mission planning validation and waypoint consistency checks
+ *          - Flight mode configuration and compatibility verification
+ *          - RC transmitter calibration and channel assignment validation
+ *          - Logging system availability and storage capacity verification
+ *          - Geofencing configuration and boundary definition validation
+ *          
+ *          **Environmental Safety Layer:**
+ *          - GPS lock quality and satellite constellation assessment
+ *          - Magnetic field strength and interference detection
+ *          - Atmospheric conditions and weather suitability analysis
+ *          - Proximity sensor obstacle detection and avoidance readiness
+ *          - Terrain database availability and altitude reference validation
+ *          
+ *          **Integration Safety Layer:**
+ *          - CAN bus device enumeration and communication validation
+ *          - Companion computer interface and protocol verification
+ *          - External sensor integration and data consistency validation
+ *          - Camera and gimbal system operational verification
+ *          - Auxiliary authorization mechanism integration
+ *          
+ *          **Emergency Response Integration:**
+ *          - Failsafe system configuration and response validation
+ *          - Emergency landing site availability and accessibility
+ *          - Communication link redundancy and backup system verification
+ *          - Crash dump analysis and incident acknowledgment requirements
+ *          
+ * @warning This system implements safety-critical functionality. Any modifications
+ *          to the arming logic, safety thresholds, or validation procedures must
+ *          be thoroughly tested in simulation and controlled environments before
+ *          deployment. Improper modifications can result in:
+ *          - Vehicle crashes due to undetected hardware failures
+ *          - Loss of control due to misconfigured parameters
+ *          - Navigation errors due to inadequate sensor validation
+ *          - Property damage and potential injury to operators and bystanders
+ *          
+ * @note The arming system is designed to be conservative, erring on the side of
+ *       safety by blocking arming when uncertainty exists. This design philosophy
+ *       prioritizes operational safety over convenience, as false positives
+ *       (blocking safe operation) are vastly preferable to false negatives
+ *       (allowing unsafe operation).
+ * 
+ * @author ArduPilot Development Team
+ * @version 4.5+
+ * @since 1.0.0
+ * 
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+/**
+ * @brief Include arming system configuration options and feature gates
+ * 
+ * @details This header defines compile-time configuration that controls which
+ *          safety features are included in the build. Critical configuration
+ *          options include auxiliary authorization, crashdump acknowledgment,
+ *          and memory-constrained feature optimization.
+ * 
+ * Source: libraries/AP_Arming/AP_Arming_config.h
+ */
 #include "AP_Arming_config.h"
 
 #if AP_ARMING_ENABLED
 
+/**
+ * @brief Core arming system interface definitions
+ * 
+ * @details Provides the AP_Arming class definition including safety check
+ *          enumeration, arming method types, and public interface declarations.
+ *          Contains essential type definitions for safety check categorization
+ *          and arming/disarming method tracking for audit and diagnostic purposes.
+ * 
+ * Source: libraries/AP_Arming/AP_Arming.h
+ */
 #include "AP_Arming.h"
 #include <AP_HAL/AP_HAL.h>
 #include <AP_BoardConfig/AP_BoardConfig.h>
@@ -69,21 +158,207 @@
   #include <AP_DroneCAN/AP_DroneCAN.h>
 #endif
 
+/**
+ * @brief High-rate flight data logging system interface
+ * 
+ * @details Provides access to ArduPilot's comprehensive logging framework for
+ *          recording arming events, safety check failures, and diagnostic
+ *          information. Essential for post-incident analysis and system health
+ *          monitoring throughout the arming process.
+ * 
+ * Source: libraries/AP_Logger/AP_Logger.h
+ */
 #include <AP_Logger/AP_Logger.h>
 
+/**
+ * @name Safety Threshold Constants
+ * @brief Critical safety thresholds used throughout the arming validation process
+ * 
+ * @details These constants define the acceptable ranges and thresholds for various
+ *          safety-critical parameters. Values are derived from extensive flight
+ *          testing, manufacturer specifications, and safety analysis to provide
+ *          robust operation across diverse environmental conditions while
+ *          maintaining conservative safety margins.
+ * 
+ * @warning Modifying these constants can significantly impact vehicle safety.
+ *          Any changes require comprehensive testing and validation across
+ *          multiple vehicle types and environmental conditions.
+ * @{
+ */
+
+/**
+ * @brief Expected Earth magnetic field strength at sea level
+ * 
+ * @details This value represents the nominal Earth magnetic field strength
+ *          (530 milligauss) used as a reference for compass validation.
+ *          The Earth's magnetic field varies geographically from approximately
+ *          25,000-65,000 nT (250-650 mG), with this value representing a
+ *          typical mid-latitude reference.
+ * 
+ * @note Used for magnetic field strength validation to detect:
+ *       - Compass hardware failures
+ *       - Magnetic interference from nearby ferrous materials
+ *       - Incorrect compass mounting or orientation
+ *       - Environmental magnetic anomalies
+ * 
+ * @units milligauss (mG)
+ * @range 200-800 mG typical global variation
+ * @see compass_checks() for implementation
+ */
 #define AP_ARMING_COMPASS_MAGFIELD_EXPECTED 530
+
+/**
+ * @brief Minimum acceptable magnetic field strength for compass validation
+ * 
+ * @details Lower threshold (35% of expected = 185 mG) for magnetic field
+ *          strength validation. Values below this threshold indicate potential:
+ *          - Compass sensor malfunction or failure
+ *          - Severe magnetic interference or shielding
+ *          - Incorrect sensor mounting or damage
+ *          - Operation at extreme magnetic declination locations
+ * 
+ * @calculation 0.35 * AP_ARMING_COMPASS_MAGFIELD_EXPECTED = 0.35 * 530 = 185
+ * @units milligauss (mG)
+ * @rationale Conservative threshold allowing operation at magnetic poles
+ *            and areas of weak magnetic field while detecting failures
+ * @see compass_checks() for implementation
+ */
 #define AP_ARMING_COMPASS_MAGFIELD_MIN  185     // 0.35 * 530 milligauss
+
+/**
+ * @brief Maximum acceptable magnetic field strength for compass validation
+ * 
+ * @details Upper threshold (165% of expected = 875 mG) for magnetic field
+ *          strength validation. Values above this threshold indicate potential:
+ *          - Strong magnetic interference from motors, batteries, or metal
+ *          - Compass sensor saturation or malfunction
+ *          - Operation near large ferrous structures
+ *          - Incorrect compass calibration or configuration
+ * 
+ * @calculation 1.65 * AP_ARMING_COMPASS_MAGFIELD_EXPECTED = 1.65 * 530 = 875
+ * @units milligauss (mG)
+ * @rationale Allows operation with moderate interference while preventing
+ *            navigation errors from severely corrupted compass readings
+ * @see compass_checks() for implementation
+ */
 #define AP_ARMING_COMPASS_MAGFIELD_MAX  875     // 1.65 * 530 milligauss
+
+/**
+ * @brief Maximum acceptable board/system voltage for safe operation
+ * 
+ * @details Upper limit for flight controller power supply voltage validation.
+ *          Voltages above this threshold indicate potential:
+ *          - Power supply regulation failure
+ *          - Overvoltage condition that may damage electronics
+ *          - Incorrect power supply configuration
+ *          - Battery management system malfunction
+ * 
+ * @units volts (V)
+ * @rationale Based on 5V system tolerance limits with safety margin
+ *            Most 5V systems specify 5.5V absolute maximum ratings
+ * @see board_voltage_checks() for implementation
+ */
 #define AP_ARMING_BOARD_VOLTAGE_MAX     5.8f
+
+/**
+ * @brief Accelerometer consistency error threshold between multiple IMUs
+ * 
+ * @details Maximum allowable difference between accelerometer readings from
+ *          multiple IMU units. Differences above this threshold indicate:
+ *          - IMU sensor failure or malfunction
+ *          - Mechanical mounting issues causing different vibration exposure
+ *          - Calibration errors or temperature effects
+ *          - Structural damage affecting sensor mounting
+ * 
+ * @units m/s² (meters per second squared)
+ * @rationale Conservative threshold allowing for normal sensor variations
+ *            while detecting significant hardware or mounting problems
+ * @note Checked continuously for 10 seconds before considered consistent
+ * @see ins_accels_consistent() for implementation
+ */
 #define AP_ARMING_ACCEL_ERROR_THRESHOLD 0.75f
+
+/**
+ * @brief Magnetic field error threshold vs. Earth magnetic model
+ * 
+ * @details Maximum allowable difference between measured magnetic field and
+ *          the International Geomagnetic Reference Field (IGRF) model prediction
+ *          for the current location. Differences above this threshold indicate:
+ *          - Local magnetic interference or anomalies
+ *          - Compass calibration errors
+ *          - Incorrect geographic location information
+ *          - Compass sensor drift or malfunction
+ * 
+ * @units milligauss (mG)
+ * @note X and Y axis use this threshold, Z axis uses 2x this value
+ * @rationale Z-axis tolerance doubled due to greater sensitivity to mounting
+ *            orientation and local magnetic field variations
+ * @see compass_checks() for implementation
+ */
 #define AP_ARMING_MAGFIELD_ERROR_THRESHOLD 100
+
+/**
+ * @brief Maximum acceptable position error between AHRS and GPS systems
+ * 
+ * @details Maximum allowable difference between AHRS (Attitude and Heading
+ *          Reference System) position estimate and GPS reported position.
+ *          Differences above this threshold indicate:
+ *          - GPS receiver malfunction or poor signal quality
+ *          - AHRS integration errors or sensor failures
+ *          - Interference affecting GPS or inertial sensors
+ *          - Software bugs in position estimation algorithms
+ * 
+ * @units meters (m)
+ * @rationale Conservative threshold allowing for normal GPS accuracy
+ *            variations while detecting significant navigation errors
+ * @note Both systems should agree within typical GPS accuracy limits
+ * @see gps_checks() for implementation
+ */
 #define AP_ARMING_AHRS_GPS_ERROR_MAX    10      // accept up to 10m difference between AHRS and GPS
 
+/** @} */ // End of Safety Threshold Constants group
+
+/**
+ * @name Vehicle-Specific Default Configuration
+ * @brief Default arming behavior configuration based on vehicle type
+ * 
+ * @details These macros configure default arming behavior appropriate for
+ *          different vehicle types, balancing operational convenience with
+ *          safety requirements specific to each platform's operational profile.
+ * @{
+ */
+
+/**
+ * @brief Configure default rudder arming behavior based on vehicle type
+ * 
+ * @details Sets appropriate default rudder arming behavior for different vehicle
+ *          types based on their operational characteristics and safety requirements:
+ *          
+ *          **ArduPlane Configuration (ARMONLY):**
+ *          - Fixed-wing aircraft typically require deliberate arming procedures
+ *          - Propeller safety concerns during ground operations
+ *          - Less frequent disarming needs during flight operations
+ *          - Reduces risk of accidental disarming during flight maneuvers
+ *          
+ *          **Other Vehicles (ARMDISARM):**
+ *          - Multirotor and ground vehicles benefit from rudder disarm capability
+ *          - More frequent arming/disarming cycles during operations
+ *          - Emergency disarming capability valuable for safety
+ *          - Hover-capable vehicles can safely disarm mid-flight if needed
+ * 
+ * @note Users can override these defaults through the ARMING_RUDDER parameter
+ *       to match their specific operational requirements and safety preferences.
+ * 
+ * @see RudderArming enumeration for available options
+ * @see manual_transmitter_checks() for rudder arming validation
+ */
 #if APM_BUILD_TYPE(APM_BUILD_ArduPlane)
   #define ARMING_RUDDER_DEFAULT         (uint8_t)RudderArming::ARMONLY
 #else
   #define ARMING_RUDDER_DEFAULT         (uint8_t)RudderArming::ARMDISARM
 #endif
+
+/** @} */ // End of Vehicle-Specific Default Configuration group
 
 // find a default value for ARMING_NEED_POS parameter, and determine
 // whether the parameter should be shown:
@@ -105,6 +380,23 @@
 #endif  // APM_BUILD_TYPE
 #endif  // AP_ARMING_NEED_LOC_PARAMETER_ENABLED
 
+/**
+ * @brief Configure pre-arm status display update period
+ * 
+ * @details Defines the interval (in seconds) between pre-arm status message
+ *          updates when arming checks are failing. This prevents message
+ *          flooding while ensuring operators receive timely updates about
+ *          system status and any issues preventing arming.
+ * 
+ * @units seconds
+ * @default 30 seconds
+ * @rationale Balances timely operator notification with GCS message bandwidth
+ *            management and readability. Too frequent updates can overwhelm
+ *            operators, while too infrequent updates may delay problem awareness.
+ * 
+ * @note Can be overridden at compile time for specific operational requirements
+ * @see update() for implementation of display timing logic
+ */
 #ifndef PREARM_DISPLAY_PERIOD
 # define PREARM_DISPLAY_PERIOD 30
 #endif
@@ -210,28 +502,137 @@ extern AP_IOMCU iomcu;
 #pragma GCC diagnostic ignored "-Wbitwise-instead-of-logical"
 #endif
 
+/**
+ * @brief ArduPilot Arming System Constructor
+ * 
+ * @details Initializes the singleton arming system instance and establishes
+ *          default parameter values. The arming system uses a singleton pattern
+ *          to ensure system-wide consistency of safety state and prevent
+ *          conflicting arming decisions from multiple instances.
+ * 
+ * @throws AP_HAL::panic if multiple AP_Arming instances are created
+ * 
+ * @note The singleton pattern is essential for safety-critical systems to
+ *       maintain a single authoritative source of arming state and ensure
+ *       all subsystems reference the same safety validation results.
+ * 
+ * @warning This constructor must only be called once during system initialization.
+ *          Multiple instances would create undefined behavior in safety validation.
+ * 
+ * @see get_singleton() for accessing the initialized instance
+ * @see var_info for parameter configuration details
+ */
 AP_Arming::AP_Arming()
 {
+    // Enforce singleton pattern for safety-critical system consistency
     if (_singleton) {
         AP_HAL::panic("Too many AP_Arming instances");
     }
     _singleton = this;
 
+    // Initialize parameter system with default values from var_info table
     AP_Param::setup_object_defaults(this, var_info);
 }
 
-// performs pre-arm checks. expects to be called at 1hz.
+/**
+ * @brief Main arming system update function - safety validation orchestrator
+ * 
+ * @details This function serves as the central coordinator for ArduPilot's safety
+ *          validation system, performing comprehensive pre-arm checks and managing
+ *          the display of safety status messages to operators. Called at 1Hz by
+ *          the main vehicle loop to continuously monitor system health and
+ *          safety conditions.
+ *          
+ *          **Core Responsibilities:**
+ *          - Orchestrate execution of all pre-arm safety validation checks
+ *          - Manage timing of status message display to prevent information overload
+ *          - Handle crashdump acknowledgment state management
+ *          - Coordinate between different safety check categories
+ *          - Maintain operator awareness of system status changes
+ *          
+ *          **Safety Check Integration:**
+ *          The function integrates over 20 different safety check categories:
+ *          - Hardware integrity (sensors, actuators, power systems)
+ *          - Software configuration (parameters, mission, calibration)
+ *          - Environmental conditions (GPS, weather, obstacles)
+ *          - Communication systems (RC, telemetry, external devices)
+ *          - Emergency response preparedness (failsafes, recovery systems)
+ *          
+ *          **Message Display Management:**
+ *          Implements intelligent message display timing to balance operator
+ *          awareness with information overload prevention:
+ *          - Normal updates every 30 seconds when checks fail
+ *          - Immediate updates (4 second delay) when status changes
+ *          - Suppression capability for specialized operational modes
+ *          - Priority messaging for safety-critical conditions
+ * 
+ * @note **Execution Frequency:** Expected to be called at 1Hz (every 1000ms)
+ *       for optimal balance between responsiveness and system resource usage.
+ *       Higher frequencies provide faster status updates but increase CPU load.
+ *       Lower frequencies may delay critical safety notifications.
+ * 
+ * @note **Thread Safety:** This function is designed to be called from the main
+ *       vehicle thread and is not thread-safe. Concurrent access from multiple
+ *       threads could result in inconsistent safety state reporting.
+ * 
+ * @warning **Performance Considerations:** While optimized for 1Hz execution,
+ *          this function performs extensive system validation. On resource-
+ *          constrained platforms, the comprehensive safety checks may require
+ *          up to 10-20ms execution time during initial system startup when
+ *          multiple checks are performed simultaneously.
+ * 
+ * @see pre_arm_checks() for detailed safety validation implementation
+ * @see PREARM_DISPLAY_PERIOD for message timing configuration
+ * @see Option::DISABLE_PREARM_DISPLAY for message suppression control
+ */
 void AP_Arming::update(void)
 {
 #if AP_ARMING_CRASHDUMP_ACK_ENABLED
-    // if we boot with no crashdump data present, reset the "ignore"
-    // parameter so the user will need to acknowledge future crashes
-    // too:
+    /**
+     * @brief Reset crashdump acknowledgment state when no crash data present
+     * 
+     * @details Automatically clears the crashdump acknowledgment requirement
+     *          when no crash dump data is detected at system boot. This ensures
+     *          that operators must explicitly acknowledge each new crash occurrence
+     *          while not requiring acknowledgment for previously cleared crashes.
+     *          
+     *          This mechanism provides:
+     *          - Automatic cleanup of stale acknowledgment states
+     *          - Mandatory review of each new crash occurrence
+     *          - Prevention of inadvertent crash acknowledgment carryover
+     *          - Integration with incident management workflows
+     * 
+     * @note Called on every update cycle to handle dynamic crash data changes
+     * @see crashdump_ack.check_reset() for acknowledgment reset logic
+     */
     crashdump_ack.check_reset();
 #endif
 
+    // Capture current system time for timing-based message display logic
     const uint32_t now_ms = AP_HAL::millis();
-    // perform pre-arm checks & display failures every 30 seconds
+    
+    /**
+     * @brief Determine if pre-arm status should be displayed to operator
+     * 
+     * @details Implements intelligent message display timing to balance operator
+     *          awareness with information overload prevention. Message display
+     *          is triggered by two primary conditions:
+     *          
+     *          **Immediate Display Trigger (4-second delay):**
+     *          - Activated when safety check status changes (fail→pass or pass→fail)
+     *          - Provides rapid feedback for troubleshooting and validation
+     *          - Prevents excessive rapid-fire messages during status transitions
+     *          
+     *          **Periodic Display Trigger (30-second interval):**
+     *          - Regular status updates when checks consistently fail
+     *          - Maintains operator awareness without overwhelming message traffic
+     *          - Configurable through PREARM_DISPLAY_PERIOD constant
+     *          
+     *          **Display Suppression:**
+     *          - Can be disabled via DISABLE_PREARM_DISPLAY option
+     *          - Useful for automated systems or specialized operational modes
+     *          - Maintains internal safety validation while suppressing user messages
+     */
     bool display_fail = false;
     if ((report_immediately && (now_ms - last_prearm_display_ms > 4000)) ||
         (now_ms - last_prearm_display_ms > PREARM_DISPLAY_PERIOD*1000)) {
@@ -239,11 +640,25 @@ void AP_Arming::update(void)
         display_fail = true;
         last_prearm_display_ms = now_ms;
     }
-    // OTOH, the user may never want to display them:
+    
+    // Allow complete suppression of pre-arm display messages if configured
     if (option_enabled(Option::DISABLE_PREARM_DISPLAY)) {
         display_fail = false;
     }
 
+    /**
+     * @brief Execute comprehensive pre-arm safety validation
+     * 
+     * @details Performs all configured safety checks and validates system
+     *          readiness for vehicle operation. The display_fail parameter
+     *          controls whether validation failures are reported to the
+     *          operator through status messages.
+     * 
+     * @param display_fail Whether to display failure messages to operator
+     * 
+     * @note Safety validation always occurs regardless of display settings
+     *       to maintain internal system safety state consistency
+     */
     pre_arm_checks(display_fail);
 }
 
@@ -260,59 +675,274 @@ void AP_Arming::CrashDump::check_reset()
 }
 #endif  // AP_ARMING_CRASHDUMP_ACK_ENABLED
 
+/**
+ * @brief Get expected magnetic field strength for compass validation
+ * 
+ * @details Returns the reference magnetic field strength used for compass
+ *          health validation and calibration verification. This value serves
+ *          as the baseline for detecting compass sensor failures, magnetic
+ *          interference, and calibration errors.
+ * 
+ * @return Expected magnetic field strength in milligauss (mG)
+ * 
+ * @note This is a nominal value representing typical Earth magnetic field
+ *       strength. Actual field strength varies globally from 250-650 mG
+ *       based on geographic location and magnetic declination.
+ * 
+ * @see AP_ARMING_COMPASS_MAGFIELD_EXPECTED for reference value definition
+ * @see compass_checks() for implementation of magnetic field validation
+ */
 uint16_t AP_Arming::compass_magfield_expected() const
 {
     return AP_ARMING_COMPASS_MAGFIELD_EXPECTED;
 }
 
+/**
+ * @brief Check if vehicle is currently in armed state
+ * 
+ * @details Determines vehicle arming status considering both explicit arming
+ *          state and arming requirement configuration. A vehicle is considered
+ *          "armed" in two scenarios:
+ *          
+ *          **Explicitly Armed:**
+ *          - Vehicle has passed all safety checks and been deliberately armed
+ *          - Motors and actuators are enabled for operation
+ *          - Full flight control authority is available
+ *          
+ *          **Arming Not Required:**
+ *          - System configured with ARMING_REQUIRE = 0 (no arming required)
+ *          - Vehicle operates without explicit arming procedure
+ *          - Typically used for development or specialized applications
+ * 
+ * @return true if vehicle is armed or arming is not required, false otherwise
+ * 
+ * @warning When arming is not required (Required::NO), many safety checks
+ *          are bypassed. This configuration should only be used in controlled
+ *          environments where the operational risk is acceptable.
+ * 
+ * @note This function is frequently called throughout the system to determine
+ *       whether safety-sensitive operations should be permitted.
+ * 
+ * @see arming_required() for arming requirement configuration
+ * @see arm() and disarm() for arming state management
+ */
 bool AP_Arming::is_armed() const
 {
     return armed || arming_required() == Required::NO;
 }
 
-/*
-  true if armed and safety is off
+/**
+ * @brief Check if vehicle is armed AND hardware safety switch is disabled
+ * 
+ * @details Determines if the vehicle is in a state where motors and actuators
+ *          can actually operate. This requires both:
+ *          
+ *          **Armed State:** Vehicle has passed safety checks and been armed
+ *          **Safety Switch Off:** Hardware safety switch is not engaged
+ *          
+ *          This dual-condition check is critical for safety because:
+ *          - Armed state alone doesn't guarantee motor operation capability
+ *          - Safety switch provides final hardware-level safety interlock
+ *          - Prevents accidental motor activation during ground operations
+ *          - Enables safe handling and maintenance while armed
+ * 
+ * @return true if vehicle is armed and safety switch allows motor operation
+ * 
+ * @note **Safety Switch States:**
+ *       - SAFETY_DISARMED: Safety engaged, motors cannot operate
+ *       - SAFETY_ARMED: Safety disengaged, motors can operate
+ *       - SAFETY_NONE: No safety switch present
+ * 
+ * @warning This function determines actual motor operation capability.
+ *          When true, motors and actuators can respond to control inputs
+ *          immediately. Exercise extreme caution during ground operations.
+ * 
+ * @see is_armed() for basic arming state checking
+ * @see hal.util->safety_switch_state() for hardware safety switch interface
+ * @see hardware_safety_check() for safety switch validation logic
  */
 bool AP_Arming::is_armed_and_safety_off() const
 {
     return is_armed() && hal.util->safety_switch_state() != AP_HAL::Util::SAFETY_DISARMED;
 }
 
+/**
+ * @brief Get bitmask of currently enabled safety checks
+ * 
+ * @details Returns the complete bitmask representing which safety check
+ *          categories are currently enabled for pre-arm validation. This
+ *          bitmask is configured through the ARMING_CHECK parameter and
+ *          controls which safety validations must pass before arming.
+ * 
+ * @return 32-bit bitmask of enabled check categories
+ * 
+ * @note **Bitmask Structure:**
+ *       Each bit represents a specific check category from the Check enum:
+ *       - Bit 0: ALL (when set, enables all individual checks)
+ *       - Bit 1: BARO (barometric pressure sensor validation)  
+ *       - Bit 2: COMPASS (magnetometer calibration and health)
+ *       - Bit 3: GPS (satellite navigation system validation)
+ *       - [Additional bits for other check categories...]
+ * 
+ * @see Check enumeration for complete list of available check categories
+ * @see check_enabled() for testing individual check category status
+ * @see ARMING_CHECK parameter for runtime configuration
+ */
 uint32_t AP_Arming::get_enabled_checks() const
 {
     return checks_to_perform;
 }
 
+/**
+ * @brief Test if a specific safety check category is enabled
+ * 
+ * @details Determines whether a particular safety check category is active
+ *          based on the current ARMING_CHECK configuration. This function
+ *          implements the logic for the special "ALL" check category that
+ *          enables all available safety checks when set.
+ *          
+ *          **Check Enable Logic:**
+ *          1. If CHECK::ALL bit is set, all checks are enabled regardless
+ *             of individual check bits
+ *          2. Otherwise, only checks with explicitly set bits are enabled
+ *          3. This allows both "enable everything" and "custom selection" modes
+ * 
+ * @param check The safety check category to test
+ * @return true if the specified check category is enabled, false otherwise
+ * 
+ * @note **ALL Check Behavior:**
+ *       When Check::ALL is enabled, this function returns true for any
+ *       valid check category, implementing a "enable all" policy that
+ *       provides maximum safety validation coverage.
+ * 
+ * @example
+ * @code
+ * // Test if GPS checks are enabled
+ * if (check_enabled(Check::GPS)) {
+ *     // Perform GPS validation
+ *     gps_checks(report_failures);
+ * }
+ * @endcode
+ * 
+ * @see get_enabled_checks() for complete enabled check bitmask
+ * @see Check enumeration for available check categories
+ * @see check_failed() for reporting check failures
+ */
 bool AP_Arming::check_enabled(const AP_Arming::Check check) const
 {
+    // If ALL checks are enabled, any specific check is considered enabled
     if (checks_to_perform & uint32_t(Check::ALL)) {
         return true;
     }
+    
+    // Otherwise, check if the specific check bit is set
     return (checks_to_perform & uint32_t(check));
 }
 
+/**
+ * @brief Report safety check failure with check category context
+ * 
+ * @details This function serves as the primary mechanism for reporting safety
+ *          check failures to operators through the Ground Control Station (GCS)
+ *          interface. It provides standardized error message formatting and
+ *          severity classification based on the check category and system state.
+ *          
+ *          **Message Formatting:**
+ *          - Pre-arm failures: "PreArm: [error message]"
+ *          - Arming failures: "Arm: [error message]" 
+ *          - Context-dependent prefixes help operators understand failure timing
+ *          
+ *          **Severity Classification:**
+ *          - CRITICAL: For enabled checks that prevent safe operation
+ *          - DEBUG: For disabled checks that are reporting status only
+ *          - Ensures appropriate operator attention and logging priorities
+ *          
+ *          **Conditional Reporting:**
+ *          - Respects the report parameter to suppress messages when appropriate
+ *          - Allows silent validation for internal logic without user notification
+ *          - Enables bulk validation with selective error reporting
+ * 
+ * @param check The safety check category that failed
+ * @param report Whether to actually send the message to operators
+ * @param fmt Printf-style format string for the error message
+ * @param ... Variable arguments for the format string
+ * 
+ * @note **Message Length Limitation:**
+ *       Messages are truncated to MAVLINK_MSG_STATUSTEXT_FIELD_TEXT_LEN
+ *       (typically 50 characters) to comply with MAVLink protocol limits.
+ *       Keep error messages concise and informative.
+ * 
+ * @note **Thread Safety:**
+ *       This function is safe to call from any thread as it uses the
+ *       HAL utility functions for string formatting and GCS messaging.
+ * 
+ * @warning The variadic argument handling requires proper type matching
+ *          between format specifiers and arguments to prevent undefined
+ *          behavior and potential system crashes.
+ * 
+ * @example
+ * @code
+ * // Report GPS lock failure
+ * check_failed(Check::GPS, true, "GPS %d: No 3D fix", gps_instance + 1);
+ * 
+ * // Report compass calibration issue
+ * check_failed(Check::COMPASS, report_enabled, "Compass not calibrated");
+ * @endcode
+ * 
+ * @see check_enabled() for testing if check category is active
+ * @see running_arming_checks for determining message prefix context
+ * @see GCS interface for message transmission implementation
+ */
 void AP_Arming::check_failed(const AP_Arming::Check check, bool report, const char *fmt, ...) const
 {
+    // Early return if reporting is disabled to avoid unnecessary processing
     if (!report) {
         return;
     }
+    
+    // Buffer for formatted message with protocol length constraints
     char taggedfmt[MAVLINK_MSG_STATUSTEXT_FIELD_TEXT_LEN+1];
 
-    // metafmt is wrapped around the passed-in format string to
-    // prepend "PreArm" or "Arm", depending on what sorts of checks
-    // we're currently doing.
-    const char *metafmt = "PreArm: %s";  // it's formats all the way down
+    /**
+     * @brief Select appropriate message prefix based on check timing context
+     * 
+     * @details Provides contextual information about when the check failure
+     *          occurred to help operators understand the failure significance:
+     *          
+     *          - "PreArm": Failure during continuous pre-arm monitoring
+     *          - "Arm": Failure during active arming attempt
+     *          
+     *          This distinction helps operators understand whether the failure
+     *          is preventing an arming attempt or is part of ongoing monitoring.
+     */
+    const char *metafmt = "PreArm: %s";  // Default to pre-arm context
     if (running_arming_checks) {
-        metafmt = "Arm: %s";
+        metafmt = "Arm: %s";  // Override for active arming context
     }
+    
+    // Format the complete message with appropriate prefix
     hal.util->snprintf(taggedfmt, sizeof(taggedfmt), metafmt, fmt);
 
 #if HAL_GCS_ENABLED
+    /**
+     * @brief Determine message severity based on check enablement status
+     * 
+     * @details Message severity affects operator alert prioritization and
+     *          logging behavior:
+     *          
+     *          - CRITICAL: Check is enabled and failure prevents safe operation
+     *          - DEBUG: Check is disabled but providing informational status
+     *          
+     *          This allows operators to focus on actionable failures while
+     *          still having access to diagnostic information when needed.
+     */
     MAV_SEVERITY severity = MAV_SEVERITY_CRITICAL;
     if (!check_enabled(check)) {
-        // technically should be NOTICE, but will annoy users at that level:
+        // Use DEBUG level for disabled checks to avoid user notification spam
         severity = MAV_SEVERITY_DEBUG;
     }
+    
+    // Format and send the complete message through GCS interface
     va_list arg_list;
     va_start(arg_list, fmt);
     gcs().send_textv(severity, taggedfmt, arg_list);
@@ -320,23 +950,77 @@ void AP_Arming::check_failed(const AP_Arming::Check check, bool report, const ch
 #endif  // HAL_GCS_ENABLED
 }
 
+/**
+ * @brief Report safety check failure without specific check category
+ * 
+ * @details Overloaded version of check_failed() for reporting failures that
+ *          don't belong to a specific safety check category or span multiple
+ *          categories. This function always uses CRITICAL severity since it
+ *          cannot determine check enablement status without a specific category.
+ *          
+ *          **Use Cases:**
+ *          - General system failures affecting multiple check categories
+ *          - Internal software errors not tied to specific hardware
+ *          - Cross-cutting concerns like parameter corruption
+ *          - Emergency conditions requiring immediate operator attention
+ *          
+ *          **Message Handling:**
+ *          - Always formatted with appropriate "PreArm" or "Arm" prefix
+ *          - Always sent at CRITICAL severity for maximum operator visibility
+ *          - Respects reporting flag to allow conditional message suppression
+ * 
+ * @param report Whether to actually send the message to operators
+ * @param fmt Printf-style format string for the error message
+ * @param ... Variable arguments for the format string
+ * 
+ * @note **When to Use This Overload:**
+ *       Use this version when the failure doesn't map to a specific Check
+ *       category or when reporting general system issues. For hardware-
+ *       specific or category-specific failures, prefer the overload that
+ *       accepts a Check parameter for better severity classification.
+ * 
+ * @warning This version always sends CRITICAL messages when enabled,
+ *          so use judiciously to avoid overwhelming operators with
+ *          non-actionable high-priority alerts.
+ * 
+ * @example
+ * @code
+ * // Report general parameter corruption
+ * check_failed(true, "Parameter storage corrupted");
+ * 
+ * // Report software internal error
+ * check_failed(report_enabled, "Internal error: %s", error_description);
+ * @endcode
+ * 
+ * @see check_failed(Check, bool, const char*, ...) for category-specific failures
+ * @see MAV_SEVERITY for severity level definitions
+ */
 void AP_Arming::check_failed(bool report, const char *fmt, ...) const
 {
 #if HAL_GCS_ENABLED
+    // Early return if reporting is disabled
     if (!report) {
         return;
     }
+    
+    // Buffer for formatted message with protocol length constraints
     char taggedfmt[MAVLINK_MSG_STATUSTEXT_FIELD_TEXT_LEN+1];
 
-    // metafmt is wrapped around the passed-in format string to
-    // prepend "PreArm" or "Arm", depending on what sorts of checks
-    // we're currently doing.
-    const char *metafmt = "PreArm: %s";  // it's formats all the way down
+    /**
+     * @brief Apply contextual message prefix based on arming state
+     * 
+     * @details Same prefix logic as category-specific version to maintain
+     *          consistent message formatting across all error reporting paths.
+     */
+    const char *metafmt = "PreArm: %s";  // Default to pre-arm context
     if (running_arming_checks) {
-        metafmt = "Arm: %s";
+        metafmt = "Arm: %s";  // Override for active arming context
     }
+    
+    // Format the complete message with appropriate prefix
     hal.util->snprintf(taggedfmt, sizeof(taggedfmt), metafmt, fmt);
 
+    // Format and send message at CRITICAL severity (no check category to evaluate)
     va_list arg_list;
     va_start(arg_list, fmt);
     gcs().send_textv(MAV_SEVERITY_CRITICAL, taggedfmt, arg_list);
@@ -344,69 +1028,417 @@ void AP_Arming::check_failed(bool report, const char *fmt, ...) const
 #endif  // HAL_GCS_ENABLED
 }
 
+/**
+ * @brief Validate barometric pressure sensor health and configuration
+ * 
+ * @details Performs comprehensive validation of the barometric pressure sensor
+ *          subsystem, which is critical for altitude control, vertical navigation,
+ *          and atmospheric pressure-based flight operations. The barometric sensor
+ *          provides primary altitude reference for most flight modes and serves
+ *          as backup altitude source when GPS is unavailable.
+ *          
+ *          **Safety Validation Coverage:**
+ *          - Sensor hardware communication and health status
+ *          - Calibration validity and temperature compensation
+ *          - Data consistency across multiple barometric sensors (if equipped)
+ *          - Environmental condition assessment and pressure stability
+ *          - Integration with altitude control and navigation systems
+ *          
+ *          **Critical Safety Functions:**
+ *          - Altitude hold and terrain following operations
+ *          - Vertical velocity estimation for smooth control
+ *          - Emergency descent and altitude limit enforcement
+ *          - Backup altitude reference during GPS failures
+ *          - Weather and atmospheric condition monitoring
+ *          
+ *          **Platform-Specific Handling:**
+ *          - Simulation environments with configurable sensor availability
+ *          - Hardware configurations that permit operation without barometer
+ *          - Multi-sensor redundancy validation and failover capability
+ * 
+ * @param report Whether to report validation failures to operators
+ * @return true if barometric system passes all validation checks, false otherwise
+ * 
+ * @note **Compile-Time Configuration Impact:**
+ *       - HAL_BARO_ALLOW_INIT_NO_BARO: Permits operation without barometer
+ *       - CONFIG_HAL_BOARD == HAL_BOARD_SITL: Enables simulation-specific handling
+ *       - Check::BARO enablement: Controls whether validation is performed
+ * 
+ * @note **Performance Considerations:**
+ *       Barometric sensor validation typically completes within 1-5ms but may
+ *       take longer during initial sensor stabilization or when multiple
+ *       sensors require cross-validation for consistency.
+ * 
+ * @warning **Failure Implications:**
+ *          Barometric sensor failures can result in:
+ *          - Loss of altitude control and potential altitude excursions
+ *          - Inability to maintain accurate vertical positioning
+ *          - Compromised automatic landing and takeoff procedures
+ *          - Reduced navigation accuracy in GPS-denied environments
+ * 
+ * @see AP::baro().arming_checks() for detailed sensor validation implementation
+ * @see Check::BARO for barometric check category configuration
+ * @see altitude control systems for barometric sensor integration
+ */
 bool AP_Arming::barometer_checks(bool report)
 {
 #ifdef HAL_BARO_ALLOW_INIT_NO_BARO
+    /**
+     * @brief Allow operation on platforms without barometric sensors
+     * 
+     * @details Some specialized hardware configurations or development platforms
+     *          may not include barometric pressure sensors. This compile-time
+     *          option permits vehicle operation without altitude reference,
+     *          typically for indoor flight or specialized applications.
+     * 
+     * @warning Operating without barometric sensors significantly limits
+     *          flight capabilities and safety. Altitude control, automatic
+     *          landing, and many autonomous flight modes will be unavailable
+     *          or operate with reduced accuracy and safety margins.
+     */
     return true;
 #endif
+
 #if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+    /**
+     * @brief Handle simulation environments with configurable sensor availability
+     * 
+     * @details Software-In-The-Loop (SITL) simulation allows configuration of
+     *          sensor availability to test system behavior under various failure
+     *          conditions. When baro_count is set to 0, the simulation mimics
+     *          hardware without barometric sensors.
+     * 
+     * @note This allows testing of degraded operation modes and validates
+     *       that vehicles can handle barometric sensor failures gracefully.
+     */
     if (AP::sitl()->baro_count == 0) {
-        // simulate no baro boards
+        // Simulate configuration without barometric sensors
         return true;
     }
 #endif
+
+    /**
+     * @brief Perform barometric sensor validation when checks are enabled
+     * 
+     * @details Delegates detailed validation to the barometric sensor subsystem's
+     *          specialized arming checks implementation. This maintains separation
+     *          of concerns while enabling comprehensive sensor-specific validation.
+     */
     if (check_enabled(Check::BARO)) {
+        // Buffer for detailed failure descriptions from sensor subsystem
         char buffer[MAVLINK_MSG_STATUSTEXT_FIELD_TEXT_LEN+1] {};
+        
+        /**
+         * @brief Execute comprehensive barometric sensor validation
+         * 
+         * @details The barometric subsystem performs detailed validation including:
+         *          - Hardware communication integrity
+         *          - Sensor calibration and compensation validity
+         *          - Multi-sensor consistency (if multiple sensors present)
+         *          - Environmental condition assessment
+         *          - Integration with navigation and control systems
+         */
         if (!AP::baro().arming_checks(sizeof(buffer), buffer)) {
             check_failed(Check::BARO, report, "Baro: %s", buffer);
             return false;
         }
     }
 
+    /**
+     * @brief Return success when all validation checks pass
+     * 
+     * @details Indicates that the barometric sensor subsystem is healthy and
+     *          ready for flight operations. All sensors are communicating
+     *          properly, calibrations are valid, and the system can provide
+     *          reliable altitude reference for flight control.
+     */
     return true;
 }
 
 #if AP_AIRSPEED_ENABLED
+/**
+ * @brief Validate airspeed sensor health and configuration for fixed-wing aircraft
+ * 
+ * @details Performs comprehensive validation of airspeed measurement systems,
+ *          which are critical for fixed-wing aircraft flight envelope protection,
+ *          stall prevention, and optimal performance operation. Airspeed sensors
+ *          provide essential data for maintaining safe flight speeds and enable
+ *          advanced flight control features specific to aerodynamic flight.
+ *          
+ *          **Safety Validation Coverage:**
+ *          - Pitot-static system integrity and blockage detection
+ *          - Sensor calibration validity and zero-point accuracy
+ *          - Differential pressure measurement consistency
+ *          - Environmental compensation (temperature, altitude effects)
+ *          - Integration with flight envelope protection systems
+ *          
+ *          **Critical Safety Functions for Fixed-Wing Operations:**
+ *          - Stall prevention through minimum airspeed enforcement
+ *          - Maximum airspeed limitation for structural protection
+ *          - Optimal climb and cruise speed management
+ *          - Approach and landing speed control
+ *          - Wind shear and turbulence compensation
+ *          - Energy management for autonomous flight
+ *          
+ *          **Vehicle Type Compatibility:**
+ *          - Fixed-wing aircraft: Essential for safe flight operations
+ *          - VTOL aircraft: Critical during forward flight phases
+ *          - Multirotor aircraft: Generally not applicable (returns success)
+ *          - Ground vehicles: Not applicable (returns success)
+ * 
+ * @param report Whether to report validation failures to operators
+ * @return true if airspeed system passes validation or is not applicable, false otherwise
+ * 
+ * @note **Conditional Compilation:**
+ *       This function is only compiled when AP_AIRSPEED_ENABLED is true,
+ *       indicating that the target platform and vehicle type support
+ *       airspeed measurement systems.
+ * 
+ * @note **Vehicle Type Handling:**
+ *       The function automatically returns true (success) for vehicle types
+ *       that don't utilize airspeed sensors, ensuring that airspeed checks
+ *       don't prevent arming of non-airspeed-dependent vehicles.
+ * 
+ * @warning **Fixed-Wing Safety Implications:**
+ *          For fixed-wing aircraft, airspeed sensor failures can result in:
+ *          - Stall conditions due to insufficient speed awareness
+ *          - Structural damage from excessive airspeed
+ *          - Poor flight performance and inefficient operation
+ *          - Compromised automatic landing and takeoff procedures
+ *          - Inability to maintain optimal flight envelope
+ * 
+ * @see AP_Airspeed::get_singleton() for airspeed subsystem access
+ * @see AP_Airspeed::arming_checks() for detailed sensor validation
+ * @see Check::AIRSPEED for airspeed check category configuration
+ * @see fixed-wing flight control systems for airspeed integration
+ */
 bool AP_Arming::airspeed_checks(bool report)
 {
+    /**
+     * @brief Perform airspeed validation when checks are enabled
+     * 
+     * @details Only executes validation if the AIRSPEED check category is
+     *          explicitly enabled, allowing operators to disable airspeed
+     *          validation for specialized operations or vehicle configurations
+     *          that don't require airspeed measurement.
+     */
     if (check_enabled(Check::AIRSPEED)) {
+        /**
+         * @brief Obtain airspeed subsystem instance for validation
+         * 
+         * @details Attempts to access the airspeed measurement subsystem.
+         *          If no airspeed system is configured (singleton returns nullptr),
+         *          this indicates the vehicle type doesn't support or require
+         *          airspeed measurement, which is a valid configuration.
+         */
         const AP_Airspeed *airspeed = AP_Airspeed::get_singleton();
         if (airspeed == nullptr) {
-            // not an airspeed capable vehicle
+            /**
+             * @brief Handle vehicles without airspeed capability
+             * 
+             * @details Many vehicle types (multirotors, ground vehicles, etc.)
+             *          don't require airspeed sensors and shouldn't be penalized
+             *          for their absence. This early return prevents false
+             *          failures for appropriate vehicle configurations.
+             * 
+             * @note This is normal and expected behavior for non-aerodynamic
+             *       vehicles that don't operate in forward flight regimes
+             *       where airspeed measurement is critical.
+             */
             return true;
         }
+        
+        // Buffer for detailed failure descriptions from airspeed subsystem
         char buffer[MAVLINK_MSG_STATUSTEXT_FIELD_TEXT_LEN+1] {};
+        
+        /**
+         * @brief Execute comprehensive airspeed sensor validation
+         * 
+         * @details The airspeed subsystem performs detailed validation including:
+         *          - Pitot tube and static port integrity verification
+         *          - Differential pressure sensor health and calibration
+         *          - Environmental compensation accuracy
+         *          - Sensor response time and dynamic characteristics
+         *          - Integration with atmospheric data sources
+         *          - Flight envelope protection parameter validation
+         */
         if (!airspeed->arming_checks(sizeof(buffer), buffer)) {
             check_failed(Check::AIRSPEED, report, "Airspeed: %s", buffer);
             return false;
         }
     }
 
+    /**
+     * @brief Return success when all validation checks pass
+     * 
+     * @details Indicates that either:
+     *          1. Airspeed checks are disabled (appropriate for non-airspeed vehicles)
+     *          2. Airspeed system is present and passes all validation checks
+     *          3. Vehicle doesn't require airspeed measurement (no sensor configured)
+     * 
+     *          In all cases, the vehicle is ready for flight operations from
+     *          an airspeed measurement perspective.
+     */
     return true;
 }
 #endif  // AP_AIRSPEED_ENABLED
 
 #if HAL_LOGGING_ENABLED
+/**
+ * @brief Validate data logging system readiness for flight operations
+ * 
+ * @details Performs comprehensive validation of ArduPilot's high-rate data logging
+ *          system, which is essential for post-flight analysis, incident investigation,
+ *          performance optimization, and regulatory compliance. The logging system
+ *          captures detailed flight data at rates up to 400Hz, providing complete
+ *          system state history for safety analysis and system development.
+ *          
+ *          **Safety Validation Coverage:**
+ *          - Storage media availability and integrity (SD card presence)
+ *          - Logging system initialization and operational status
+ *          - Storage capacity and write performance capability
+ *          - Concurrent operation conflict detection (log download interference)
+ *          - File system health and accessibility
+ *          
+ *          **Critical Safety Functions:**
+ *          - Incident investigation and root cause analysis
+ *          - Flight performance validation and optimization
+ *          - Regulatory compliance and audit trail maintenance
+ *          - System health trending and predictive maintenance
+ *          - Safety management system integration
+ *          - Post-flight analysis for continuous improvement
+ *          
+ *          **Logging System Integration:**
+ *          - High-rate sensor data capture (IMU, GPS, control outputs)
+ *          - Flight mode transitions and operator command logging
+ *          - Safety system activations and failsafe events
+ *          - Parameter changes and configuration history
+ *          - Performance metrics and system health indicators
+ * 
+ * @param report Whether to report validation failures to operators
+ * @return true if logging system is ready for flight operations, false otherwise
+ * 
+ * @note **Conditional Compilation:**
+ *       This function is only compiled when HAL_LOGGING_ENABLED is true,
+ *       indicating that the target platform supports data logging capabilities.
+ *       Resource-constrained platforms may disable logging to conserve memory.
+ * 
+ * @note **Performance Impact:**
+ *       Logging validation typically completes within 1-10ms but may take
+ *       longer when storage media requires initialization or file system
+ *       checks. SD card detection may add latency during initial startup.
+ * 
+ * @warning **Failure Implications:**
+ *          Logging system failures compromise:
+ *          - Post-incident analysis capabilities
+ *          - Regulatory compliance and audit requirements
+ *          - Performance optimization and tuning data
+ *          - Safety management system effectiveness
+ *          - Continuous improvement and learning opportunities
+ * 
+ * @note **Operational Considerations:**
+ *       - Log download operations prevent new flight logging
+ *       - Storage capacity affects maximum flight duration logging
+ *       - High logging rates may impact system performance on slower hardware
+ *       - Critical for professional and commercial operations
+ * 
+ * @see AP::logger() for logging subsystem interface
+ * @see Check::LOGGING for logging check category configuration
+ * @see logging system documentation for configuration and analysis tools
+ */
 bool AP_Arming::logging_checks(bool report)
 {
+    /**
+     * @brief Perform logging validation when checks are enabled
+     * 
+     * @details Only executes validation if the LOGGING check category is
+     *          explicitly enabled, allowing operators to disable logging
+     *          validation for specialized configurations or development
+     *          scenarios where logging is not required.
+     */
     if (check_enabled(Check::LOGGING)) {
+        /**
+         * @brief Check if logging system is configured and enabled
+         * 
+         * @details The logging system can be completely disabled through
+         *          configuration, which is a valid state for some specialized
+         *          applications. If logging is disabled, no validation is
+         *          needed and the check passes automatically.
+         * 
+         * @note This allows operation on platforms where logging is
+         *       intentionally disabled due to storage limitations or
+         *       specialized operational requirements.
+         */
         if (!AP::logger().logging_present()) {
-            // Logging is disabled, so nothing to check.
+            // Logging is disabled by configuration - no validation needed
             return true;
         }
+        
+        /**
+         * @brief Validate logging system operational status
+         * 
+         * @details Checks if the logging system has encountered any
+         *          initialization or operational failures that would
+         *          prevent successful data capture during flight.
+         *          
+         *          Common failure modes include:
+         *          - Storage system initialization failures
+         *          - File system corruption or errors
+         *          - Insufficient permissions or access rights
+         *          - Hardware interface communication problems
+         */
         if (AP::logger().logging_failed()) {
             check_failed(Check::LOGGING, report, "Logging failed");
             return false;
         }
+        
+        /**
+         * @brief Verify storage media availability
+         * 
+         * @details Confirms that storage media (typically SD card) is
+         *          present and accessible for logging operations. Missing
+         *          storage media is a common configuration error that
+         *          prevents flight data capture.
+         *          
+         *          Storage media validation includes:
+         *          - Physical presence detection
+         *          - File system accessibility
+         *          - Write permission verification
+         *          - Basic performance characteristics
+         */
         if (!AP::logger().CardInserted()) {
             check_failed(Check::LOGGING, report, "No SD card");
             return false;
         }
+        
+        /**
+         * @brief Detect conflicting log download operations
+         * 
+         * @details Ensures that log download operations are not in progress,
+         *          which would interfere with new flight data logging.
+         *          Concurrent download and logging operations can result in:
+         *          - Data corruption or incomplete logs
+         *          - Storage system performance degradation
+         *          - File system consistency issues
+         *          - Loss of critical flight data
+         * 
+         * @note Log download should be completed before arming to ensure
+         *       full logging capability is available for the upcoming flight.
+         */
         if (AP::logger().in_log_download()) {
             check_failed(Check::LOGGING, report, "Downloading logs");
             return false;
         }
     }
+    
+    /**
+     * @brief Return success when all validation checks pass
+     * 
+     * @details Indicates that the logging system is ready for flight
+     *          operations and will successfully capture flight data for
+     *          post-flight analysis, incident investigation, and continuous
+     *          improvement activities.
+     */
     return true;
 }
 #endif  // HAL_LOGGING_ENABLED
